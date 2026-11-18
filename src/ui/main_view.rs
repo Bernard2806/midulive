@@ -1568,6 +1568,13 @@ impl TopBar {
     }
 }
 
+/// Que un clic en un control de la barra superior no llegue a la propia barra:
+/// su `on_double_click` maximiza la ventana, y dos clics seguidos en un botón
+/// (p. ej. «Horizontal») no deben hacerlo.
+fn own_clicks<E: InteractiveElement>(el: E) -> E {
+    el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+}
+
 impl Render for TopBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.main.clone();
@@ -1662,8 +1669,9 @@ impl Render for TopBar {
                                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                                 .on_click(on(&main, move |m, _: &ClickEvent, _, cx| m.toggle_canvas_shown(canvas, cx)))
                         };
-                        el.child(
+                        el.child(own_clicks(
                             h_flex()
+                                .id("canvas-toggle")
                                 .flex_none()
                                 .p(px(2.))
                                 .gap(px(2.))
@@ -1672,16 +1680,17 @@ impl Render for TopBar {
                                 .border_1()
                                 .border_color(theme.border)
                                 .children(Canvas::ALL.map(segment)),
-                        )
+                        ))
                     })
                     .when(m.has_chat_accounts(), |el| {
-                        el.child(
+                        el.child(own_clicks(
                             super::live_panel::toggle_button(m.config.ui.twitch_panel)
                                 .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.toggle_chat_panel(cx))),
-                        )
+                        ))
                     })
-                    .child(
+                    .child(own_clicks(
                         h_flex()
+                            .id("undo-redo")
                             .child(
                                 Button::new("undo")
                                     .ghost()
@@ -1700,15 +1709,15 @@ impl Render for TopBar {
                                     .disabled(!m.can_redo())
                                     .on_click(on(&main, |m, _: &ClickEvent, _, cx| m.redo(cx))),
                             ),
-                    )
-                    .child(
+                    ))
+                    .child(own_clicks(
                         Button::new("open-settings")
                             .ghost()
                             .small()
                             .icon(IconName::Settings)
                             .tooltip("Ajustes (⌘,)")
                             .on_click(on(&main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
-                    ),
+                    )),
             )
     }
 }
