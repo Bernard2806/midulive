@@ -1,0 +1,610 @@
+//! YouTube en la interfaz: la sesión (entidad `YouTube`) y el bloque «Conectar
+//! con YouTube» de Ajustes → Emisión. Sus mensajes van al chat combinado.
+
+use super::chat::{self as combined, Badge, Chat, Line};
+use super::main_view::MainView;
+use super::twitch::{blocking, lucide, status_box};
+use super::{AppIcon, palette};
+use crate::config::{Destination, Platform, YouTubeAccount};
+use crate::youtube::chat::{self as yt_chat, Event, Status};
+use crate::youtube::{self, api};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Login {
+    Idle,
+    /// Esperando a que el usuario autorice en el navegador.
+    Waiting { url: String },
+    /// Autorizado: leyendo el canal y la clave de emisión.
+    Finishing,
+    Failed(String),
+}
+
+pub struct YouTube {
+    main: WeakEntity<MainView>,
+    chat: Entity<Chat>,
+    window: Option<AnyWindowHandle>,
+    client: Option<Arc<api::Client>>,
+    pub channel: Option<api::Channel>,
+    /// Cambia al conectar o desconectar: descarta lo que llegue de sesiones anteriores.
+    session: u64,
+    pub login: Login,
+    login_attempt: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    pub expired: bool,
+    poller: Option<yt_chat::ChatHandle>,
+    pub status: Status,
+}
+
+impl YouTube {
+    pub fn new(main: WeakEntity<MainView>, chat: Entity<Chat>) -> Self {
+        Self {
+            main,
+            chat,
+            window: None,
+            client: None,
+            channel: None,
+            session: 0,
+            login: Login::Idle,
+            login_attempt: 0,
+            cancel: None,
+            expired: false,
+            poller: None,
+            status: Status::Waiting,
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self.status, Status::Live { .. }) && !self.expired
+    }
+
+    /// Al abrir la ventana: retoma la sesión guardada, si la hay.
+    pub fn start(&mut self, account: Option<YouTubeAccount>, window: AnyWindowHandle, cx: &mut Context<Self>) {
+        self.window = Some(window);
+        let Some(account) = account else { return };
+        let channel = api::Channel { id: account.channel_id, title: account.title };
+        let Some(client_id) = youtube::client_id() else {
+            self.channel = Some(channel);
+            self.expired = true;
+            self.status = Status::Error("falta el Client ID de YouTube".into());
+            cx.notify();
+            return;
+        };
+        let client =
+            Arc::new(api::Client::new(client_id, youtube::client_secret(), account.access_token, account.refresh_token));
+        self.begin_session(client, channel, false, cx);
+    }
+
+    /// Sesión ficticia para los tests de interfaz (sin red).
+    #[cfg(test)]
+    pub fn fake_session(&mut self, cx: &mut Context<Self>) {
+        self.channel = Some(api::Channel { id: "UC1".into(), title: "midudev".into() });
+        self.expired = false;
+        self.status = Status::Live { title: "Directo de prueba".into() };
+        let message = |id: &str, name: &str, text: &str, amount: Option<&str>, moderator: bool| {
+            Event::Message(yt_chat::Message {
+                id: id.into(),
+                channel_id: format!("UC{name}"),
+                name: name.into(),
+                text: text.into(),
+                amount: amount.map(str::to_string),
+                owner: false,
+                moderator,
+                member: !moderator,
+                verified: false,
+            })
+        };
+        self.on_event(message("y1", "Laura", "¡Hola desde YouTube!", None, true), cx);
+        self.on_event(message("y2", "Pedro", "Toma un café", Some("5,00 €"), false), cx);
+        cx.notify();
+    }
+
+    fn begin_session(&mut self, client: Arc<api::Client>, channel: api::Channel, fresh: bool, cx: &mut Context<Self>) {
+        self.session += 1;
+        self.client = Some(client);
+        self.channel = Some(channel);
+        self.expired = false;
+        self.status = Status::Waiting;
+        self.chat.update(cx, |c, cx| c.remove_platform(Platform::YouTube, cx));
+        self.start_chat(cx);
+        // Al arrancar se comprueba que la clave sigue siendo la misma.
+        if !fresh {
+            self.refresh_ingest(cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_ingest(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            let result = blocking(move || client.ingest()).await;
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
+                }
+                match result {
+                    Ok(ingest) => {
+                        this.sync_tokens(cx);
+                        this.update_main(cx, |m| apply_ingest(m, ingest, false));
+                    }
+                    Err(e) => this.api_error(e, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ----- inicio de sesión -----
+
+    pub fn begin_login(&mut self, cx: &mut Context<Self>) {
+        let Some(client_id) = youtube::client_id() else {
+            self.login = Login::Failed("Falta el Client ID de YouTube (MIDULIVE_YOUTUBE_CLIENT_ID).".into());
+            cx.notify();
+            return;
+        };
+        let auth = match api::Authorization::start(&client_id) {
+            Ok(auth) => auth,
+            Err(e) => {
+                self.login = Login::Failed(format!("{e:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        self.login_attempt += 1;
+        let attempt = self.login_attempt;
+        self.login = Login::Waiting { url: auth.url.clone() };
+        cx.open_url(&auth.url);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let secret = youtube::client_secret();
+            let id = client_id.clone();
+            let flag = cancel.clone();
+            let tokens = blocking(move || auth.finish(&id, secret.as_deref(), &flag)).await;
+            let tokens = match tokens {
+                Ok(tokens) => tokens,
+                Err(e) => {
+                    this.update(cx, |this, cx| {
+                        if this.login_attempt == attempt {
+                            this.login = Login::Failed(format!("{e:#}"));
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            let still_active = this
+                .update(cx, |this, cx| {
+                    let active = this.login_attempt == attempt;
+                    if active {
+                        this.login = Login::Finishing;
+                        cx.notify();
+                    }
+                    active
+                })
+                .unwrap_or(false);
+            if !still_active {
+                return;
+            }
+            let client = Arc::new(api::Client::new(
+                client_id,
+                youtube::client_secret(),
+                tokens.access_token,
+                tokens.refresh_token,
+            ));
+            let c = client.clone();
+            // Sin clave (canal sin emisiones activadas) la cuenta se conecta igual.
+            let result = blocking(move || Ok((c.channel()?, c.ingest().map_err(|e| format!("{e:#}"))))).await;
+            this.update(cx, |this, cx| {
+                if this.login_attempt != attempt {
+                    return;
+                }
+                match result {
+                    Ok((channel, ingest)) => this.finish_login(client, channel, ingest, cx),
+                    Err(e) => {
+                        this.login = Login::Failed(format!("{e:#}"));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn cancel_login(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.login_attempt += 1;
+        self.login = Login::Idle;
+        cx.notify();
+    }
+
+    fn finish_login(
+        &mut self,
+        client: Arc<api::Client>,
+        channel: api::Channel,
+        ingest: Result<api::Ingest, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (access_token, refresh_token) = client.tokens();
+        let account = YouTubeAccount {
+            channel_id: channel.id.clone(),
+            title: channel.title.clone(),
+            access_token,
+            refresh_token,
+        };
+        self.login = Login::Idle;
+        self.cancel = None;
+        let key_ok = ingest.is_ok();
+        self.update_main(cx, move |m| {
+            m.config.youtube = Some(account);
+            m.config.ui.twitch_panel = true;
+            if let Ok(ingest) = ingest.as_ref() {
+                apply_ingest(m, ingest.clone(), true);
+            }
+            true
+        });
+        let name = channel.title.clone();
+        self.begin_session(client, channel, true, cx);
+        let notification = if key_ok {
+            Notification::success(format!("Conectado como {name}. La clave de emisión ya está configurada."))
+        } else {
+            Notification::warning(format!("Conectado como {name}, pero no se pudo leer la clave de emisión."))
+        };
+        self.toast(notification.title("YouTube"), cx);
+    }
+
+    pub fn logout(&mut self, cx: &mut Context<Self>) {
+        self.session += 1;
+        self.login_attempt += 1;
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.login = Login::Idle;
+        self.poller = None;
+        if let Some(client) = self.client.take() {
+            let (access, refresh) = client.tokens();
+            // Revocar el refresh token anula también los de acceso.
+            std::thread::spawn(move || api::revoke(if refresh.is_empty() { &access } else { &refresh }));
+        }
+        self.channel = None;
+        self.expired = false;
+        self.status = Status::Waiting;
+        self.chat.update(cx, |c, cx| c.remove_platform(Platform::YouTube, cx));
+        self.update_main(cx, |m| m.config.youtube.take().is_some());
+        cx.notify();
+    }
+
+    // ----- utilidades -----
+
+    fn update_main(&self, cx: &mut App, f: impl FnOnce(&mut MainView) -> bool) {
+        if let Some(main) = self.main.upgrade() {
+            main.update(cx, |m, cx| {
+                if f(m) {
+                    m.settings_changed(cx);
+                }
+            });
+        }
+    }
+
+    fn sync_tokens(&self, cx: &mut App) {
+        let Some(client) = &self.client else { return };
+        let (access, refresh) = client.tokens();
+        self.update_main(cx, move |m| match m.config.youtube.as_mut() {
+            Some(acc) if acc.access_token != access || acc.refresh_token != refresh => {
+                acc.access_token = access;
+                acc.refresh_token = refresh;
+                true
+            }
+            _ => false,
+        });
+    }
+
+    fn api_error(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        self.sync_tokens(cx);
+        if api::needs_login(&error) {
+            self.expire(cx);
+        } else {
+            log::warn!("YouTube: {error:#}");
+        }
+        cx.notify();
+    }
+
+    fn expire(&mut self, cx: &mut Context<Self>) {
+        if self.expired {
+            return;
+        }
+        self.expired = true;
+        self.poller = None;
+        self.status = Status::Error(api::NeedsLogin.to_string());
+        self.toast(Notification::warning(api::NeedsLogin.to_string()).title("YouTube"), cx);
+    }
+
+    fn toast(&self, notification: Notification, cx: &mut App) {
+        let Some(window) = self.window else { return };
+        if window.update(cx, |_, window, cx| window.push_notification(notification, cx)).is_err() {
+            log::warn!("No se pudo mostrar el aviso de YouTube");
+        }
+    }
+
+    // ----- chat -----
+
+    fn start_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        let (tx, rx) = async_channel::unbounded();
+        self.poller = Some(yt_chat::connect(client, tx));
+        let session = self.session;
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(event) = rx.try_recv() {
+                    batch.push(event);
+                }
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.session != session {
+                            return false;
+                        }
+                        for event in batch {
+                            this.on_event(event, cx);
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn push(&self, line: Line, cx: &mut App) {
+        self.chat.update(cx, |c, cx| c.push(line, cx));
+    }
+
+    fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Status(status) => {
+                if matches!(status, Status::Live { .. }) {
+                    self.sync_tokens(cx);
+                } else {
+                    self.set_viewers(None, cx);
+                }
+                self.status = status;
+            }
+            Event::Viewers(viewers) => self.set_viewers(viewers, cx),
+            Event::Message(message) => self.push(Line::Message(to_message(message)), cx),
+            Event::Notice(text) => self.push(Line::Notice(format!("YouTube · {text}")), cx),
+            Event::Banned(channel_id) => self.chat.update(cx, |c, cx| {
+                c.mark_deleted(|m| m.platform == Platform::YouTube && m.author == channel_id, cx)
+            }),
+            Event::SendFailed(error) => self.push(Line::Error(error), cx),
+            Event::Expired => self.expire(cx),
+        }
+    }
+
+    fn set_viewers(&self, viewers: Option<u64>, cx: &mut App) {
+        if let Some(main) = self.main.upgrade() {
+            main.update(cx, |m, cx| m.set_viewers(Platform::YouTube, viewers, cx));
+        }
+    }
+
+    /// Envía un mensaje al chat del directo activo. Aparece al confirmarlo YouTube.
+    pub fn send_message(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        match (&self.poller, self.is_live()) {
+            (Some(poller), true) => {
+                poller.send(text.to_string());
+                true
+            }
+            _ => {
+                self.push(Line::Error("YouTube: no hay ningún directo activo con chat".into()), cx);
+                false
+            }
+        }
+    }
+}
+
+/// Mensaje de YouTube en el formato del chat combinado.
+fn to_message(m: yt_chat::Message) -> combined::Message {
+    let mut badges = Vec::new();
+    if m.owner {
+        badges.push(Badge::Owner);
+    }
+    if m.moderator {
+        badges.push(Badge::Moderator);
+    }
+    if m.member {
+        badges.push(Badge::Member);
+    }
+    if m.verified {
+        badges.push(Badge::Verified);
+    }
+    combined::Message {
+        platform: Platform::YouTube,
+        id: m.id,
+        author: m.channel_id,
+        name: m.name,
+        color: None,
+        text: m.text,
+        action: false,
+        badges,
+        amount: m.amount,
+    }
+}
+
+/// Pone servidor y clave en el destino YouTube (lo crea si no existe). Tras iniciar sesión, además lo activa.
+fn apply_ingest(m: &mut MainView, ingest: api::Ingest, enable: bool) -> bool {
+    let primary = m.config.primary_destination(Platform::YouTube).map(|d| d.id);
+    let ix = match m.config.destinations.iter().position(|d| Some(d.id) == primary) {
+        Some(ix) => ix,
+        None => {
+            m.config.destinations.push(Destination::new(Platform::YouTube));
+            m.config.destinations.len() - 1
+        }
+    };
+    let dest = &mut m.config.destinations[ix];
+    let changed = dest.key != ingest.key || dest.server != ingest.server || (enable && !dest.enabled);
+    dest.server = ingest.server;
+    dest.set_key(ingest.key);
+    if enable {
+        dest.enabled = true;
+    }
+    changed
+}
+
+// =====================================================================
+// Ajustes → Emisión: bloque «Conectar con YouTube»
+// =====================================================================
+
+pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -> AnyElement {
+    let t = yt.read(cx);
+    let theme = cx.theme();
+    let muted = theme.muted_foreground;
+    let act = |f: fn(&mut YouTube, &mut Context<YouTube>)| {
+        let yt = yt.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| yt.update(cx, |t, cx| f(t, cx))
+    };
+    if youtube::client_id().is_none() {
+        return div()
+            .text_xs()
+            .text_color(muted)
+            .child(
+                "Para iniciar sesión con YouTube hace falta el Client ID de un cliente OAuth «App de escritorio» \
+                 de Google Cloud, en MIDULIVE_YOUTUBE_CLIENT_ID.",
+            )
+            .into_any_element();
+    }
+    let relogging = t.expired && t.login != Login::Idle;
+    if let Some(channel) = t.channel.as_ref().filter(|_| !relogging) {
+        let (color, title, detail) = if t.expired {
+            (palette::warn(), format!("La sesión de {} ha caducado", channel.title), "Vuelve a conectar para usar el chat de YouTube.".to_string())
+        } else {
+            let detail = match &t.status {
+                Status::Live { title } => format!("En directo: {title}"),
+                Status::Waiting => "La clave de emisión se obtiene de tu canal. El chat aparecerá al empezar el directo.".into(),
+                Status::Error(e) => e.clone(),
+            };
+            (palette::ok(), format!("Conectado como {}", channel.title), detail)
+        };
+        return status_box(color, cx)
+            .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().font_semibold().child(title))
+                    .child(div().text_xs().text_color(muted).child(detail)),
+            )
+            .when(t.expired, |el| {
+                el.child(Button::new("yt-relogin").primary().small().label("Volver a conectar").on_click(act(YouTube::begin_login)))
+            })
+            .when(!t.expired, |el| {
+                let main = main.clone();
+                el.child(
+                    Button::new("yt-show-panel")
+                        .ghost()
+                        .small()
+                        .icon(lucide("panel-right"))
+                        .tooltip("Mostrar el panel de chat")
+                        .on_click(move |_, _, cx| {
+                            main.update(cx, |m, cx| {
+                                m.config.ui.twitch_panel = true;
+                                m.settings_changed(cx);
+                            })
+                        }),
+                )
+            })
+            .child(Button::new("yt-logout").ghost().small().label("Desconectar").on_click(act(YouTube::logout)))
+            .into_any_element();
+    }
+    match &t.login {
+        Login::Idle | Login::Failed(_) => v_flex()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        Button::new("yt-login")
+                            .primary()
+                            .small()
+                            .icon(AppIcon::LogIn.icon())
+                            .label("Conectar con YouTube")
+                            .on_click(act(YouTube::begin_login)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Configura la clave sola y añade el chat de YouTube al panel. O pega la clave a mano:"),
+                    ),
+            )
+            .when_some(
+                match &t.login {
+                    Login::Failed(error) => Some(error.clone()),
+                    _ => None,
+                },
+                |el, error| el.child(div().text_xs().text_color(palette::live()).child(error)),
+            )
+            .into_any_element(),
+        Login::Waiting { .. } => {
+            let reopen = {
+                let yt = yt.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    if let Login::Waiting { url } = &yt.read(cx).login {
+                        let url = url.clone();
+                        cx.open_url(&url);
+                    }
+                }
+            };
+            v_flex()
+                .gap_2()
+                .px_3()
+                .py_2p5()
+                .rounded(theme.radius)
+                .bg(palette::accent().opacity(0.1))
+                .child(div().text_sm().child("Autoriza Midulive con tu cuenta de Google en el navegador."))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("yt-open")
+                                .outline()
+                                .small()
+                                .icon(lucide("external-link"))
+                                .label("Abrir de nuevo")
+                                .on_click(reopen),
+                        )
+                        .child(div().flex_1())
+                        .child(Button::new("yt-cancel").ghost().small().label("Cancelar").on_click(act(YouTube::cancel_login))),
+                )
+                .into_any_element()
+        }
+        Login::Finishing => status_box(palette::accent(), cx)
+            .child(div().text_sm().child("Autorizado. Obteniendo tu canal y la clave de emisión…"))
+            .child(div().flex_1())
+            .child(Button::new("yt-finishing").ghost().small().loading(true).disabled(true))
+            .into_any_element(),
+    }
+}
