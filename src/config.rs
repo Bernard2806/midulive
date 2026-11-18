@@ -1,0 +1,1727 @@
+//! Configuración persistente: escenas, fuentes, destinos y ajustes de salida.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+pub fn new_id() -> u64 {
+    let seed = NEXT_ID.load(Ordering::Relaxed);
+    if seed == 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(1);
+        let _ = NEXT_ID.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum Platform {
+    YouTube,
+    Twitch,
+    Kick,
+    Instagram,
+    TikTok,
+    X,
+    Custom,
+}
+
+impl Platform {
+    pub const ALL: [Platform; 7] = [
+        Platform::YouTube,
+        Platform::Twitch,
+        Platform::Kick,
+        Platform::Instagram,
+        Platform::TikTok,
+        Platform::X,
+        Platform::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Platform::YouTube => "YouTube",
+            Platform::Twitch => "Twitch",
+            Platform::Kick => "Kick",
+            Platform::Instagram => "Instagram",
+            Platform::TikTok => "TikTok",
+            Platform::X => "X",
+            Platform::Custom => "RTMP personalizado",
+        }
+    }
+
+    /// Servidor de ingesta por defecto. Vacío = el usuario debe pegarlo.
+    pub fn default_server(self) -> &'static str {
+        match self {
+            Platform::YouTube => "rtmps://a.rtmps.youtube.com:443/live2",
+            Platform::Twitch => "rtmps://live.twitch.tv:443/app",
+            Platform::Kick => "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app",
+            Platform::Instagram => "rtmps://live-upload.instagram.com:443/rtmp",
+            Platform::TikTok => "",
+            Platform::X => "rtmps://va.pscp.tv:443/x",
+            Platform::Custom => "",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Platform::YouTube => "YouTube Studio → Emitir en directo → Clave de emisión",
+            Platform::Twitch => "Panel de control del creador → Configuración → Emisión",
+            Platform::Kick => "Dashboard → Settings → Stream URL & Key",
+            Platform::Instagram => "Instagram web → Crear → Vídeo en directo → Clave de stream (caduca en cada directo)",
+            Platform::TikTok => "TikTok LIVE Studio / LIVE Producer → URL del servidor y clave (requiere acceso RTMP)",
+            Platform::X => "Media Studio → Producer → Sources → RTMP (requiere Premium)",
+            Platform::Custom => "Cualquier servidor RTMP o RTMPS",
+        }
+    }
+
+    /// Bitrate de vídeo máximo recomendado (kbps).
+    pub fn max_bitrate_kbps(self) -> u32 {
+        match self {
+            Platform::YouTube => 51_000,
+            Platform::Twitch => 8_500,
+            Platform::Kick => 8_000,
+            Platform::Instagram => 6_000,
+            Platform::TikTok => 6_000,
+            Platform::X => 12_000,
+            Platform::Custom => u32::MAX,
+        }
+    }
+
+    pub fn supports_hevc(self) -> bool {
+        matches!(self, Platform::YouTube | Platform::Custom)
+    }
+
+    /// Plataformas pensadas para vídeo vertical.
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Platform::Instagram | Platform::TikTok)
+    }
+
+    /// La clave sólo vale para un directo: hay que pegar una nueva cada vez.
+    pub fn single_use_key(self) -> bool {
+        matches!(self, Platform::Instagram)
+    }
+}
+
+/// Lienzo de salida: el principal (horizontal) o el vertical opcional, que se
+/// compone y codifica aparte con sus propias posiciones de fuentes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Canvas {
+    #[default]
+    Main,
+    Vertical,
+}
+
+impl Canvas {
+    pub const ALL: [Canvas; 2] = [Canvas::Main, Canvas::Vertical];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Canvas::Main => "Horizontal",
+            Canvas::Vertical => "Vertical",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Destination {
+    pub id: u64,
+    pub platform: Platform,
+    pub name: String,
+    pub enabled: bool,
+    pub server: String,
+    pub key: String,
+    /// Lienzo que recibe (sólo cuenta con el lienzo vertical activado).
+    #[serde(default)]
+    pub canvas: Canvas,
+    /// La clave ya se usó en un directo y la plataforma no deja repetirla
+    /// (ver [`Platform::single_use_key`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_used: bool,
+    /// Twitch Enhanced Broadcasting: Midulive codifica las calidades que pide
+    /// Twitch y las envía juntas por una sola conexión.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enhanced: bool,
+    /// Con Enhanced Broadcasting, envía también el lienzo vertical (Dual Format).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enhanced_vertical: bool,
+    /// Twitch: modo prueba (`bandwidthtest`). Twitch recibe la emisión pero no
+    /// la publica ni avisa a los seguidores.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bandwidth_test: bool,
+}
+
+impl Destination {
+    pub fn new(platform: Platform) -> Self {
+        Self {
+            id: new_id(),
+            platform,
+            name: platform.label().to_string(),
+            enabled: false,
+            server: platform.default_server().to_string(),
+            key: String::new(),
+            canvas: if platform.is_vertical() { Canvas::Vertical } else { Canvas::Main },
+            key_used: false,
+            enhanced: false,
+            enhanced_vertical: false,
+            bandwidth_test: false,
+        }
+    }
+
+    /// Emisión de prueba de Twitch: no sale en directo.
+    pub fn test_mode(&self) -> bool {
+        self.platform == Platform::Twitch && self.bandwidth_test
+    }
+
+    /// El destino tal como se conecta: en modo prueba, la clave lleva
+    /// `bandwidthtest=true` (como OBS; con Enhanced Broadcasting se conserva).
+    pub fn for_stream(&self) -> Destination {
+        let mut dest = self.clone();
+        let key = dest.key.trim();
+        if self.test_mode() && !key.contains("bandwidthtest") {
+            let sep = if key.contains('?') { '&' } else { '?' };
+            dest.key = format!("{key}{sep}bandwidthtest=true");
+        }
+        dest
+    }
+
+    /// Usa Enhanced Broadcasting (sólo Twitch, en el lienzo principal).
+    pub fn uses_enhanced(&self, config: &Config) -> bool {
+        self.platform == Platform::Twitch && self.enhanced && config.dest_canvas(self) == Canvas::Main
+    }
+
+    /// Cambia la clave; una distinta deja de estar gastada.
+    pub fn set_key(&mut self, key: String) {
+        if key != self.key {
+            self.key = key;
+            self.key_used = false;
+        }
+    }
+
+    /// Clave de un directo anterior que no se puede volver a usar.
+    pub fn key_spent(&self) -> bool {
+        self.key_used && self.platform.single_use_key() && !self.key.trim().is_empty()
+    }
+
+    /// La clave copiada del portapapeles, comprobada: sin espacios, que no sea
+    /// la URL del servidor (si se copió la URL completa, se toma lo que va
+    /// detrás) ni la del directo anterior.
+    pub fn key_from_clipboard(&self, text: &str) -> Result<String, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("El portapapeles está vacío.".into());
+        }
+        let server = self.server.trim().trim_end_matches('/');
+        let key = match text.strip_prefix(server).and_then(|rest| rest.strip_prefix('/')) {
+            Some(rest) if !server.is_empty() => rest.trim_matches('/'),
+            _ => text,
+        };
+        if key.contains("://") {
+            return Err("Es una URL de servidor: copia la clave de emisión.".into());
+        }
+        if key.len() < 8 || key.chars().any(char::is_whitespace) {
+            return Err("No parece una clave de emisión.".into());
+        }
+        if key == self.key && self.key_used {
+            return Err("Es la clave del directo anterior: copia la nueva.".into());
+        }
+        Ok(key.to_string())
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.server.trim().is_empty() && !self.key.trim().is_empty()
+    }
+
+    /// Puesto a propósito en el lienzo vertical sin que su plataforma lo sea
+    /// (una segunda señal de YouTube, por ejemplo): sólo tiene sentido con el
+    /// lienzo vertical activo, que se enciende y apaga con él.
+    pub fn needs_vertical(&self) -> bool {
+        self.canvas == Canvas::Vertical && !self.platform.is_vertical()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EncoderKind {
+    /// H.264 por hardware (VideoToolbox, Apple Silicon / Intel QSV).
+    H264Hardware,
+    /// H.264 por software (VideoToolbox, sin aceleración).
+    H264Software,
+    /// HEVC por hardware (Enhanced RTMP; sólo algunas plataformas).
+    HevcHardware,
+}
+
+impl EncoderKind {
+    pub const ALL: [EncoderKind; 3] =
+        [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EncoderKind::H264Hardware => "Apple VT H.264 (hardware)",
+            EncoderKind::H264Software => "Apple VT H.264 (software)",
+            EncoderKind::HevcHardware => "Apple VT HEVC (hardware, Enhanced RTMP)",
+        }
+    }
+
+    pub fn is_hevc(self) -> bool {
+        matches!(self, EncoderKind::HevcHardware)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum H264Profile {
+    Baseline,
+    Main,
+    High,
+}
+
+impl H264Profile {
+    pub const ALL: [H264Profile; 3] = [H264Profile::Baseline, H264Profile::Main, H264Profile::High];
+    pub fn label(self) -> &'static str {
+        match self {
+            H264Profile::Baseline => "Baseline",
+            H264Profile::Main => "Main",
+            H264Profile::High => "High",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RateControl {
+    /// Bitrate constante (recomendado para streaming).
+    Cbr,
+    /// Bitrate medio con picos limitados.
+    Abr,
+}
+
+impl RateControl {
+    pub const ALL: [RateControl; 2] = [RateControl::Cbr, RateControl::Abr];
+    pub fn label(self) -> &'static str {
+        match self {
+            RateControl::Cbr => "CBR (constante)",
+            RateControl::Abr => "ABR (medio)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordFormat {
+    /// MP4 nativo (el índice se escribe al terminar la grabación).
+    Mp4,
+    /// FLV: resistente a cortes, sin postproceso.
+    Flv,
+}
+
+impl RecordFormat {
+    pub const ALL: [RecordFormat; 2] = [RecordFormat::Mp4, RecordFormat::Flv];
+    pub fn label(self) -> &'static str {
+        match self {
+            RecordFormat::Mp4 => "MP4",
+            RecordFormat::Flv => "FLV (a prueba de cortes)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoSettings {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Limita el preview a 30 fps cuando no se emite ni se graba.
+    pub eco_preview: bool,
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self { width: 1920, height: 1080, fps: 30, eco_preview: true }
+    }
+}
+
+pub const RESOLUTIONS: [(u32, u32, &str); 7] = [
+    (1280, 720, "1280×720 (720p)"),
+    (1920, 1080, "1920×1080 (1080p)"),
+    (2560, 1440, "2560×1440 (1440p)"),
+    (3840, 2160, "3840×2160 (4K)"),
+    (720, 1280, "720×1280 (vertical 720p)"),
+    (1080, 1920, "1080×1920 (vertical 1080p)"),
+    (1080, 1080, "1080×1080 (cuadrado)"),
+];
+
+pub const FRAME_RATES: [u32; 5] = [24, 25, 30, 50, 60];
+
+/// Segundo lienzo, vertical, que se emite a la vez que el principal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerticalSettings {
+    pub enabled: bool,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate_kbps: u32,
+}
+
+impl Default for VerticalSettings {
+    fn default() -> Self {
+        Self { enabled: false, width: 1080, height: 1920, bitrate_kbps: 6000 }
+    }
+}
+
+pub const VERTICAL_RESOLUTIONS: [(u32, u32, &str); 3] = [
+    (720, 1280, "720×1280 (720p)"),
+    (1080, 1920, "1080×1920 (1080p)"),
+    (1080, 1350, "1080×1350 (4:5)"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionKind {
+    /// Cambio instantáneo.
+    Cut,
+    /// Fundido cruzado entre las dos escenas.
+    #[default]
+    Fade,
+    /// La escena saliente se funde a negro y la entrante aparece desde negro.
+    FadeToBlack,
+}
+
+impl TransitionKind {
+    pub const ALL: [TransitionKind; 3] = [TransitionKind::Cut, TransitionKind::Fade, TransitionKind::FadeToBlack];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TransitionKind::Cut => "Corte",
+            TransitionKind::Fade => "Fundido",
+            TransitionKind::FadeToBlack => "Fundido a negro",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransitionSettings {
+    pub kind: TransitionKind,
+    pub duration_ms: u32,
+}
+
+impl Default for TransitionSettings {
+    fn default() -> Self {
+        Self { kind: TransitionKind::Fade, duration_ms: 300 }
+    }
+}
+
+pub const TRANSITION_DURATIONS: [u32; 6] = [150, 300, 500, 750, 1000, 1500];
+
+impl TransitionSettings {
+    /// Duración efectiva (cero para el corte).
+    pub fn duration(&self) -> std::time::Duration {
+        match self.kind {
+            TransitionKind::Cut => std::time::Duration::ZERO,
+            _ => std::time::Duration::from_millis(self.duration_ms.clamp(50, 5000) as u64),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputSettings {
+    pub encoder: EncoderKind,
+    pub rate_control: RateControl,
+    pub profile: H264Profile,
+    pub video_bitrate_kbps: u32,
+    pub keyframe_interval_sec: u32,
+    pub audio_bitrate_kbps: u32,
+    pub record_dir: String,
+    pub record_format: RecordFormat,
+    /// Reintentar la conexión automáticamente si un destino se cae.
+    pub auto_reconnect: bool,
+    pub max_reconnect_attempts: u32,
+    /// Baja el bitrate de vídeo mientras algún destino está saturado y lo
+    /// recupera poco a poco cuando la red se normaliza.
+    pub dynamic_bitrate: bool,
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        let record_dir = dirs::video_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .to_string_lossy()
+            .to_string();
+        Self {
+            encoder: EncoderKind::H264Hardware,
+            rate_control: RateControl::Cbr,
+            profile: H264Profile::High,
+            video_bitrate_kbps: 6000,
+            keyframe_interval_sec: 2,
+            audio_bitrate_kbps: 160,
+            record_dir,
+            record_format: RecordFormat::Mp4,
+            auto_reconnect: true,
+            max_reconnect_attempts: 20,
+            dynamic_bitrate: true,
+        }
+    }
+}
+
+pub const AUDIO_BITRATES: [u32; 5] = [96, 128, 160, 192, 256];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub mic_enabled: bool,
+    /// uniqueID del dispositivo; None = micrófono por defecto del sistema.
+    pub mic_device: Option<String>,
+    pub mic_volume: f32,
+    pub mic_muted: bool,
+    pub system_enabled: bool,
+    pub system_volume: f32,
+    pub system_muted: bool,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            mic_enabled: true,
+            mic_device: None,
+            mic_volume: 1.0,
+            mic_muted: false,
+            // Desactivado de serie: requiere el permiso de grabación de pantalla y
+            // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
+            system_enabled: false,
+            system_volume: 1.0,
+            system_muted: false,
+        }
+    }
+}
+
+/// Milisegundos desde la época UNIX (reloj de pared: sobrevive a reinicios de la app).
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Tipografía de la cuenta atrás. Todas usan cifras de ancho fijo para que el
+/// número no «baile» al cambiar cada segundo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CountdownFont {
+    #[default]
+    System,
+    Rounded,
+    Serif,
+    Mono,
+}
+
+impl CountdownFont {
+    pub const ALL: [CountdownFont; 4] =
+        [CountdownFont::System, CountdownFont::Rounded, CountdownFont::Serif, CountdownFont::Mono];
+    pub fn label(self) -> &'static str {
+        match self {
+            CountdownFont::System => "Sistema",
+            CountdownFont::Rounded => "Redondeada",
+            CountdownFont::Serif => "Serif",
+            CountdownFont::Mono => "Monoespaciada",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CountdownWeight {
+    Regular,
+    Semibold,
+    #[default]
+    Bold,
+    Black,
+}
+
+impl CountdownWeight {
+    pub const ALL: [CountdownWeight; 4] =
+        [CountdownWeight::Regular, CountdownWeight::Semibold, CountdownWeight::Bold, CountdownWeight::Black];
+    pub fn label(self) -> &'static str {
+        match self {
+            CountdownWeight::Regular => "Normal",
+            CountdownWeight::Semibold => "Seminegrita",
+            CountdownWeight::Bold => "Negrita",
+            CountdownWeight::Black => "Extra negrita",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CountdownFormat {
+    /// H:MM:SS si queda al menos una hora; si no, MM:SS.
+    #[default]
+    Auto,
+    HoursMinutesSeconds,
+    MinutesSeconds,
+    Seconds,
+}
+
+impl CountdownFormat {
+    pub const ALL: [CountdownFormat; 4] = [
+        CountdownFormat::Auto,
+        CountdownFormat::HoursMinutesSeconds,
+        CountdownFormat::MinutesSeconds,
+        CountdownFormat::Seconds,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            CountdownFormat::Auto => "Automático",
+            CountdownFormat::HoursMinutesSeconds => "HH:MM:SS",
+            CountdownFormat::MinutesSeconds => "MM:SS",
+            CountdownFormat::Seconds => "Segundos",
+        }
+    }
+
+    pub fn format(self, secs: u64) -> String {
+        let (h, m, s) = (secs / 3600, (secs / 60) % 60, secs % 60);
+        match self {
+            CountdownFormat::Auto if h > 0 => format!("{h}:{m:02}:{s:02}"),
+            CountdownFormat::Auto => format!("{m:02}:{s:02}"),
+            CountdownFormat::HoursMinutesSeconds => format!("{h:02}:{m:02}:{s:02}"),
+            CountdownFormat::MinutesSeconds => format!("{:02}:{s:02}", secs / 60),
+            CountdownFormat::Seconds => secs.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CountdownStyle {
+    /// Tamaño de letra en píxeles de lienzo.
+    pub size: f32,
+    pub rgb: u32,
+    pub font: CountdownFont,
+    pub weight: CountdownWeight,
+    pub format: CountdownFormat,
+    /// Texto delante del tiempo, p. ej. «Empezamos en ».
+    pub prefix: String,
+    /// Texto al llegar a cero; vacío = se queda el tiempo a cero.
+    pub end_text: String,
+    /// Caja redondeada detrás del texto.
+    pub background: bool,
+    pub bg_rgb: u32,
+    pub bg_opacity: f32,
+    pub bg_radius: f32,
+    pub bg_padding: f32,
+}
+
+impl Default for CountdownStyle {
+    fn default() -> Self {
+        Self {
+            size: 120.0,
+            rgb: 0xFFFFFF,
+            font: CountdownFont::default(),
+            weight: CountdownWeight::default(),
+            format: CountdownFormat::default(),
+            prefix: String::new(),
+            end_text: String::new(),
+            background: true,
+            bg_rgb: 0x000000,
+            bg_opacity: 0.6,
+            bg_radius: 28.0,
+            bg_padding: 36.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CountdownState {
+    /// Parada: muestra la duración completa.
+    #[default]
+    Stopped,
+    /// En marcha: llega a cero en este instante (ms UNIX).
+    Running { ends_at_ms: u64 },
+    Paused { remaining_ms: u64 },
+}
+
+/// Mayor duración admitida: 99:59:59.
+pub const COUNTDOWN_MAX_SECS: u64 = 99 * 3600 + 59 * 60 + 59;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Countdown {
+    pub duration_secs: u64,
+    pub state: CountdownState,
+    pub style: CountdownStyle,
+    /// Se pone en marcha al pasar a verse (mostrarla o cambiar a su escena).
+    pub auto_start: bool,
+    /// Vuelve a la duración completa al pasar a verse.
+    pub auto_reset: bool,
+}
+
+impl Default for Countdown {
+    fn default() -> Self {
+        Self {
+            duration_secs: 5 * 60,
+            state: CountdownState::Stopped,
+            style: CountdownStyle::default(),
+            auto_start: true,
+            auto_reset: true,
+        }
+    }
+}
+
+impl Countdown {
+    pub fn remaining_ms(&self, now: u64) -> u64 {
+        match self.state {
+            CountdownState::Stopped => self.duration_secs * 1000,
+            CountdownState::Running { ends_at_ms } => ends_at_ms.saturating_sub(now),
+            CountdownState::Paused { remaining_ms } => remaining_ms,
+        }
+    }
+
+    /// Segundos a mostrar: se redondea hacia arriba, así el cero sólo aparece al terminar.
+    pub fn remaining_secs(&self, now: u64) -> u64 {
+        self.remaining_ms(now).div_ceil(1000)
+    }
+
+    pub fn is_running(&self, now: u64) -> bool {
+        matches!(self.state, CountdownState::Running { .. }) && self.remaining_ms(now) > 0
+    }
+
+    pub fn is_finished(&self, now: u64) -> bool {
+        !matches!(self.state, CountdownState::Stopped) && self.remaining_ms(now) == 0
+    }
+
+    /// Arranca o reanuda. Si ya había terminado, vuelve a empezar desde la duración completa.
+    pub fn start(&mut self, now: u64) {
+        let remaining = match self.state {
+            CountdownState::Running { .. } if self.is_running(now) => return,
+            CountdownState::Paused { remaining_ms } if remaining_ms > 0 => remaining_ms,
+            _ => self.duration_secs * 1000,
+        };
+        self.state = CountdownState::Running { ends_at_ms: now + remaining };
+    }
+
+    pub fn pause(&mut self, now: u64) {
+        if self.is_running(now) {
+            self.state = CountdownState::Paused { remaining_ms: self.remaining_ms(now) };
+        }
+    }
+
+    pub fn toggle(&mut self, now: u64) {
+        if self.is_running(now) { self.pause(now) } else { self.start(now) }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = CountdownState::Stopped;
+    }
+
+    /// Lo que hace al pasar a verse, según `auto_reset` y `auto_start`.
+    pub fn on_shown(&mut self, now: u64) {
+        if self.auto_reset {
+            self.reset();
+        }
+        if self.auto_start {
+            self.start(now);
+        }
+    }
+
+    /// Sólo el tiempo, sin prefijo ni texto final.
+    pub fn clock_text(&self, now: u64) -> String {
+        self.style.format.format(self.remaining_secs(now))
+    }
+
+    /// El prefijo (si lo hay) y el tiempo, separados por un espacio.
+    fn with_prefix(&self, clock: String) -> String {
+        match self.style.prefix.trim_end() {
+            "" => clock,
+            prefix => format!("{prefix} {clock}"),
+        }
+    }
+
+    /// Lo que se ve en pantalla en el instante `now`.
+    pub fn display_text(&self, now: u64) -> String {
+        if self.is_finished(now) && !self.style.end_text.trim().is_empty() {
+            return self.style.end_text.clone();
+        }
+        self.with_prefix(self.clock_text(now))
+    }
+
+    /// Textos que determinan el tamaño de la caja: la duración completa y el texto final.
+    pub fn layout_texts(&self) -> Vec<String> {
+        let mut texts = vec![self.with_prefix(self.style.format.format(self.duration_secs))];
+        if !self.style.end_text.trim().is_empty() {
+            texts.push(self.style.end_text.clone());
+        }
+        texts
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SourceKind {
+    Display { display_id: u32, show_cursor: bool },
+    Window { window_id: u32, title: String },
+    Camera { device_id: String },
+    Image { path: String },
+    /// Archivo de vídeo; su audio entra en la mezcla salvo que esté silenciado.
+    Video {
+        path: String,
+        #[serde(default = "yes")]
+        looping: bool,
+        #[serde(default)]
+        muted: bool,
+    },
+    Color { rgb: u32 },
+    Text { text: String, size: f32, rgb: u32 },
+    Countdown(Countdown),
+    /// Mensaje del chat elegido en el panel de chat para mostrarlo en el directo.
+    Chat(ChatOverlayStyle),
+    /// Página web (overlays, alertas). Sólo se carga mientras se ve.
+    Browser(BrowserSource),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserSource {
+    /// URL http(s) o ruta de un archivo HTML local.
+    pub url: String,
+    /// Tamaño de la página en píxeles CSS.
+    pub width: u32,
+    pub height: u32,
+    /// Fotogramas por segundo a los que se captura la página.
+    pub fps: u32,
+    /// CSS que se inyecta en la página (fondo transparente por defecto).
+    pub css: String,
+}
+
+pub const BROWSER_DEFAULT_CSS: &str = "body { background-color: rgba(0, 0, 0, 0); margin: 0 auto; overflow: hidden; }";
+pub const BROWSER_FPS: [u32; 5] = [10, 15, 24, 30, 60];
+
+impl Default for BrowserSource {
+    fn default() -> Self {
+        Self { url: String::new(), width: 1920, height: 1080, fps: 30, css: BROWSER_DEFAULT_CSS.into() }
+    }
+}
+
+impl BrowserSource {
+    /// URL lista para cargar: añade `https://` si falta y acepta rutas locales.
+    pub fn resolved_url(&self) -> Option<String> {
+        let url = self.url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        if url.starts_with('/') || url.starts_with('~') {
+            let path = if let Some(rest) = url.strip_prefix("~/") {
+                dirs::home_dir()?.join(rest).to_string_lossy().to_string()
+            } else {
+                url.to_string()
+            };
+            return Some(format!("file://{path}"));
+        }
+        if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
+            return Some(url.to_string());
+        }
+        Some(format!("https://{url}"))
+    }
+}
+
+/// Forma de la máscara de una fuente.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mask {
+    #[default]
+    None,
+    Rounded,
+    Circle,
+}
+
+impl Mask {
+    pub const ALL: [Mask; 3] = [Mask::None, Mask::Rounded, Mask::Circle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mask::None => "Rectangular",
+            Mask::Rounded => "Esquinas redondeadas",
+            Mask::Circle => "Círculo",
+        }
+    }
+}
+
+/// Efectos de las fuentes con imagen: quitar el fondo (cámara), máscara,
+/// borde y sombra. Se aplican en la GPU al componer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Effects {
+    /// Recorta a la persona con Vision (sin croma).
+    pub remove_background: bool,
+    /// Recorte más ligero: la mitad de CPU a cambio de bordes algo peores.
+    pub fast_cutout: bool,
+    pub mask: Mask,
+    /// Radio de las esquinas redondeadas, en píxeles de lienzo.
+    pub radius: f32,
+    /// Grosor del borde en píxeles de lienzo (0 = sin borde).
+    pub border_width: f32,
+    pub border_rgb: u32,
+    pub shadow: bool,
+}
+
+impl Default for Effects {
+    fn default() -> Self {
+        Self {
+            remove_background: false,
+            fast_cutout: false,
+            mask: Mask::None,
+            radius: 32.0,
+            border_width: 0.0,
+            border_rgb: 0xFFFFFF,
+            shadow: false,
+        }
+    }
+}
+
+impl Effects {
+    pub fn is_default(&self) -> bool {
+        *self == Effects::default()
+    }
+
+}
+
+/// Posición, tamaño, recorte y visibilidad de una fuente en un lienzo.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Layout {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default)]
+    pub crop: Crop,
+    #[serde(default = "yes")]
+    pub visible: bool,
+}
+
+impl Layout {
+    /// Lleva una caja del lienzo `from` al lienzo `to` encajando el primero
+    /// entero en el segundo (centrado, sin deformar).
+    pub fn mapped(&self, from: (u32, u32), to: (u32, u32)) -> Layout {
+        let (fw, fh) = (from.0.max(1) as f32, from.1.max(1) as f32);
+        let ((ox, oy, _, _), scale) = contain((0.0, 0.0, to.0 as f32, to.1 as f32), (fw, fh));
+        Layout {
+            x: (ox + self.x * scale).round(),
+            y: (oy + self.y * scale).round(),
+            w: (self.w * scale).round().max(1.0),
+            h: (self.h * scale).round().max(1.0),
+            ..*self
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatOverlayStyle {
+    /// Tamaño de letra del mensaje en píxeles de lienzo (el nombre va algo menor).
+    pub size: f32,
+}
+
+impl Default for ChatOverlayStyle {
+    fn default() -> Self {
+        Self { size: 34.0 }
+    }
+}
+
+/// Mensaje del chat que se está mostrando en el directo. Es estado de la
+/// sesión: no se guarda ni entra en deshacer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatHighlight {
+    pub name: String,
+    pub color: u32,
+    pub text: String,
+}
+
+impl SourceKind {
+    /// Las fuentes con contenido propio admiten recorte. El color sólido no tiene
+    /// imagen y la cuenta atrás cambia de tamaño según el texto que muestra.
+    pub fn supports_crop(&self) -> bool {
+        !matches!(self, SourceKind::Color { .. } | SourceKind::Countdown(_) | SourceKind::Chat(_))
+    }
+
+    /// Fuentes con imagen propia: admiten máscara, borde y sombra.
+    pub fn supports_effects(&self) -> bool {
+        matches!(
+            self,
+            SourceKind::Display { .. }
+                | SourceKind::Window { .. }
+                | SourceKind::Camera { .. }
+                | SourceKind::Image { .. }
+                | SourceKind::Video { .. }
+                | SourceKind::Browser(_)
+        )
+    }
+
+    /// Quitar el fondo sólo tiene sentido con una persona delante de la cámara.
+    pub fn supports_background_removal(&self) -> bool {
+        matches!(self, SourceKind::Camera { .. } | SourceKind::Video { .. })
+    }
+
+    pub fn type_label(&self) -> &'static str {
+        match self {
+            SourceKind::Display { .. } => "Pantalla",
+            SourceKind::Window { .. } => "Ventana",
+            SourceKind::Camera { .. } => "Cámara",
+            SourceKind::Image { .. } => "Imagen",
+            SourceKind::Video { .. } => "Vídeo",
+            SourceKind::Color { .. } => "Color",
+            SourceKind::Text { .. } => "Texto",
+            SourceKind::Countdown(_) => "Cuenta atrás",
+            SourceKind::Chat(_) => "Mensaje del chat",
+            SourceKind::Browser(_) => "Navegador",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub id: u64,
+    pub name: String,
+    pub kind: SourceKind,
+    pub visible: bool,
+    pub locked: bool,
+    /// Rectángulo en coordenadas del lienzo principal (origen arriba-izquierda).
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    #[serde(default = "one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub crop: Crop,
+    /// Disposición en el lienzo vertical (`None` hasta que se activa).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical: Option<Layout>,
+    #[serde(default, skip_serializing_if = "Effects::is_default")]
+    pub effects: Effects,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Rectángulo (x, y, ancho, alto) en coordenadas de lienzo.
+pub type Rect = (f32, f32, f32, f32);
+
+/// Píxeles que siempre quedan visibles por eje, por mucho que se recorte.
+pub const MIN_VISIBLE: f32 = 8.0;
+
+/// Recorte en píxeles de la imagen original de la fuente (antes de escalarla).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Crop {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+/// "Contain": rectángulo y escala (lienzo / original) con que `content` cabe
+/// centrado dentro de `rect` sin deformarse.
+pub fn contain(rect: Rect, content: (f32, f32)) -> (Rect, f32) {
+    let (x, y, w, h) = rect;
+    let scale = (w / content.0.max(1.0)).min(h / content.1.max(1.0));
+    let (cw, ch) = (content.0 * scale, content.1 * scale);
+    ((x + (w - cw) / 2.0, y + (h - ch) / 2.0, cw, ch), scale)
+}
+
+impl Crop {
+    pub fn is_empty(&self) -> bool {
+        *self == Crop::default()
+    }
+
+    /// Recorte válido para una imagen de tamaño `native`: valores enteros, no
+    /// negativos y dejando al menos `MIN_VISIBLE` píxeles por eje.
+    pub fn clamped(self, native: (f32, f32)) -> Self {
+        let axis = |a: f32, b: f32, size: f32| {
+            let room = (size - MIN_VISIBLE.min(size)).max(0.0);
+            let a = a.round().clamp(0.0, room);
+            (a, b.round().clamp(0.0, room - a))
+        };
+        let (left, right) = axis(self.left, self.right, native.0);
+        let (top, bottom) = axis(self.top, self.bottom, native.1);
+        Self { left, top, right, bottom }
+    }
+
+    /// Tamaño de la parte visible de una imagen de tamaño `native`.
+    pub fn visible(&self, native: (f32, f32)) -> (f32, f32) {
+        let c = self.clamped(native);
+        (native.0 - c.left - c.right, native.1 - c.top - c.bottom)
+    }
+
+    /// Región visible normalizada (u0, v0, u1, v1) para muestrear la textura.
+    pub fn uv(&self, native: (f32, f32)) -> [f32; 4] {
+        let c = self.clamped(native);
+        let (w, h) = (native.0.max(1.0), native.1.max(1.0));
+        [c.left / w, c.top / h, 1.0 - c.right / w, 1.0 - c.bottom / h]
+    }
+
+    /// Caja que corresponde a pasar de este recorte a `to` sin cambiar la escala
+    /// ni la posición en el lienzo de lo que ya se veía (como el recorte de OBS).
+    pub fn recrop_rect(&self, to: Crop, rect: Rect, native: (f32, f32)) -> Rect {
+        let from = self.clamped(native);
+        let to = to.clamped(native);
+        let ((x, y, _, _), scale) = contain(rect, from.visible(native));
+        let (vw, vh) = to.visible(native);
+        (
+            (x + (to.left - from.left) * scale).round(),
+            (y + (to.top - from.top) * scale).round(),
+            (vw * scale).round().max(1.0),
+            (vh * scale).round().max(1.0),
+        )
+    }
+}
+
+impl Source {
+    /// Disposición en `canvas`. Sin disposición vertical propia se usa la principal.
+    pub fn layout(&self, canvas: Canvas) -> Layout {
+        let main = Layout { x: self.x, y: self.y, w: self.w, h: self.h, crop: self.crop, visible: self.visible };
+        match canvas {
+            Canvas::Main => main,
+            Canvas::Vertical => self.vertical.unwrap_or(main),
+        }
+    }
+
+    pub fn set_layout(&mut self, canvas: Canvas, layout: Layout) {
+        match canvas {
+            Canvas::Main => {
+                (self.x, self.y, self.w, self.h) = (layout.x, layout.y, layout.w, layout.h);
+                self.crop = layout.crop;
+                self.visible = layout.visible;
+            }
+            Canvas::Vertical => self.vertical = Some(layout),
+        }
+    }
+
+    /// Copia de la fuente tal como está en `canvas`: los campos de posición,
+    /// recorte y visibilidad pasan a ser los de ese lienzo.
+    pub fn view(&self, canvas: Canvas) -> Source {
+        let mut view = self.clone();
+        if canvas != Canvas::Main {
+            view.set_layout(Canvas::Main, self.layout(canvas));
+        }
+        view
+    }
+
+    /// Guarda una vista editada (ver [`Source::view`]) en la fuente.
+    pub fn apply_view(&mut self, canvas: Canvas, view: Source) {
+        match canvas {
+            Canvas::Main => *self = view,
+            Canvas::Vertical => {
+                let main = self.layout(Canvas::Main);
+                let layout = view.layout(Canvas::Main);
+                *self = view;
+                self.set_layout(Canvas::Main, main);
+                self.vertical = Some(layout);
+            }
+        }
+    }
+
+    pub fn rect(&self) -> Rect {
+        (self.x, self.y, self.w, self.h)
+    }
+
+    pub fn set_rect(&mut self, rect: Rect) {
+        (self.x, self.y, self.w, self.h) = rect;
+    }
+
+    /// Aplica un recorte manteniendo en su sitio y a su escala lo que ya se veía.
+    /// Sin tamaño original conocido sólo se guarda el recorte.
+    pub fn set_crop(&mut self, crop: Crop, native: Option<(f32, f32)>) {
+        match native {
+            Some(native) => {
+                let rect = self.crop.recrop_rect(crop, self.rect(), native);
+                self.set_rect(rect);
+                self.crop = crop.clamped(native);
+            }
+            None => {
+                self.crop = Crop {
+                    left: crop.left.round().max(0.0),
+                    top: crop.top.round().max(0.0),
+                    right: crop.right.round().max(0.0),
+                    bottom: crop.bottom.round().max(0.0),
+                };
+            }
+        }
+    }
+
+    pub fn new(name: impl Into<String>, kind: SourceKind, canvas: (u32, u32)) -> Self {
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let (x, y, w, h) = match &kind {
+            SourceKind::Camera { .. } => {
+                let w = (cw * 0.28).round();
+                let h = (w * 9.0 / 16.0).round();
+                (cw - w - 32.0, ch - h - 32.0, w, h)
+            }
+            SourceKind::Text { size, text, .. } => {
+                (48.0, 48.0, (text.chars().count() as f32 * size * 0.6).max(64.0), size * 1.3)
+            }
+            SourceKind::Countdown(countdown) => {
+                // Estimación; la UI la sustituye por la medida real del texto.
+                let style = &countdown.style;
+                let pad = if style.background { style.bg_padding.max(0.0) * 2.0 } else { 0.0 };
+                let chars = countdown.layout_texts().iter().map(|t| t.chars().count()).max().unwrap_or(5);
+                let (w, h) = ((chars as f32 * style.size * 0.62).max(64.0) + pad, style.size * 1.25 + pad);
+                (((cw - w) / 2.0).round(), ((ch - h) / 2.0).round(), w.round(), h.round())
+            }
+            // Abajo a la izquierda: el mensaje crece hacia arriba desde el borde inferior.
+            SourceKind::Chat(_) => {
+                let (w, h) = ((cw * 0.34).round(), (ch * 0.42).round());
+                ((cw * 0.03).round(), (ch - h - ch * 0.06).round(), w, h)
+            }
+            _ => (0.0, 0.0, cw, ch),
+        };
+        Self {
+            id: new_id(),
+            name: name.into(),
+            kind,
+            visible: true,
+            locked: false,
+            x,
+            y,
+            w,
+            h,
+            opacity: 1.0,
+            crop: Crop::default(),
+            vertical: None,
+            effects: Effects::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Scene {
+    pub id: u64,
+    pub name: String,
+    /// Orden de pintado: el primero queda al fondo.
+    pub sources: Vec<Source>,
+}
+
+impl Scene {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { id: new_id(), name: name.into(), sources: Vec::new() }
+    }
+
+    /// La escena tal como se ve en `canvas` (ver [`Source::view`]).
+    pub fn for_canvas(&self, canvas: Canvas) -> Scene {
+        match canvas {
+            Canvas::Main => self.clone(),
+            Canvas::Vertical => Scene {
+                id: self.id,
+                name: self.name.clone(),
+                sources: self.sources.iter().map(|s| s.view(canvas)).collect(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub video: VideoSettings,
+    /// Lienzo vertical simultáneo (TikTok, Instagram, Shorts).
+    pub vertical: VerticalSettings,
+    pub transition: TransitionSettings,
+    pub output: OutputSettings,
+    pub audio: AudioSettings,
+    pub destinations: Vec<Destination>,
+    pub scenes: Vec<Scene>,
+    pub active_scene: u64,
+    pub ui: UiSettings,
+    /// Cuenta de Twitch conectada con «Conectar con Twitch».
+    pub twitch: Option<TwitchAccount>,
+    /// Canal de YouTube conectado con «Conectar con YouTube».
+    pub youtube: Option<YouTubeAccount>,
+}
+
+/// Sesión de YouTube (OAuth de Google). Se guarda con permisos 600, como el resto.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct YouTubeAccount {
+    pub channel_id: String,
+    pub title: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+/// Sesión de Twitch (OAuth, flujo de código de dispositivo). Se guarda con el
+/// resto de la configuración, que ya tiene permisos 600.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TwitchAccount {
+    pub user_id: String,
+    pub login: String,
+    pub display_name: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+/// Preferencias de la ventana que se recuerdan entre sesiones.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    /// Anchos (px) de las columnas del panel inferior, de izquierda a derecha.
+    /// Vacío: los anchos por defecto.
+    pub dock_columns: Vec<f32>,
+    /// Altura (px) del panel inferior, sin la barra de estado. 0: la de por defecto.
+    pub dock_height: f32,
+    /// Panel lateral de Twitch (chat e información del stream) visible.
+    pub twitch_panel: bool,
+    /// Lienzos ocultos en el preview cuando hay lienzo vertical (siempre se ve alguno).
+    pub hidden_canvases: Vec<Canvas>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let scene = Scene::new("Escena");
+        let active_scene = scene.id;
+        Self {
+            video: VideoSettings::default(),
+            vertical: VerticalSettings::default(),
+            transition: TransitionSettings::default(),
+            output: OutputSettings::default(),
+            audio: AudioSettings::default(),
+            destinations: Platform::ALL
+                .iter()
+                .filter(|p| **p != Platform::Custom)
+                .map(|p| Destination::new(*p))
+                .collect(),
+            scenes: vec![scene],
+            active_scene,
+            ui: UiSettings::default(),
+            twitch: None,
+            youtube: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        // MIDULIVE_CONFIG_DIR permite perfiles alternativos (y pruebas sin tocar el real).
+        if let Some(dir) = std::env::var_os("MIDULIVE_CONFIG_DIR") {
+            return PathBuf::from(dir).join("config.json");
+        }
+        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join("Midulive").join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let mut cfg: Config = std::fs::read(Self::path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        cfg.normalize();
+        cfg
+    }
+
+    /// Garantiza invariantes: al menos una escena y una escena activa válida.
+    pub fn normalize(&mut self) {
+        if self.scenes.is_empty() {
+            self.scenes.push(Scene::new("Escena"));
+        }
+        if !self.scenes.iter().any(|s| s.id == self.active_scene) {
+            self.active_scene = self.scenes[0].id;
+        }
+        self.video.fps = self.video.fps.clamp(1, 120);
+        self.video.width = self.video.width.clamp(160, 7680) & !1;
+        self.video.height = self.video.height.clamp(90, 4320) & !1;
+        self.vertical.width = self.vertical.width.clamp(160, 4320) & !1;
+        self.vertical.height = self.vertical.height.clamp(160, 7680) & !1;
+        self.vertical.bitrate_kbps = self.vertical.bitrate_kbps.clamp(200, 100_000);
+        self.ensure_vertical_layouts();
+        // Evita colisiones de ids con los ya guardados.
+        let max_id = self
+            .scenes
+            .iter()
+            .flat_map(|s| std::iter::once(s.id).chain(s.sources.iter().map(|x| x.id)))
+            .chain(self.destinations.iter().map(|d| d.id))
+            .max()
+            .unwrap_or(0);
+        new_id();
+        NEXT_ID.fetch_max(max_id + 1, Ordering::Relaxed);
+    }
+
+    /// Guarda de forma atómica y con permisos 0600 (contiene claves de emisión).
+    pub fn save(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        std::fs::rename(tmp, path)
+    }
+
+    pub fn active_scene(&self) -> &Scene {
+        self.scenes.iter().find(|s| s.id == self.active_scene).unwrap_or(&self.scenes[0])
+    }
+
+    pub fn active_scene_mut(&mut self) -> &mut Scene {
+        let id = self.active_scene;
+        let idx = self.scenes.iter().position(|s| s.id == id).unwrap_or(0);
+        &mut self.scenes[idx]
+    }
+
+    /// Tamaño de un lienzo.
+    pub fn canvas_size(&self, canvas: Canvas) -> (u32, u32) {
+        match canvas {
+            Canvas::Main => (self.video.width, self.video.height),
+            Canvas::Vertical => (self.vertical.width, self.vertical.height),
+        }
+    }
+
+    /// Lienzo que recibe un destino: con el vertical desactivado, todos el principal.
+    /// Destino principal de una plataforma, al que se vincula su cuenta: el
+    /// primero en horizontal o, si no hay, el primero.
+    pub fn primary_destination(&self, platform: Platform) -> Option<&Destination> {
+        let mut of_platform = self.destinations.iter().filter(|d| d.platform == platform);
+        let first = of_platform.clone().next();
+        of_platform.find(|d| d.canvas == Canvas::Main).or(first)
+    }
+
+    /// Añade, desactivada, una segunda señal de `platform` para el lienzo vertical.
+    pub fn add_vertical_destination(&mut self, platform: Platform) -> Destination {
+        let mut dest = Destination::new(platform);
+        dest.name = format!("{} vertical", platform.label());
+        dest.canvas = Canvas::Vertical;
+        // Justo detrás de los de su plataforma, para que se vean juntos.
+        let at = self.destinations.iter().rposition(|d| d.platform == platform).map_or(self.destinations.len(), |ix| ix + 1);
+        self.destinations.insert(at, dest.clone());
+        dest
+    }
+
+    pub fn dest_canvas(&self, dest: &Destination) -> Canvas {
+        if self.vertical.enabled { dest.canvas } else { Canvas::Main }
+    }
+
+    /// Bitrate de vídeo de un lienzo.
+    pub fn canvas_bitrate(&self, canvas: Canvas) -> u32 {
+        match canvas {
+            Canvas::Main => self.output.video_bitrate_kbps,
+            Canvas::Vertical => self.vertical.bitrate_kbps,
+        }
+    }
+
+    /// Con el lienzo vertical activo, da a cada fuente sin disposición vertical
+    /// la del lienzo principal encajada en el vertical.
+    pub fn ensure_vertical_layouts(&mut self) {
+        if !self.vertical.enabled {
+            return;
+        }
+        let (main, vertical) = (self.canvas_size(Canvas::Main), self.canvas_size(Canvas::Vertical));
+        for source in self.scenes.iter_mut().flat_map(|s| s.sources.iter_mut()) {
+            if source.vertical.is_none() {
+                source.vertical = Some(source.layout(Canvas::Main).mapped(main, vertical));
+            }
+        }
+    }
+
+    /// Fuente nueva con su disposición por defecto en cada lienzo.
+    pub fn new_source(&self, name: impl Into<String>, kind: SourceKind) -> Source {
+        let mut source = Source::new(name, kind.clone(), self.canvas_size(Canvas::Main));
+        if self.vertical.enabled {
+            let vertical = Source::new("", kind, self.canvas_size(Canvas::Vertical));
+            source.vertical = Some(vertical.layout(Canvas::Main));
+        }
+        source
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn twitch_test_mode_key() {
+        let mut d = Destination::new(Platform::Twitch);
+        d.key = " live_abc ".into();
+        assert_eq!(d.for_stream().key, " live_abc ", "sin modo prueba no cambia");
+        d.bandwidth_test = true;
+        assert_eq!(d.for_stream().key, "live_abc?bandwidthtest=true");
+        d.key = "live_abc?foo=1".into();
+        assert_eq!(d.for_stream().key, "live_abc?foo=1&bandwidthtest=true");
+        d.key = "live_abc?bandwidthtest=true".into();
+        assert_eq!(d.for_stream().key, "live_abc?bandwidthtest=true", "no se duplica");
+        let mut k = Destination::new(Platform::Kick);
+        k.key = "x".into();
+        k.bandwidth_test = true;
+        assert_eq!(k.for_stream().key, "x", "sólo existe en Twitch");
+    }
+    use super::*;
+
+    const FULL_HD: (f32, f32) = (1920.0, 1080.0);
+
+    #[test]
+    fn video_source_defaults_to_looping_with_sound() {
+        let kind: SourceKind = serde_json::from_str(r#"{"Video":{"path":"/clip.mp4"}}"#).unwrap();
+        assert_eq!(kind, SourceKind::Video { path: "/clip.mp4".into(), looping: true, muted: false });
+        assert_eq!(kind.type_label(), "Vídeo");
+        assert!(kind.supports_crop());
+    }
+
+    #[test]
+    fn crop_is_clamped_to_the_image() {
+        let crop = Crop { left: -5.0, top: 10.4, right: 5000.0, bottom: 1200.0 }.clamped(FULL_HD);
+        assert_eq!(crop, Crop { left: 0.0, top: 10.0, right: 1912.0, bottom: 1062.0 });
+        assert_eq!(crop.visible(FULL_HD), (MIN_VISIBLE, MIN_VISIBLE));
+    }
+
+    #[test]
+    fn crop_uv_covers_the_visible_region() {
+        let crop = Crop { left: 480.0, top: 270.0, right: 480.0, bottom: 0.0 };
+        assert_eq!(crop.uv(FULL_HD), [0.25, 0.25, 0.75, 1.0]);
+        assert_eq!(Crop::default().uv(FULL_HD), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn recrop_keeps_scale_and_position() {
+        // Pantalla 1920×1080 dibujada a la mitad en (100, 100).
+        let rect = (100.0, 100.0, 960.0, 540.0);
+        let crop = Crop { left: 200.0, top: 100.0, right: 0.0, bottom: 0.0 };
+        assert_eq!(Crop::default().recrop_rect(crop, rect, FULL_HD), (200.0, 150.0, 860.0, 490.0));
+        // Deshacer el recorte devuelve la caja original.
+        assert_eq!(crop.recrop_rect(Crop::default(), (200.0, 150.0, 860.0, 490.0), FULL_HD), rect);
+    }
+
+    #[test]
+    fn recrop_ignores_letterboxing_of_the_box() {
+        // Caja más ancha que la imagen: el contenido (16:9) va centrado con barras.
+        let rect = (0.0, 0.0, 1920.0, 540.0);
+        let crop = Crop { right: 960.0, ..Crop::default() };
+        assert_eq!(Crop::default().recrop_rect(crop, rect, FULL_HD), (480.0, 0.0, 480.0, 540.0));
+    }
+
+    #[test]
+    fn set_crop_without_native_size_only_stores_it() {
+        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new() }, (1920, 1080));
+        let rect = source.rect();
+        source.set_crop(Crop { left: 10.6, top: -3.0, ..Crop::default() }, None);
+        assert_eq!(source.rect(), rect);
+        assert_eq!(source.crop, Crop { left: 11.0, ..Crop::default() });
+    }
+
+    #[test]
+    fn old_configs_load_without_crop() {
+        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true }, (1920, 1080));
+        source.crop = Crop { left: 4.0, ..Crop::default() };
+        let mut json = serde_json::to_value(&source).unwrap();
+        json.as_object_mut().unwrap().remove("crop");
+        let loaded: Source = serde_json::from_value(json).unwrap();
+        assert!(loaded.crop.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod canvas_tests {
+    use super::*;
+
+    #[test]
+    fn layouts_are_per_canvas() {
+        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new() }, (1920, 1080));
+        let main = source.layout(Canvas::Main);
+        assert_eq!(source.layout(Canvas::Vertical), main, "sin posición vertical se usa la principal");
+
+        let mut view = source.view(Canvas::Vertical);
+        view.set_rect((10.0, 20.0, 300.0, 400.0));
+        view.visible = false;
+        view.name = "Cara".into();
+        source.apply_view(Canvas::Vertical, view);
+        assert_eq!(source.layout(Canvas::Main), main, "el principal no cambia");
+        let vertical = source.layout(Canvas::Vertical);
+        assert_eq!((vertical.x, vertical.y, vertical.w, vertical.h, vertical.visible), (10.0, 20.0, 300.0, 400.0, false));
+        assert_eq!(source.name, "Cara", "el resto de cambios van a la fuente");
+    }
+
+    #[test]
+    fn vertical_layouts_fit_the_main_canvas() {
+        let mut config = Config::default();
+        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true }, (1920, 1080));
+        source.set_rect((960.0, 540.0, 960.0, 540.0));
+        config.scenes[0].sources.push(source);
+        config.ensure_vertical_layouts();
+        assert!(config.scenes[0].sources[0].vertical.is_none(), "sólo con el vertical activado");
+        config.vertical.enabled = true;
+        config.ensure_vertical_layouts();
+        let layout = config.scenes[0].sources[0].vertical.unwrap();
+        assert_eq!((layout.x, layout.y, layout.w, layout.h), (540.0, 960.0, 540.0, 304.0));
+
+        // Las fuentes nuevas llevan su posición por defecto en cada lienzo.
+        let camera = config.new_source("Cámara", SourceKind::Camera { device_id: String::new() });
+        assert_eq!(camera.rect(), Source::new("", camera.kind.clone(), (1920, 1080)).rect());
+        let vertical = camera.layout(Canvas::Vertical);
+        assert!(vertical.x + vertical.w <= 1080.0 && vertical.y + vertical.h <= 1920.0);
+        let projected = config.scenes[0].for_canvas(Canvas::Vertical);
+        assert_eq!(projected.sources[0].rect(), (540.0, 960.0, 540.0, 304.0));
+    }
+
+    #[test]
+    fn destinations_use_the_vertical_canvas_only_when_enabled() {
+        let mut config = Config::default();
+        let tiktok = config.destinations.iter().find(|d| d.platform == Platform::TikTok).unwrap().clone();
+        assert_eq!(tiktok.canvas, Canvas::Vertical);
+        assert_eq!(config.dest_canvas(&tiktok), Canvas::Main);
+        config.vertical.enabled = true;
+        assert_eq!(config.dest_canvas(&tiktok), Canvas::Vertical);
+        assert_eq!(config.canvas_bitrate(Canvas::Vertical), config.vertical.bitrate_kbps);
+    }
+
+    #[test]
+    fn second_youtube_signal_goes_vertical() {
+        let mut config = Config::default();
+        let main_id = config.primary_destination(Platform::YouTube).unwrap().id;
+        let vertical = config.add_vertical_destination(Platform::YouTube);
+        assert_eq!((vertical.name.as_str(), vertical.canvas, vertical.enabled), ("YouTube vertical", Canvas::Vertical, false));
+        assert!(vertical.needs_vertical());
+        // Va justo detrás del YouTube principal, que sigue siendo el vinculado a la cuenta.
+        let ix = config.destinations.iter().position(|d| d.id == vertical.id).unwrap();
+        assert_eq!(config.destinations[ix - 1].id, main_id);
+        assert_eq!(config.primary_destination(Platform::YouTube).unwrap().id, main_id);
+        // Las plataformas verticales no dependen del interruptor.
+        assert!(!Destination::new(Platform::TikTok).needs_vertical());
+    }
+
+    #[test]
+    fn instagram_keys_are_single_use() {
+        let mut ig = Destination::new(Platform::Instagram);
+        ig.key = "17890001?s_vt=ig&a=Abc".into();
+        assert!(!ig.key_spent());
+        ig.key_used = true;
+        assert!(ig.key_spent());
+        assert_eq!(ig.key_from_clipboard("  17890001?s_vt=ig&a=Abc \n").unwrap_err(), "Es la clave del directo anterior: copia la nueva.");
+        assert_eq!(ig.key_from_clipboard("17890002?s_vt=ig&a=Xyz").unwrap(), "17890002?s_vt=ig&a=Xyz");
+        // URL completa: se queda lo que va detrás del servidor.
+        assert_eq!(
+            ig.key_from_clipboard("rtmps://live-upload.instagram.com:443/rtmp/17890003?s_vt=ig").unwrap(),
+            "17890003?s_vt=ig"
+        );
+        assert!(ig.key_from_clipboard("rtmps://live-upload.instagram.com:443/rtmp/").is_err());
+        assert!(ig.key_from_clipboard("hola que tal").is_err());
+        assert!(ig.key_from_clipboard("").is_err());
+        ig.set_key("17890002?s_vt=ig&a=Xyz".into());
+        assert!(!ig.key_spent());
+        // En otras plataformas la clave se reutiliza.
+        let mut yt = Destination::new(Platform::YouTube);
+        yt.key = "abcd-efgh".into();
+        yt.key_used = true;
+        assert!(!yt.key_spent());
+        // Sólo se guarda si está gastada.
+        assert!(serde_json::to_value(Destination::new(Platform::Instagram)).unwrap().get("key_used").is_none());
+    }
+
+    #[test]
+    fn old_configs_load_without_new_fields() {
+        let source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true }, (1920, 1080));
+        let json = serde_json::to_value(&source).unwrap();
+        assert!(json.get("vertical").is_none() && json.get("effects").is_none(), "no se guardan si no se usan");
+        let loaded: Source = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.effects, Effects::default());
+        let dest: Destination =
+            serde_json::from_str(r#"{"id":1,"platform":"Twitch","name":"Twitch","enabled":true,"server":"s","key":"k"}"#).unwrap();
+        assert_eq!(dest.canvas, Canvas::Main);
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.transition, TransitionSettings::default());
+        assert!(!config.vertical.enabled && config.output.dynamic_bitrate);
+    }
+
+    #[test]
+    fn browser_urls_are_normalized() {
+        let url = |u: &str| BrowserSource { url: u.into(), ..BrowserSource::default() }.resolved_url();
+        assert_eq!(url(""), None);
+        assert_eq!(url("streamlabs.com/alert"), Some("https://streamlabs.com/alert".into()));
+        assert_eq!(url("http://localhost:3000"), Some("http://localhost:3000".into()));
+        assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
+        assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
+    }
+
+    #[test]
+    fn transition_durations() {
+        let mut t = TransitionSettings::default();
+        assert_eq!(t.duration(), std::time::Duration::from_millis(300));
+        t.kind = TransitionKind::Cut;
+        assert!(t.duration().is_zero());
+    }
+}
+
+#[cfg(test)]
+mod countdown_tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn formats_remaining_time() {
+        assert_eq!(CountdownFormat::Auto.format(65), "01:05");
+        assert_eq!(CountdownFormat::Auto.format(3723), "1:02:03");
+        assert_eq!(CountdownFormat::HoursMinutesSeconds.format(65), "00:01:05");
+        assert_eq!(CountdownFormat::MinutesSeconds.format(3723), "62:03");
+        assert_eq!(CountdownFormat::Seconds.format(3723), "3723");
+    }
+
+    #[core::prelude::v1::test]
+    fn start_pause_resume_and_finish() {
+        let mut c = Countdown { duration_secs: 10, ..Countdown::default() };
+        assert_eq!(c.display_text(0), "00:10");
+        c.start(1_000);
+        assert!(c.is_running(1_000));
+        // Redondeo hacia arriba: a 9,5 s restantes se muestra 10.
+        assert_eq!(c.remaining_secs(1_500), 10);
+        assert_eq!(c.display_text(2_000), "00:09");
+        c.pause(4_000);
+        assert_eq!(c.state, CountdownState::Paused { remaining_ms: 7_000 });
+        assert_eq!(c.display_text(60_000), "00:07", "en pausa no avanza");
+        c.toggle(100_000);
+        assert_eq!(c.state, CountdownState::Running { ends_at_ms: 107_000 });
+        assert!(c.is_finished(107_000));
+        assert!(!c.is_running(107_000));
+        assert_eq!(c.display_text(200_000), "00:00");
+        c.style.end_text = "¡Empezamos!".into();
+        assert_eq!(c.display_text(200_000), "¡Empezamos!");
+        // Terminada, «iniciar» vuelve a empezar desde la duración completa.
+        c.toggle(300_000);
+        assert_eq!(c.state, CountdownState::Running { ends_at_ms: 310_000 });
+        c.reset();
+        assert_eq!(c.display_text(400_000), "00:10");
+    }
+
+    #[core::prelude::v1::test]
+    fn prefix_and_layout_texts() {
+        let mut c = Countdown { duration_secs: 3600, ..Countdown::default() };
+        c.style.prefix = "Empezamos en".into();
+        assert_eq!(c.display_text(0), "Empezamos en 1:00:00", "el espacio se añade solo");
+        c.style.prefix = "Empezamos en ".into();
+        assert_eq!(c.display_text(0), "Empezamos en 1:00:00");
+        assert_eq!(c.layout_texts(), vec!["Empezamos en 1:00:00".to_string()]);
+        c.style.end_text = "¡Ya!".into();
+        assert_eq!(c.layout_texts().len(), 2);
+    }
+
+    #[core::prelude::v1::test]
+    fn old_countdowns_load_with_defaults() {
+        let kind: SourceKind = serde_json::from_str(r#"{"Countdown":{"duration_secs":90}}"#).unwrap();
+        let SourceKind::Countdown(c) = kind else { panic!("no es una cuenta atrás") };
+        assert_eq!(c.duration_secs, 90);
+        assert_eq!(c.state, CountdownState::Stopped);
+        assert_eq!(c.style, CountdownStyle::default());
+        assert!(c.auto_start && c.auto_reset, "activadas por defecto");
+    }
+
+    #[core::prelude::v1::test]
+    fn on_shown_follows_auto_options() {
+        let paused = CountdownState::Paused { remaining_ms: 4_000 };
+        let shown = |auto_start, auto_reset| {
+            let mut c = Countdown { duration_secs: 10, state: paused, auto_start, auto_reset, ..Countdown::default() };
+            c.on_shown(1_000);
+            c.state
+        };
+        assert_eq!(shown(true, true), CountdownState::Running { ends_at_ms: 11_000 }, "desde el principio");
+        assert_eq!(shown(true, false), CountdownState::Running { ends_at_ms: 5_000 }, "reanuda");
+        assert_eq!(shown(false, true), CountdownState::Stopped);
+        assert_eq!(shown(false, false), paused);
+    }
+}
