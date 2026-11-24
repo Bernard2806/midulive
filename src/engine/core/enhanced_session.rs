@@ -4,7 +4,7 @@
 //! escala) y una única conexión multipista. Si algo falla, Twitch emite como
 //! cualquier otro destino.
 
-use super::{Engine, Governor, Hub, Inner, QueueSample, Session, ix};
+use super::{Engine, Governor, Hub, Session, ix};
 use crate::config::{Canvas, Config, Destination, EncoderKind, RateControl};
 use crate::engine::enhanced::{self, CanvasInfo, EnhancedState, Interleaver, Plan};
 use crate::engine::flv::{self, StreamInfo};
@@ -15,14 +15,17 @@ use crate::engine::{DestStats, Stats};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Las calidades de Twitch y su conexión.
 pub(super) struct Enhanced {
     dest_id: u64,
+    /// Con qué se arrancó: para volver a empezar si la conexión no se recupera.
+    dest: Destination,
+    config: Config,
     tracks: Vec<Track>,
-    hub: Arc<Hub>,
+    pub(super) hub: Arc<Hub>,
     /// Tamaño de los lienzos que usa (los compone aunque no tengan codificador propio).
     canvases: [Option<(u32, u32)>; 2],
     governor: Option<Mutex<Governor>>,
@@ -41,11 +44,16 @@ struct Track {
 /// Estado compartido con el hilo que pide la configuración.
 #[derive(Default)]
 pub(super) struct Shared {
+    /// Serializa la instalación (incluido el fallback RTMP) con la parada.
+    pub(super) installing: Mutex<()>,
     /// Destino de Twitch que espera su configuración.
     pending: Mutex<Option<u64>>,
     state: Mutex<Option<EnhancedState>>,
     /// Cambia al detener la emisión: invalida las configuraciones en vuelo.
     generation: AtomicU64,
+    /// En los tests, la configuración que «devuelve Twitch» (sin red).
+    #[cfg(test)]
+    plan_for_tests: Mutex<Option<Plan>>,
 }
 
 /// Codificadores que alimenta cada lienzo, con cada cuántos frames, y el
@@ -55,12 +63,13 @@ pub(super) type CanvasEncoders = [Option<(Vec<(Arc<VideoEncoder>, u32)>, (u32, u
 impl Session {
     /// No queda nada que codificar.
     pub(super) fn is_empty(&self) -> bool {
-        self.pipelines.iter().all(Option::is_none) && self.enhanced.is_none()
+        self.pipelines.iter().all(Option::is_none) && self.recording.is_none() && self.enhanced.is_none()
     }
 
     pub(super) fn canvas_encoders(&self) -> CanvasEncoders {
         [0, 1].map(|i| {
             let pipeline = self.pipelines[i].as_ref();
+            let recording = (i == 0).then_some(self.recording.as_ref()).flatten();
             let tracks: Vec<_> = self
                 .enhanced
                 .iter()
@@ -69,12 +78,18 @@ impl Session {
                 .map(|t| (t.encoder.clone(), t.divisor))
                 .collect();
             let size = pipeline
+                .or(recording)
                 .map(|p| (p.info.width, p.info.height))
                 .or_else(|| self.enhanced.as_ref().and_then(|e| e.canvases[i]))?;
-            if pipeline.is_none() && tracks.is_empty() {
+            if pipeline.is_none() && recording.is_none() && tracks.is_empty() {
                 return None;
             }
-            let encoders = pipeline.map(|p| (p.encoder.clone(), 1)).into_iter().chain(tracks).collect();
+            let encoders = pipeline
+                .into_iter()
+                .chain(recording)
+                .map(|p| (p.encoder.clone(), 1))
+                .chain(tracks)
+                .collect();
             Some((encoders, size))
         })
     }
@@ -150,6 +165,9 @@ impl Engine {
         let (engine, dest, config) = (self.clone(), dest.clone(), config.clone());
         let spawned = std::thread::Builder::new().name("midulive-twitch-enhanced".into()).spawn(move || {
             let fps = engine.inner.video.lock().fps.max(1);
+            #[cfg(test)]
+            let plan = engine.inner.enhanced.plan_for_tests.lock().clone().context("sin configuración de prueba");
+            #[cfg(not(test))]
             let plan = enhanced::request(dest.key.trim(), &canvases(&dest, &config, fps));
             engine.install_enhanced(&dest, &config, plan, generation);
         });
@@ -160,6 +178,7 @@ impl Engine {
     }
 
     fn install_enhanced(&self, dest: &Destination, config: &Config, plan: Result<Plan>, generation: u64) {
+        let _install = self.inner.enhanced.installing.lock();
         let error = {
             let mut guard = self.inner.session.lock();
             // Se detuvo la emisión o se quitó el destino mientras tanto.
@@ -186,11 +205,31 @@ impl Engine {
                 }
             }
         };
-        // Sin Enhanced Broadcasting, Twitch emite como cualquier otro destino.
+        // Sin Enhanced Broadcasting, Twitch emite como cualquier otro destino:
+        // con el codificador de su lienzo si cumple los límites de Twitch (H.264
+        // y su bitrate máximo) y, si no, con uno propio en H.264 a ese máximo.
         let reason = format!("{error:#}");
         log::warn!("Twitch Enhanced Broadcasting no disponible: {reason}");
         *self.inner.enhanced.state.lock() = Some(EnhancedState::Fallback(reason));
-        if let Err(e) = self.add_regular_destination(dest, config) {
+        let out = &config.output;
+        let fits = !out.encoder.is_hevc() && config.canvas_bitrate(Canvas::Main) <= dest.platform.max_bitrate_kbps();
+        let added = if fits {
+            self.add_regular_destination(dest, config)
+        } else {
+            let plan = fallback_plan(dest, config);
+            log::info!("{}: codificador propio de {} kbps (el lienzo supera su máximo o va en HEVC)", dest.name, plan.total_kbps());
+            let mut guard = self.inner.session.lock();
+            self.build_enhanced(&mut guard, dest, config, &plan).or_else(|e| {
+                if guard.as_ref().is_some_and(Session::is_empty) {
+                    self.inner.mixer.stop_encoding();
+                    *guard = None;
+                }
+                drop(guard);
+                log::warn!("{}: {e:#}; se usa el codificador del lienzo", dest.name);
+                self.add_regular_destination(dest, config)
+            })
+        };
+        if let Err(e) = added {
             log::warn!("{}: {e:#}", dest.name);
         }
         // Si la emisión se detuvo justo ahora, no se deja nada en marcha.
@@ -210,8 +249,11 @@ impl Engine {
         let fps = self.inner.video.lock().fps.max(1);
         let out = &config.output;
         let first = plan.tracks.first().context("Twitch no ha devuelto calidades")?;
-        let hub = Arc::new(Hub::default());
-        hub.push(flv::metadata_packet(&StreamInfo {
+        let hub = Arc::new(Hub {
+            interleaver: Some(Mutex::new(Interleaver::new(plan.tracks.len()))),
+            ..Hub::default()
+        });
+        hub.push(&flv::metadata_packet(&StreamInfo {
             width: first.width,
             height: first.height,
             fps: fps / first.divisor,
@@ -219,8 +261,6 @@ impl Engine {
             audio_kbps: out.audio_bitrate_kbps,
             hevc: first.kind.is_hevc(),
         }));
-        // Cada codificador entrega en su hilo: se ordena por tiempo antes de enviar.
-        let interleaver = Arc::new(Mutex::new(Interleaver::new(plan.tracks.len())));
         let mut tracks = Vec::with_capacity(plan.tracks.len());
         let mut sizes: [Option<(u32, u32)>; 2] = [None, None];
         for (track, t) in plan.tracks.iter().enumerate() {
@@ -233,18 +273,15 @@ impl Engine {
                 kind: t.kind,
                 profile: t.profile,
                 rate_control: RateControl::Cbr,
+                real_time: true,
+                quality: None,
             };
-            let (sink_hub, interleaver) = (hub.clone(), interleaver.clone());
+            let sink_hub = hub.clone();
             let encoder = VideoEncoder::new_track(
                 &cfg,
                 track as u8,
-                Box::new(move |pkt| {
-                    // Se envía con el cerrojo tomado: así no se adelantan entre hilos.
-                    let mut interleaver = interleaver.lock();
-                    for pkt in interleaver.push(pkt, Instant::now()) {
-                        sink_hub.push(pkt);
-                    }
-                }),
+                config.canvas_size(t.canvas),
+                Box::new(move |pkt| sink_hub.push(&pkt)),
             )
             .with_context(|| format!("No se pudo crear el codificador de {}×{}", t.width, t.height))?;
             sizes[ix(t.canvas)] = Some(match t.canvas {
@@ -266,16 +303,53 @@ impl Engine {
             // Como OBS: sin `fourCcList`; cada paquete lleva su códec.
             hevc: false,
             auto_reconnect: out.auto_reconnect,
-            max_reconnect_attempts: out.max_reconnect_attempts,
+            // Unos 35 s de reintentos; después se pide otra configuración a
+            // Twitch (su autorización puede haber caducado) y se empieza de nuevo.
+            max_reconnect_attempts: out.max_reconnect_attempts.min(6),
+            video_tracks: tracks.len(),
         };
         let headers = hub.headers.lock().clone();
-        let broadcaster = Broadcaster::start(&[target], options, headers, keyframe_requester(&self.inner));
+        let broadcaster = Broadcaster::start(
+            self.inner.output_workers.clone(), &[target], options, headers, keyframe_requester(&tracks),
+        );
         *hub.broadcaster.write() = Some(broadcaster);
         session.audio.add(&hub);
-        let governor = out.dynamic_bitrate.then(|| Mutex::new(Governor::new(plan.total_kbps())));
-        session.enhanced = Some(Enhanced { dest_id: dest.id, tracks, hub, canvases: sizes, governor });
+        let governor = out.dynamic_bitrate.then(|| Mutex::new(Governor::new(plan.total_kbps(), tracks.len())));
+        session.enhanced = Some(Enhanced {
+            dest_id: dest.id, dest: dest.clone(), config: config.clone(), tracks, hub, canvases: sizes, governor,
+        });
+        self.inner.publish_encoders(Some(session));
         self.inner.scene_version.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Si la conexión de Enhanced Broadcasting agotó sus reintentos (la ingesta
+    /// de Twitch caída un rato o una autorización caducada), la rehace desde
+    /// cero: pide otra configuración a Twitch y vuelve a conectar. Sin esto,
+    /// Twitch se quedaría fuera el resto del directo. Barato; ~1 vez por segundo.
+    pub(super) fn revive_enhanced(&self) {
+        let _install = self.inner.enhanced.installing.lock();
+        if !self.is_streaming() {
+            return;
+        }
+        let (dest, config) = {
+            let mut guard = self.inner.session.lock();
+            let Some(session) = guard.as_mut() else { return };
+            let Some(e) = session.enhanced.as_ref() else { return };
+            if !e.config.output.auto_reconnect {
+                return;
+            }
+            let failed = e.hub.broadcaster.read().as_ref()
+                .is_some_and(|b| b.statuses().iter().any(|s| matches!(s.state(), DestState::Failed(_))));
+            if !failed {
+                return;
+            }
+            let revived = (e.dest.clone(), e.config.clone());
+            session.stop_enhanced();
+            revived
+        };
+        log::warn!("{}: la conexión no se recuperó; se vuelve a pedir la configuración a Twitch", dest.name);
+        self.start_enhanced(&dest, &config);
     }
 
     /// Quita Twitch con Enhanced Broadcasting si es `id`. `true` si lo era.
@@ -332,45 +406,70 @@ impl Engine {
     }
 }
 
+/// Twitch sin Enhanced Broadcasting, con su propio codificador H.264 al
+/// bitrate del lienzo principal limitado al máximo de Twitch (una pista: va
+/// como RTMP normal).
+fn fallback_plan(dest: &Destination, config: &Config) -> Plan {
+    let out = &config.output;
+    let kind = if out.encoder == EncoderKind::H264Software { EncoderKind::H264Software } else { EncoderKind::H264Hardware };
+    Plan {
+        server: dest.server.clone(),
+        key: dest.key.clone(),
+        tracks: vec![enhanced::TrackPlan {
+            canvas: Canvas::Main,
+            width: config.video.width,
+            height: config.video.height,
+            kind,
+            profile: out.profile,
+            kbps: config.canvas_bitrate(Canvas::Main).min(dest.platform.max_bitrate_kbps()),
+            keyint_sec: out.keyframe_interval_sec.clamp(1, 10),
+            divisor: 1,
+        }],
+        warning: None,
+    }
+}
+
 /// Bitrate dinámico de las calidades de Twitch: todas a la vez, en proporción.
-pub(super) fn adapt_enhanced(session: &Session) {
+pub(super) fn adapt_enhanced(session: &Session, now: Instant) {
     let Some(e) = &session.enhanced else { return };
     let Some(governor) = &e.governor else { return };
     let broadcaster = e.hub.broadcaster.read();
     let Some(broadcaster) = broadcaster.as_ref() else { return };
-    let samples: Vec<QueueSample> = broadcaster
-        .queue_fill()
-        .iter()
-        .map(|(status, fill)| {
-            (status.id, status.state() == DestState::Live, *fill, status.dropped_frames.load(Ordering::Relaxed))
-        })
-        .collect();
-    let target: u32 = e.tracks.iter().map(|t| t.kbps).sum();
+    let samples = broadcaster.queue_samples();
     let current: u32 = e.tracks.iter().map(|t| t.encoder.bitrate_kbps()).sum();
-    if let Some(total) = governor.lock().step(&samples, current) {
-        let ratio = total as f32 / target.max(1) as f32;
+    if let Some(total) = governor.lock().step(&samples, current, now) {
+        // VideoToolbox admite como mínimo 100 kbps por pista. Distribuye sólo
+        // el resto del presupuesto y conserva el sobrante de cada redondeo.
+        let mut available = total.saturating_sub(100 * e.tracks.len() as u32);
+        let mut weight: u64 = e.tracks.iter().map(|t| u64::from(t.kbps.saturating_sub(100))).sum();
         for t in &e.tracks {
-            t.encoder.set_bitrate((t.kbps as f32 * ratio) as u32);
+            let share = u64::from(t.kbps.saturating_sub(100));
+            let extra = (u64::from(available) * share).checked_div(weight).unwrap_or(0) as u32;
+            let kbps = 100 + extra;
+            if kbps != t.encoder.bitrate_kbps() {
+                t.encoder.set_bitrate(kbps);
+            }
+            available -= extra;
+            weight -= share;
         }
         log::info!("Bitrate dinámico (Twitch, {} calidades): {current} → {total} kbps", e.tracks.len());
     }
 }
 
-/// Al (re)conectar, todas las calidades empiezan con un keyframe.
-fn keyframe_requester(inner: &Arc<Inner>) -> Arc<dyn Fn() + Send + Sync> {
-    let weak: Weak<Inner> = Arc::downgrade(inner);
-    Arc::new(move || {
-        let Some(inner) = weak.upgrade() else { return };
-        if let Some(e) = inner.session.lock().as_ref().and_then(|s| s.enhanced.as_ref()) {
-            for t in &e.tracks {
-                t.encoder.request_keyframe();
+/// Al conectar se piden todas las pistas; al recuperar una pérdida, sólo la afectada.
+fn keyframe_requester(tracks: &[Track]) -> Arc<dyn Fn(Option<u8>) + Send + Sync> {
+    let encoders: Vec<_> = tracks.iter().map(|t| Arc::downgrade(&t.encoder)).collect();
+    Arc::new(move |track| {
+        for (i, encoder) in encoders.iter().enumerate() {
+            if track.is_none_or(|id| i == id as usize) && let Some(encoder) = encoder.upgrade() {
+                encoder.request_keyframe();
             }
         }
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config::{H264Profile, Platform};
     use crate::engine::enhanced::TrackPlan;
@@ -381,72 +480,112 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    fn stream_config() -> Config {
+        let mut config = Config::default();
+        config.audio.mic_enabled = false;
+        config.audio.system_enabled = false;
+        config
+    }
+
     /// Servidor RTMP mínimo: acepta la publicación y reenvía lo que recibe.
-    fn fake_server() -> (u16, mpsc::Receiver<Message>) {
+    pub(crate) fn fake_server() -> (u16, mpsc::Receiver<Message>) {
+        fake_server_with_pause(None)
+    }
+
+    fn fake_server_with_pause(resume: Option<mpsc::Receiver<()>>) -> (u16, mpsc::Receiver<Message>) {
+        let (port, rx, _) = fake_publications(resume, 0);
+        (port, rx)
+    }
+
+    /// Acepta `cuts + 1` publicaciones; las `cuts` primeras se cortan al recibir
+    /// la señal del emisor devuelto.
+    fn fake_publications(
+        mut resume: Option<mpsc::Receiver<()>>, cuts: usize,
+    ) -> (u16, mpsc::Receiver<Message>, mpsc::Sender<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
+        let (cut_tx, cut_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let mut c0c1 = [0u8; 1537];
-            sock.read_exact(&mut c0c1).unwrap();
-            let mut s = vec![3u8];
-            s.extend_from_slice(&[0u8; 1536]);
-            s.extend_from_slice(&c0c1[1..]);
-            sock.write_all(&s).unwrap();
-            let mut c2 = [0u8; 1536];
-            sock.read_exact(&mut c2).unwrap();
-            let mut reader = ChunkReader::default();
-            let mut buf = [0u8; 64 * 1024];
-            let reply = |sock: &mut std::net::TcpStream, values: &[Amf]| {
-                let mut body = Vec::new();
-                values.iter().for_each(|v| v.encode(&mut body));
-                let mut out = Vec::new();
-                write_chunks(&mut out, 3, 20, 0, 0, &body, 128);
-                sock.write_all(&out).unwrap();
-            };
-            loop {
-                let n = match sock.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => n,
-                };
-                for msg in reader.feed(&buf[..n]).unwrap() {
-                    if msg.type_id == 20 {
-                        let cmd = crate::engine::flv::amf_decode_all(&msg.payload);
-                        let name = cmd.first().and_then(Amf::as_str).unwrap_or_default().to_string();
-                        let txn = cmd.get(1).and_then(Amf::as_f64).unwrap_or(0.0);
-                        match name.as_str() {
-                            "connect" => reply(&mut sock, &[Amf::str("_result"), Amf::Number(txn), Amf::Null, Amf::Null]),
-                            "createStream" => {
-                                reply(&mut sock, &[Amf::str("_result"), Amf::Number(txn), Amf::Null, Amf::Number(1.0)])
-                            }
-                            "publish" => {
-                                let key = cmd.get(3).and_then(Amf::as_str).unwrap_or_default().to_string();
-                                tx.send(Message { type_id: 0, stream_id: 0, timestamp: 0, payload: key.into_bytes() })
-                                    .ok();
-                                reply(
-                                    &mut sock,
-                                    &[
-                                        Amf::str("onStatus"),
-                                        Amf::Number(0.0),
-                                        Amf::Null,
-                                        Amf::Object(vec![
-                                            ("level".into(), Amf::str("status")),
-                                            ("code".into(), Amf::str("NetStream.Publish.Start")),
-                                        ]),
-                                    ],
-                                );
-                            }
-                            _ => {}
-                        }
-                    } else if matches!(msg.type_id, 8 | 9 | 18) && tx.send(msg).is_err() {
-                        return;
-                    }
-                }
+            for publication in 0..=cuts {
+                serve_publication(&listener, &tx, resume.take(), (publication < cuts).then_some(&cut_rx));
             }
         });
-        (port, rx)
+        (port, rx, cut_tx)
+    }
+
+    fn serve_publication(
+        listener: &TcpListener, tx: &mpsc::Sender<Message>, mut resume: Option<mpsc::Receiver<()>>,
+        cut: Option<&mpsc::Receiver<()>>,
+    ) {
+        // Una sonda HTTP local puede abrir el puerto antes que el emisor.
+        // Sólo un saludo RTMP inicia la publicación que se comprueba aquí.
+        let mut c0c1 = [0u8; 1537];
+        let mut sock = loop {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            if sock.read_exact(&mut c0c1[..1]).is_ok() && c0c1[0] == 3 {
+                break sock;
+            }
+        };
+        sock.read_exact(&mut c0c1[1..]).unwrap();
+        let mut s = vec![3u8];
+        s.extend_from_slice(&[0u8; 1536]);
+        s.extend_from_slice(&c0c1[1..]);
+        sock.write_all(&s).unwrap();
+        let mut c2 = [0u8; 1536];
+        sock.read_exact(&mut c2).unwrap();
+        let mut reader = ChunkReader::default();
+        let mut buf = [0u8; 64 * 1024];
+        let reply = |sock: &mut std::net::TcpStream, values: &[Amf]| {
+            let mut body = Vec::new();
+            values.iter().for_each(|v| v.encode(&mut body));
+            let mut out = Vec::new();
+            write_chunks(&mut out, 3, 20, 0, 0, &body, 128);
+            sock.write_all(&out).unwrap();
+        };
+        loop {
+            let n = match sock.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            for msg in reader.feed(&buf[..n]).unwrap() {
+                if msg.type_id == 20 {
+                    let cmd = crate::engine::flv::amf_decode_all(&msg.payload);
+                    let name = cmd.first().and_then(Amf::as_str).unwrap_or_default().to_string();
+                    let txn = cmd.get(1).and_then(Amf::as_f64).unwrap_or(0.0);
+                    match name.as_str() {
+                        "connect" => reply(&mut sock, &[Amf::str("_result"), Amf::Number(txn), Amf::Null, Amf::Null]),
+                        "createStream" => {
+                            reply(&mut sock, &[Amf::str("_result"), Amf::Number(txn), Amf::Null, Amf::Number(1.0)])
+                        }
+                        "publish" => {
+                            let key = cmd.get(3).and_then(Amf::as_str).unwrap_or_default().to_string();
+                            tx.send(Message { type_id: 0, stream_id: 0, timestamp: 0, payload: key.into_bytes() })
+                                .ok();
+                            reply(
+                                &mut sock,
+                                &[
+                                    Amf::str("onStatus"),
+                                    Amf::Number(0.0),
+                                    Amf::Null,
+                                    Amf::Object(vec![
+                                        ("level".into(), Amf::str("status")),
+                                        ("code".into(), Amf::str("NetStream.Publish.Start")),
+                                    ]),
+                                ],
+                            );
+                            if let Some(resume) = resume.take() {
+                                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if matches!(msg.type_id, 8 | 9 | 18) {
+                    if tx.send(msg).is_err() || cut.is_some_and(|c| c.try_recv().is_ok()) { return; }
+                }
+            }
+        }
     }
 
     /// Pista y tipo de un mensaje de vídeo: (pista, cabecera, keyframe, FourCC).
@@ -468,12 +607,9 @@ mod tests {
     /// calidades por una conexión multipista a un servidor RTMP local.
     #[test]
     fn multitrack_end_to_end() {
-        let mut config = Config::default();
-        config.audio.mic_enabled = false;
-        config.audio.system_enabled = false;
-        config.video.fps = 30;
+        let config = stream_config();
         let (engine, _preview) = Engine::new(&config);
-        let (port, rx) = fake_server();
+        let (port, rx, cut) = fake_publications(None, 1);
         let mut dest = Destination::new(Platform::Twitch);
         dest.key = "live_test".into();
         dest.enhanced = true;
@@ -503,42 +639,92 @@ mod tests {
         engine.install_enhanced(&dest, &config, Ok(plan), generation);
         assert!(matches!(engine.stats().enhanced, Some(EnhancedState::Active { .. })));
 
-        let publish = rx.recv_timeout(Duration::from_secs(10)).expect("publish");
-        assert_eq!(String::from_utf8(publish.payload).unwrap(), "live_test?clientConfigId=abc");
-        let mut seen_header = [false; 3];
-        let mut keyframes = [0u32; 3];
-        let mut last_ts = [0u32; 3];
-        let mut last_frame_ts = 0u32;
-        let mut metadata = false;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while keyframes.iter().any(|&k| k < 2) && Instant::now() < deadline {
-            let Ok(msg) = rx.recv_timeout(Duration::from_secs(5)) else { break };
-            match msg.type_id {
-                18 => metadata = true,
-                9 => {
-                    let (track, header, keyframe, fourcc) = parse_video(&msg.payload);
-                    let t = track as usize;
-                    assert!(t < 3, "pista {t}");
-                    assert_eq!(&fourcc, if t == 2 { b"hvc1" } else { b"avc1" }, "códec de la pista {t}");
-                    if header {
-                        seen_header[t] = true;
-                        continue;
+        // El servidor corta la primera publicación. En las dos se comprueban las
+        // cabeceras, el arranque por keyframe y el reloj compartido con AAC.
+        for publication in 0..2 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let publish = loop {
+                let msg = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("publish");
+                if msg.type_id == 0 { break msg; }
+            };
+            assert_eq!(String::from_utf8(publish.payload).unwrap(), "live_test?clientConfigId=abc");
+            let mut seen_header = [false; 3];
+            let mut seen_delta = [false; 3];
+            let mut last_ts = [None; 3];
+            let mut last_frame_ts = 0u32;
+            let mut last_audio_ts = None;
+            let mut metadata = false;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while seen_delta.contains(&false) || last_audio_ts.is_none() {
+                let remaining = deadline.checked_duration_since(Instant::now()).expect("tiempo de espera agotado");
+                let msg = rx.recv_timeout(remaining).expect("keyframe y vídeo intermedio por pista");
+                match msg.type_id {
+                    18 => metadata = true,
+                    8 if msg.payload.get(1) == Some(&1) => {
+                        assert!(last_ts.iter().any(Option::is_some), "AAC empieza con vídeo decodificable");
+                        assert!(msg.timestamp >= last_frame_ts, "AAC intercalado con el vídeo");
+                        if let Some(previous) = last_audio_ts {
+                            assert!(matches!(msg.timestamp - previous, 21 | 22), "1024 muestras a 48 kHz");
+                        }
+                        last_frame_ts = msg.timestamp;
+                        last_audio_ts = Some(msg.timestamp);
                     }
-                    assert!(metadata, "onMetaData antes que el vídeo");
-                    assert!(seen_header[t], "cabecera de la pista {t} antes que sus frames");
-                    if keyframes[t] == 0 {
-                        assert!(keyframe, "la pista {t} empieza en keyframe");
+                    9 => {
+                        let (track, header, keyframe, fourcc) = parse_video(&msg.payload);
+                        let t = track as usize;
+                        assert!(t < 3, "pista {t}");
+                        assert_eq!(&fourcc, if t == 2 { b"hvc1" } else { b"avc1" }, "códec de la pista {t}");
+                        if header {
+                            seen_header[t] = true;
+                            continue;
+                        }
+                        assert!(metadata, "onMetaData antes que el vídeo");
+                        assert!(seen_header[t], "cabecera de la pista {t} antes que sus frames");
+                        if let Some(previous) = last_ts[t] {
+                            assert!(msg.timestamp >= previous, "pista {t} en orden");
+                        } else {
+                            assert!(keyframe, "la pista {t} empieza en keyframe");
+                        }
+                        if last_ts.iter().all(Option::is_none) {
+                            assert_eq!(msg.timestamp, 0, "el primer keyframe fija el origen de la publicación");
+                        }
+                        seen_delta[t] |= !keyframe;
+                        last_ts[t] = Some(msg.timestamp);
+                        assert!(msg.timestamp >= last_frame_ts, "pistas intercaladas por tiempo");
+                        last_frame_ts = msg.timestamp;
                     }
-                    keyframes[t] += keyframe as u32;
-                    assert!(msg.timestamp >= last_ts[t], "pista {t} en orden");
-                    last_ts[t] = msg.timestamp;
-                    assert!(msg.timestamp >= last_frame_ts, "pistas intercaladas por tiempo");
-                    last_frame_ts = msg.timestamp;
+                    _ => {}
                 }
-                _ => {}
+            }
+            if publication == 0 {
+                cut.send(()).unwrap();
             }
         }
-        assert_eq!(keyframes.map(|k| k >= 2), [true; 3], "keyframes por pista: {keyframes:?}");
+
+        // Resincroniza en la última conexión y exige un keyframe nuevo en cada
+        // calidad (pedido con `keyframe_requester`), seguido de audio en el mismo tramo de tiempo.
+        assert!(engine.resync_stream());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut headers = [false; 3];
+        let mut keys = [None; 3];
+        loop {
+            let msg = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            assert_ne!(msg.type_id, 0, "la publicación RTMP sigue abierta");
+            if msg.type_id == 9 {
+                let (track, header, key, _) = parse_video(&msg.payload);
+                let t = track as usize;
+                if header {
+                    headers[t] = true;
+                } else if headers[t] && keys[t].is_none() {
+                    assert!(key && msg.timestamp > 0);
+                    keys[t] = Some(msg.timestamp);
+                }
+            }
+            if keys.iter().all(Option::is_some) && msg.type_id == 8 && msg.payload.get(1) == Some(&1) {
+                assert!(msg.timestamp >= keys.iter().flatten().copied().max().unwrap());
+                break;
+            }
+        }
 
         let stats = engine.stats();
         let twitch: Vec<_> = stats.dests.iter().filter(|d| d.id == dest.id).collect();
@@ -554,12 +740,57 @@ mod tests {
         engine.shutdown();
     }
 
+    #[test]
+    fn stalled_receiver_recovers_the_affected_track() {
+        use crate::engine::output::{Headers, OutputWorkers};
+
+        let (resume, pause) = mpsc::channel();
+        let (port, received) = fake_server_with_pause(Some(pause));
+        let mut dest = Destination::new(Platform::Twitch);
+        dest.server = format!("rtmp://127.0.0.1:{port}/app");
+        dest.key = "local".into();
+        let (request, requested) = mpsc::channel();
+        let workers = OutputWorkers::default();
+        let broadcaster = Broadcaster::start(
+            workers.clone(), &[dest],
+            BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: 0, video_tracks: 1 },
+            Headers::default(), Arc::new(move |track| { let _ = request.send(track); }),
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(requested.recv_timeout(timeout).unwrap(), None);
+        let packet = |keyframe, timestamp| {
+            flv::video_frame_track(64 * 1024, keyframe, timestamp, 0, false, 1, |dst| {
+                dst.resize(dst.len() + 64 * 1024, 1);
+                true
+            }).unwrap()
+        };
+        let delta = packet(false, 100);
+        broadcaster.push(&packet(true, 0));
+        for _ in 0..8192 { broadcaster.push(&delta); }
+        assert!(broadcaster.queue_samples()[0].overflows > 0);
+        resume.send(()).unwrap();
+        assert_eq!(requested.recv_timeout(timeout).unwrap(), Some(1));
+        broadcaster.push(&packet(true, 200));
+        broadcaster.push(&packet(false, 201));
+        let deadline = Instant::now() + timeout;
+        let mut recovered = false;
+        loop {
+            let msg = received.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            if msg.type_id != 9 { continue; }
+            let (track, _, key, _) = parse_video(&msg.payload);
+            assert_eq!(track, 1);
+            if msg.timestamp == 200 { recovered = key; }
+            if msg.timestamp == 201 { break; }
+        }
+        assert!(recovered, "la pista reanuda con el keyframe solicitado");
+        broadcaster.stop();
+        workers.wait();
+    }
+
     /// Si Twitch no da configuración, Twitch emite como cualquier otro destino.
     #[test]
     fn fallback_to_regular_stream() {
-        let mut config = Config::default();
-        config.audio.mic_enabled = false;
-        config.audio.system_enabled = false;
+        let config = stream_config();
         let (engine, _preview) = Engine::new(&config);
         let (port, rx) = fake_server();
         let mut dest = Destination::new(Platform::Twitch);
@@ -577,10 +808,83 @@ mod tests {
         engine.shutdown();
     }
 
+    /// Si el lienzo principal supera el máximo de Twitch, el respaldo no le
+    /// manda esos 10 Mbps: usa un codificador H.264 propio a su máximo.
+    #[test]
+    fn fallback_caps_twitch_bitrate_with_its_own_encoder() {
+        let mut config = stream_config();
+        config.output.video_bitrate_kbps = 10_000;
+        let (engine, _preview) = Engine::new(&config);
+        let (port, rx) = fake_server();
+        let mut dest = Destination::new(Platform::Twitch);
+        dest.server = format!("rtmp://127.0.0.1:{port}/app");
+        dest.key = "live_plain".into();
+        dest.enhanced = true;
+        *engine.inner.stream_started.lock() = Some(Instant::now());
+        *engine.inner.enhanced.pending.lock() = Some(dest.id);
+        let generation = engine.inner.enhanced.generation.load(Ordering::Acquire);
+        engine.install_enhanced(&dest, &config, Err(anyhow::anyhow!("no disponible")), generation);
+        {
+            let guard = engine.inner.session.lock();
+            let session = guard.as_ref().unwrap();
+            assert!(session.pipelines[0].is_none(), "no debe compartir el codificador de 10 Mbps");
+            let tracks = &session.enhanced.as_ref().expect("codificador propio").tracks;
+            assert_eq!(tracks.iter().map(|t| (t.kbps, t.kind)).collect::<Vec<_>>(), [(8_500, EncoderKind::H264Hardware)]);
+        }
+        let publish = rx.recv_timeout(Duration::from_secs(10)).expect("publish");
+        assert_eq!(String::from_utf8(publish.payload).unwrap(), "live_plain");
+        // Una sola pista: va como RTMP normal (H.264 clásico, sin multipista).
+        let video = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(10)).ok())
+            .find(|m| m.type_id == 9 && m.payload.len() > 5).expect("vídeo");
+        assert_eq!(video.payload[0] & 0x80, 0);
+        engine.stop_stream();
+        engine.shutdown();
+    }
+
+    /// Si la conexión de Enhanced Broadcasting agota sus reintentos, se vuelve a
+    /// pedir la configuración y se conecta de nuevo (aquí, a otro servidor).
+    #[test]
+    fn exhausted_enhanced_connection_is_rebuilt_with_a_new_config() {
+        let mut config = stream_config();
+        config.output.max_reconnect_attempts = 1;
+        let (engine, _preview) = Engine::new(&config);
+        let dead = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let (port, rx) = fake_server();
+        let mut dest = Destination::new(Platform::Twitch);
+        dest.key = "live_test".into();
+        dest.enhanced = true;
+        let plan = |port: u16, key: &str| Plan {
+            server: format!("rtmp://127.0.0.1:{port}/app"),
+            key: key.into(),
+            tracks: vec![TrackPlan {
+                canvas: Canvas::Main, width: 640, height: 360, kind: EncoderKind::H264Hardware,
+                profile: H264Profile::High, kbps: 800, keyint_sec: 1, divisor: 1,
+            }],
+            warning: None,
+        };
+        *engine.inner.enhanced.plan_for_tests.lock() = Some(plan(port, "live_test?clientConfigId=nueva"));
+        *engine.inner.stream_started.lock() = Some(Instant::now());
+        *engine.inner.enhanced.pending.lock() = Some(dest.id);
+        let generation = engine.inner.enhanced.generation.load(Ordering::Acquire);
+        engine.install_enhanced(&dest, &config, Ok(plan(dead, "live_test?clientConfigId=vieja")), generation);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let publish = loop {
+            assert!(Instant::now() < deadline, "no se rehízo la conexión");
+            engine.revive_enhanced();
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(100)) && msg.type_id == 0 {
+                break msg;
+            }
+        };
+        assert_eq!(String::from_utf8(publish.payload).unwrap(), "live_test?clientConfigId=nueva");
+        assert!(matches!(engine.stats().enhanced, Some(EnhancedState::Active { .. })));
+        engine.stop_stream();
+        engine.shutdown();
+    }
+
     /// Detener la emisión mientras se pide la configuración no deja nada en marcha.
     #[test]
     fn stop_while_preparing() {
-        let config = Config::default();
+        let config = stream_config();
         let (engine, _preview) = Engine::new(&config);
         let mut dest = Destination::new(Platform::Twitch);
         dest.key = "k".into();
@@ -598,9 +902,7 @@ mod tests {
     /// En modo prueba, Twitch recibe la clave con `bandwidthtest=true`.
     #[test]
     fn test_mode_key_reaches_server() {
-        let mut config = Config::default();
-        config.audio.mic_enabled = false;
-        config.audio.system_enabled = false;
+        let mut config = stream_config();
         let (port, rx) = fake_server();
         let twitch = config.destinations.iter_mut().find(|d| d.platform == Platform::Twitch).unwrap();
         twitch.server = format!("rtmp://127.0.0.1:{port}/app");

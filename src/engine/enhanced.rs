@@ -325,41 +325,21 @@ fn with_config_id(key: &str, user_key: &str, config_id: &str) -> String {
 }
 
 fn sysctl_string(name: &str) -> Option<String> {
-    let name = std::ffi::CString::new(name).ok()?;
-    let mut size = 0usize;
-    // SAFETY: primero se consulta el tamaño y luego se rellena un búfer de ese tamaño.
-    unsafe {
-        if libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) != 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size];
-        if libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) != 0 {
-            return None;
-        }
-        buf.truncate(buf.iter().position(|&b| b == 0).unwrap_or(size));
-        String::from_utf8(buf).ok()
-    }
+    platform::process::sysctl_string(name)
 }
 
 fn sysctl_u64(name: &str) -> Option<u64> {
-    let name = std::ffi::CString::new(name).ok()?;
-    let mut value = [0u8; 8];
-    let mut size = value.len();
-    // SAFETY: búfer de 8 bytes; los valores de 4 bytes ocupan los primeros.
-    let rc = unsafe {
-        libc::sysctlbyname(name.as_ptr(), value.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0)
-    };
-    match (rc, size) {
-        (0, 8) => Some(u64::from_ne_bytes(value)),
-        (0, 4) => Some(u32::from_ne_bytes(value[..4].try_into().ok()?) as u64),
-        _ => None,
-    }
+    platform::process::sysctl_u64(name)
 }
 
 // ---------- Intercalado ----------
 
-/// Cuánto se espera a una pista atrasada antes de enviar sin ella.
+/// Cuánto se espera de entrada a una pista atrasada antes de enviar sin ella.
 const MAX_WAIT: Duration = Duration::from_millis(250);
+/// Hasta dónde crece esa espera si una pista llega tarde una y otra vez (un
+/// Media Engine muy cargado): unos cientos de ms más de latencia en Twitch
+/// son mejor que una calidad congelada pidiendo keyframes que también llegan tarde.
+const MAX_WAIT_CAP: Duration = Duration::from_secs(1);
 
 /// Ordena por tiempo los paquetes de varias pistas, que cada codificador
 /// entrega en su propio hilo (OBS también los intercala antes de enviarlos).
@@ -367,21 +347,34 @@ const MAX_WAIT: Duration = Duration::from_millis(250);
 /// todas y sacar el más antiguo.
 pub struct Interleaver {
     queues: Vec<VecDeque<(Instant, MediaPacket)>>,
+    last_media: Option<u32>,
+    /// Espera actual a una pista atrasada (crece si alguna llega tarde).
+    wait: Duration,
 }
 
 impl Interleaver {
     pub fn new(tracks: usize) -> Self {
-        Self { queues: (0..tracks.max(1)).map(|_| VecDeque::new()).collect() }
+        Self { queues: (0..=tracks.max(1)).map(|_| VecDeque::new()).collect(), last_media: None, wait: MAX_WAIT }
     }
 
     /// Añade un paquete y devuelve los que ya pueden salir, en orden.
-    pub fn push(&mut self, pkt: MediaPacket, now: Instant) -> Vec<MediaPacket> {
-        let track = (pkt.track as usize).min(self.queues.len() - 1);
-        self.queues[track].push_back((now, pkt));
+    #[cfg(test)]
+    pub fn push(&mut self, pkt: MediaPacket, now: Instant, late_video: impl FnMut(u8)) -> Vec<MediaPacket> {
         let mut ready = Vec::new();
+        self.push_with(pkt, now, late_video, |pkt| ready.push(pkt));
+        ready
+    }
+
+    /// Añade un paquete y pasa a `emit`, en orden, los que ya pueden salir
+    /// (sin reservar una lista por paquete).
+    pub fn push_with(&mut self, pkt: MediaPacket, now: Instant, mut late_video: impl FnMut(u8), mut emit: impl FnMut(MediaPacket)) {
+        let audio = self.queues.len() - 1;
+        let track = if pkt.kind == super::flv::PacketKind::Audio { audio } else { pkt.track as usize };
+        debug_assert!(track < self.queues.len());
+        self.queues[track].push_back((now, pkt));
         loop {
             let all = self.queues.iter().all(|q| !q.is_empty());
-            let stale = self.queues.iter().filter_map(|q| q.front()).any(|(t, _)| now.duration_since(*t) >= MAX_WAIT);
+            let stale = self.queues.iter().filter_map(|q| q.front()).any(|(t, _)| now.duration_since(*t) >= self.wait);
             if !all && !stale {
                 break;
             }
@@ -390,14 +383,28 @@ impl Interleaver {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, q)| q.front().map(|(_, p)| (p.ts_ms, i)))
-                .min()
+                .min_by(|(a, i), (b, j)| ((*a).wrapping_sub(*b) as i32).cmp(&0).then(i.cmp(j)))
                 .map(|(_, i)| i)
             else {
                 break;
             };
-            ready.push(self.queues[next].pop_front().expect("cola con paquete").1);
+            let pkt = self.queues[next].pop_front().expect("cola con paquete").1;
+            if !pkt.header {
+                if self.last_media.is_some_and(|last| (pkt.ts_ms.wrapping_sub(last) as i32) < 0) {
+                    // Tras el tiempo máximo de espera, esta muestra pertenece al pasado.
+                    if pkt.kind == super::flv::PacketKind::Video {
+                        late_video(pkt.track);
+                        if self.wait < MAX_WAIT_CAP {
+                            self.wait = (self.wait * 2).min(MAX_WAIT_CAP);
+                            log::warn!("Twitch: la pista {} llega tarde; se espera hasta {} ms", pkt.track, self.wait.as_millis());
+                        }
+                    }
+                    continue;
+                }
+                self.last_media = Some(pkt.ts_ms);
+            }
+            emit(pkt);
         }
-        ready
     }
 }
 
@@ -483,14 +490,53 @@ mod tests {
     fn intercala_por_tiempo() {
         let mut il = Interleaver::new(2);
         let t0 = Instant::now();
+        // Un AAC posterior permite ordenar ambas calidades de vídeo.
+        assert!(il.push(super::super::flv::audio_frame(&[], 90), t0, |_| unreachable!()).is_empty());
         // La pista 1 va por delante: espera a la 0.
-        assert!(il.push(video(1, 0), t0).is_empty());
-        assert!(il.push(video(1, 33), t0).is_empty());
+        assert!(il.push(video(1, 0), t0, |_| unreachable!()).is_empty());
+        assert!(il.push(video(1, 33), t0, |_| unreachable!()).is_empty());
         let pairs = |v: Vec<MediaPacket>| v.iter().map(|p| (p.track, p.ts_ms)).collect::<Vec<_>>();
         // Sin el siguiente de la 0 no se sabe si llegará algo anterior a (1, 0).
-        assert_eq!(pairs(il.push(video(0, 0), t0)), [(0, 0)]);
-        assert_eq!(pairs(il.push(video(0, 33), t0)), [(1, 0), (0, 33)]);
+        assert_eq!(pairs(il.push(video(0, 0), t0, |_| unreachable!())), [(0, 0)]);
+        assert_eq!(pairs(il.push(video(0, 33), t0, |_| unreachable!())), [(1, 0), (0, 33)]);
         // Si la pista 0 se para, la 1 no se queda bloqueada para siempre.
-        assert_eq!(pairs(il.push(video(1, 66), t0 + MAX_WAIT)), [(1, 33)]);
+        let ready = il.push(video(1, 66), t0 + MAX_WAIT, |_| unreachable!());
+        assert_eq!(pairs(ready.clone()), [(1, 33), (1, 66), (0, 90)]);
+        assert_eq!(ready.last().unwrap().kind, PacketKind::Audio);
+        // La pista 0 vuelve tarde: su imagen antigua no puede hacer retroceder el directo.
+        let later = t0 + MAX_WAIT * 2;
+        assert!(il.push(video(0, 40), later, |_| unreachable!()).is_empty());
+        let mut late = Vec::new();
+        assert!(il.push(video(1, 120), later + MAX_WAIT, |track| late.push(track)).is_empty());
+        assert_eq!(late, [0]);
+    }
+
+    #[test]
+    fn una_pista_que_llega_tarde_amplia_la_espera() {
+        let mut il = Interleaver::new(2);
+        let t0 = Instant::now();
+        let audio = |ts| super::super::flv::audio_frame(&[], ts);
+        assert!(il.push(video(1, 0), t0, |_| unreachable!()).is_empty());
+        assert!(il.push(audio(10), t0, |_| unreachable!()).is_empty());
+        // La pista 0 no llega: a los 250 ms se sigue sin ella.
+        assert!(!il.push(audio(20), t0 + MAX_WAIT, |_| unreachable!()).is_empty());
+        // Su frame atrasado ya no puede salir: se descarta y la espera se dobla.
+        let mut late = Vec::new();
+        il.push(video(0, 0), t0 + MAX_WAIT, |t| late.push(t));
+        il.push(video(1, 33), t0 + MAX_WAIT, |t| late.push(t));
+        assert_eq!(late, [0]);
+        assert_eq!(il.wait, MAX_WAIT * 2);
+        // Ahora se espera más a esa pista antes de enviar sin ella: el frame de
+        // la pista 1 lleva 400 ms en cola (más que los 250 de antes) y sigue esperando...
+        let t1 = t0 + MAX_WAIT + Duration::from_millis(400);
+        assert!(il.push(audio(40), t1, |_| unreachable!()).is_empty());
+        // ...y si la pista 0 llega dentro de ese margen, sale en orden sin perder nada.
+        let ready = il.push(video(0, 33), t1, |_| unreachable!());
+        assert!(ready.iter().any(|p| p.track == 0 && p.ts_ms == 33));
+        // Nunca pasa de 1 s.
+        for _ in 0..10 {
+            il.wait = (il.wait * 2).min(MAX_WAIT_CAP);
+        }
+        assert_eq!(il.wait, MAX_WAIT_CAP);
     }
 }

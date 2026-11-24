@@ -305,20 +305,78 @@ impl RateControl {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RecordFormat {
-    /// MP4 nativo (el índice se escribe al terminar la grabación).
-    Mp4,
-    /// FLV: resistente a cortes, sin postproceso.
-    Flv,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordQuality {
+    /// Reutiliza el vídeo ya codificado para el directo (sin segundo codificador).
+    SameAsStream,
+    /// Alta calidad en un codificador por hardware propio (recomendado).
+    #[default]
+    High,
+    /// Calidad muy alta (archivos más grandes, máxima nitidez para texto y edición).
+    Indistinguishable,
 }
 
-impl RecordFormat {
-    pub const ALL: [RecordFormat; 2] = [RecordFormat::Mp4, RecordFormat::Flv];
+impl RecordQuality {
+    pub const ALL: [RecordQuality; 3] =
+        [RecordQuality::High, RecordQuality::Indistinguishable, RecordQuality::SameAsStream];
+
     pub fn label(self) -> &'static str {
         match self {
-            RecordFormat::Mp4 => "MP4",
-            RecordFormat::Flv => "FLV (a prueba de cortes)",
+            RecordQuality::SameAsStream => "Igual que la emisión",
+            RecordQuality::High => "Alta calidad (recomendado)",
+            RecordQuality::Indistinguishable => "Calidad muy alta (archivos grandes)",
+        }
+    }
+
+    /// Calidad constante de VideoToolbox (`kVTCompressionPropertyKey_Quality`, 0..1)
+    /// para grabación local: mantiene QP bajo desde el primer fotograma clave.
+    /// `None` cuando reutiliza el codificador de emisión.
+    pub fn vt_quality(self) -> Option<f32> {
+        match self {
+            RecordQuality::SameAsStream => None,
+            RecordQuality::High => Some(0.84),
+            RecordQuality::Indistinguishable => Some(0.92),
+        }
+    }
+
+    /// Bitrate objetivo de respaldo (y para metadatos FLV/MP4) escalado según resolución y fps.
+    /// `None` cuando reutiliza el codificador de emisión.
+    pub fn bitrate_kbps(self, width: u32, height: u32, fps: u32) -> Option<u32> {
+        let base = match self {
+            RecordQuality::SameAsStream => return None,
+            RecordQuality::High => 18_000.0,
+            RecordQuality::Indistinguishable => 35_000.0,
+        };
+        let pixels = (f64::from(width.max(1)) * f64::from(height.max(1))) / (1920.0 * 1080.0);
+        let rate = (f64::from(fps.max(1)) / 30.0).powf(0.7);
+        let kbps = (base * pixels * rate / 500.0).round() as u32 * 500;
+        Some(kbps.clamp(4_000, 120_000))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecordCodec {
+    /// HEVC (H.265) por hardware: mejor definición en texto y archivos más pequeños.
+    #[default]
+    Hevc,
+    /// H.264 por hardware: máxima compatibilidad en cualquier reproductor o app.
+    H264,
+}
+
+impl RecordCodec {
+    pub const ALL: [RecordCodec; 2] = [RecordCodec::Hevc, RecordCodec::H264];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RecordCodec::Hevc => "HEVC (H.265, recomendado)",
+            RecordCodec::H264 => "H.264 (máxima compatibilidad)",
+        }
+    }
+
+    pub fn encoder_kind(self) -> EncoderKind {
+        match self {
+            RecordCodec::Hevc => EncoderKind::HevcHardware,
+            RecordCodec::H264 => EncoderKind::H264Hardware,
         }
     }
 }
@@ -431,7 +489,8 @@ pub struct OutputSettings {
     pub keyframe_interval_sec: u32,
     pub audio_bitrate_kbps: u32,
     pub record_dir: String,
-    pub record_format: RecordFormat,
+    pub record_quality: RecordQuality,
+    pub record_codec: RecordCodec,
     /// Reintentar la conexión automáticamente si un destino se cae.
     pub auto_reconnect: bool,
     pub max_reconnect_attempts: u32,
@@ -455,9 +514,11 @@ impl Default for OutputSettings {
             keyframe_interval_sec: 2,
             audio_bitrate_kbps: 160,
             record_dir,
-            record_format: RecordFormat::Mp4,
+            record_quality: RecordQuality::High,
+            record_codec: RecordCodec::Hevc,
             auto_reconnect: true,
-            max_reconnect_attempts: 20,
+            // ≈10 minutos de reintentos (ver `output::retry_delay`).
+            max_reconnect_attempts: 60,
             dynamic_bitrate: true,
         }
     }
@@ -1094,6 +1155,17 @@ impl Source {
         }
     }
 
+    pub fn set_geometry(&mut self, canvas: Canvas, rect: Rect, crop: Crop) -> bool {
+        let mut layout = self.layout(canvas);
+        if (layout.x, layout.y, layout.w, layout.h) == rect && layout.crop == crop {
+            return false;
+        }
+        (layout.x, layout.y, layout.w, layout.h) = rect;
+        layout.crop = crop;
+        self.set_layout(canvas, layout);
+        true
+    }
+
     /// Copia de la fuente tal como está en `canvas`: los campos de posición,
     /// recorte y visibilidad pasan a ser los de ese lienzo.
     pub fn view(&self, canvas: Canvas) -> Source {
@@ -1294,8 +1366,38 @@ impl Default for Config {
     }
 }
 
+/// Perfil de las pruebas (en vez de `MIDULIVE_CONFIG_DIR`: cambiar el entorno
+/// con otros hilos en marcha no es seguro).
+#[cfg(test)]
+static TEST_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// Perfil de la prueba que corre en este hilo: las pruebas en paralelo no
+    /// se pisan el archivo (el planificador de GPUI de los tests ejecuta las
+    /// tareas en segundo plano en el mismo hilo).
+    static THREAD_TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Las pruebas guardan la configuración en `dir` (en una carpeta propia de su
+/// hilo), nunca en el perfil real.
+#[cfg(test)]
+pub fn use_test_dir(dir: PathBuf) {
+    let thread = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
+    THREAD_TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.join(thread)));
+    *TEST_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
 impl Config {
     pub fn path() -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = THREAD_TEST_DIR.with(|d| d.borrow().clone()) {
+            return dir.join("config.json");
+        }
+        #[cfg(test)]
+        if let Some(dir) = TEST_DIR.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            return dir.join("config.json");
+        }
         // MIDULIVE_CONFIG_DIR permite perfiles alternativos (y pruebas sin tocar el real).
         if let Some(dir) = std::env::var_os("MIDULIVE_CONFIG_DIR") {
             return PathBuf::from(dir).join("config.json");

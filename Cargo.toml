@@ -5,37 +5,43 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+arrayvec = "0.7.8"
 async-channel = "2.5.0"
-block2 = "0.6.2"
+bytes = "1.12.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 dispatch2 = "0.3.1"
+getrandom = "0.3"
 gpui-kit = "0.10.0"
-libc = "0.2.191"
 log = "0.4.35"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
-objc2-audio-toolbox = "0.3"
-objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
-objc2-core-audio = "0.3"
-objc2-core-audio-types = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-core-image = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
 objc2-foundation = "0.3"
-objc2-io-surface = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
-objc2-screen-capture-kit = "0.3"
-objc2-video-toolbox = "0.3"
-objc2-vision = { version = "0.3", features = ["objc2-core-video", "objc2-core-foundation"] }
-objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2-core-foundation"] }
 parking_lot = "0.13.0"
+platform = { package = "midulive-platform", path = "crates/platform" }
+rustix = { version = "1", features = ["event", "fs"] }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.11"
+tempfile = "3.27.0"
 webpki-roots = "1.0.12"
+
+[workspace]
+members = ["crates/platform"]
+exclude = ["vendor"]
+
+# GPUI con un único cambio de rendimiento (ver vendor/gpui-pre/MIDULIVE.md):
+# registrar los elementos enfocables ya no reordena un árbol en cada frame.
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
 
 [profile.dev]
 opt-level = 1
@@ -44,10 +50,16 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Los tests compilan el crate sin optimizar: con opt-level ≥ 1 rustc añade ThinLTO
+# local, que se llevaba más de la mitad de cada recompilación. Las dependencias
+# siguen en opt-level 2 (heredan `profile.dev.package."*"`) y la suite tarda lo mismo.
+[profile.test]
+opt-level = 0
+
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 strip = true
 panic = "abort"
 

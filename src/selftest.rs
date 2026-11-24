@@ -1,18 +1,26 @@
 //! Prueba de extremo a extremo sin UI: compone, codifica, graba y emite.
-//! Uso: midulive --selftest [rtmp://127.0.0.1:1935/live clave] [--hevc] [--flv] [--secs N] [--video RUTA]
+//! Uso: midulive --selftest [rtmp://127.0.0.1:1935/live clave] [--hevc] [--secs N] [--video RUTA]
 //! (con --vertical y --late-vertical, el destino vertical entra y sale en pleno directo)
+//! [--resync] resincroniza dos veces durante la emisión de prueba.
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
 
-use crate::config::{Config, Destination, EncoderKind, Platform, RecordFormat, Scene, Source, SourceKind};
+use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
 use crate::engine::Engine;
 use std::time::Duration;
 
 pub fn run(args: &[String]) -> i32 {
     let mut config = Config::default();
-    config.video.width = 1280;
-    config.video.height = 720;
-    config.video.fps = 30;
-    config.output.video_bitrate_kbps = 2500;
+    let (width, height, fps, kbps) = if args.iter().any(|a| a == "--1080p60") {
+        (1920, 1080, 60, 6000)
+    } else if args.iter().any(|a| a == "--1080p30") {
+        (1920, 1080, 30, 10_000)
+    } else {
+        (1280, 720, 30, 2500)
+    };
+    config.video.width = width;
+    config.video.height = height;
+    config.video.fps = fps;
+    config.output.video_bitrate_kbps = kbps;
     config.output.record_dir = std::env::temp_dir().join("midulive-selftest").to_string_lossy().to_string();
     config.audio.mic_enabled = false;
     config.audio.system_enabled = false;
@@ -21,9 +29,6 @@ pub fn run(args: &[String]) -> i32 {
     }
     if args.iter().any(|a| a == "--software") {
         config.output.encoder = EncoderKind::H264Software;
-    }
-    if args.iter().any(|a| a == "--flv") {
-        config.output.record_format = RecordFormat::Flv;
     }
     let secs: u64 = args
         .iter()
@@ -150,9 +155,9 @@ pub fn run(args: &[String]) -> i32 {
     }
     if args.iter().any(|a| a == "--vertical") {
         config.vertical.enabled = true;
-        config.vertical.width = 720;
-        config.vertical.height = 1280;
-        config.vertical.bitrate_kbps = 2500;
+        config.vertical.width = height;
+        config.vertical.height = width;
+        config.vertical.bitrate_kbps = kbps;
     }
     config.active_scene = scene.id;
     config.scenes = vec![scene];
@@ -193,7 +198,7 @@ pub fn run(args: &[String]) -> i32 {
                 .map(|i| (((n + i) as f32 / 48000.0) * 440.0 * std::f32::consts::TAU).sin() * 0.3)
                 .collect();
             n += 480;
-            mic.push_interleaved(&block, 1);
+            mic.push_interleaved(&block, 1, None);
             std::thread::sleep(Duration::from_millis(10));
         }
     });
@@ -220,12 +225,22 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     }
+    let resync = args.iter().any(|a| a == "--resync");
     let transition = args.iter().any(|a| a == "--transition");
     for i in 0..secs {
         for _ in 0..10 {
             // Mantiene vivo el preview (en la app lo marca la ventana al pintarse).
             engine.preview_seen();
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // Como la interfaz cada segundo: reabre cámaras y micro caídos o colgados.
+        engine.check_audio_devices();
+        if resync && (i + 1 == secs / 3 || i + 1 == secs * 2 / 3) {
+            if !engine.resync_stream() {
+                eprintln!("FALLO: ningún destino conectado para resincronizar");
+                return 1;
+            }
+            println!("t={}s resincronización solicitada", i + 1);
         }
         // A mitad de prueba se cambia la escena para verificar la recomposición en vivo.
         if i == secs / 2 {
@@ -295,7 +310,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     engine.stop_stream();
     engine.stop_record();
-    std::thread::sleep(Duration::from_millis(1500));
+    engine.wait_for_outputs();
     let s = engine.stats();
     if let Some(err) = s.record_error {
         eprintln!("FALLO grabación: {err}");
@@ -307,27 +322,14 @@ pub fn run(args: &[String]) -> i32 {
 
 /// Guarda un frame (NV12 o BGRA) como PNG.
 fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
-    use objc2_core_graphics::CGColorSpace;
-    use objc2_core_image::{CIContext, CIImage, kCIFormatRGBA8};
-    use objc2_foundation::{NSDictionary, NSString, NSURL};
     let Some(frame) = frame else {
         eprintln!("sin frame para {path}");
         return;
     };
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let image = CIImage::imageWithCVPixelBuffer(&frame.0);
-        let ctx = CIContext::new();
-        let Some(space) = CGColorSpace::new_device_rgb() else { return };
-        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-        match ctx.writePNGRepresentationOfImage_toURL_format_colorSpace_options_error(
-            &image,
-            &url,
-            kCIFormatRGBA8,
-            &space,
-            &NSDictionary::new(),
-        ) {
+    objc2::rc::autoreleasepool(|_| {
+        match platform::ci::write_png(&frame, path) {
             Ok(()) => println!("PNG {path}"),
-            Err(e) => eprintln!("no se pudo guardar {path}: {}", e.localizedDescription()),
+            Err(e) => eprintln!("no se pudo guardar {path}: {e}"),
         }
     });
 }

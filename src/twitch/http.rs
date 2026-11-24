@@ -215,8 +215,17 @@ fn parse_response_eof(buf: &[u8]) -> Result<Response> {
 }
 
 /// Decodifica `Transfer-Encoding: chunked`; `Ok(None)` si falta el último trozo.
-fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mut body = Vec::new();
+/// Se llama tras cada lectura: sólo copia el cuerpo cuando ya está completo.
+fn decode_chunked(data: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Some(len) = chunked_body(data, None)? else { return Ok(None) };
+    let mut body = Vec::with_capacity(len);
+    chunked_body(data, Some(&mut body))?;
+    Ok(Some(body))
+}
+
+/// Recorre los trozos; con `out`, copia su contenido. Devuelve la longitud del cuerpo.
+fn chunked_body(mut data: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<Option<usize>> {
+    let mut total = 0;
     loop {
         let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
         let line = std::str::from_utf8(&data[..line_end]).context("Trozo HTTP no válido")?;
@@ -224,12 +233,17 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>> {
         let size = usize::from_str_radix(size_text, 16).with_context(|| format!("Tamaño de trozo inválido: {line}"))?;
         data = &data[line_end + 2..];
         if size == 0 {
-            return Ok(Some(body));
+            return Ok(Some(total));
         }
-        if data.len() < size + 2 {
+        // Un tamaño absurdo no puede desbordar la suma (y abortar la app).
+        let Some(needed) = size.checked_add(2) else { anyhow::bail!("Tamaño de trozo inválido: {line}") };
+        if data.len() < needed {
             return Ok(None);
         }
-        body.extend_from_slice(&data[..size]);
+        if let Some(out) = out.as_deref_mut() {
+            out.extend_from_slice(&data[..size]);
+        }
+        total += size;
         data = &data[size + 2..];
     }
 }

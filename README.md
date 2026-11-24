@@ -11,12 +11,14 @@ Alternativa nativa a OBS para macOS, escrita en Rust con [GPUI](https://gpui.rs)
 - **Escenas** con transición (corte, fundido o fundido a negro, de 150 ms a 1,5 s) y atajos `⌘1`…`⌘9`.
 - **Audio**: micrófono y audio del sistema, con vúmetros, volumen y silencio por canal.
 - **Codificadores** (VideoToolbox): H.264 por hardware, H.264 por software y HEVC por hardware (Enhanced RTMP). CBR o ABR, perfil, bitrate e intervalo de keyframes configurables. Audio AAC.
-- **Grabación** local en MP4 o FLV reutilizando el flujo ya codificado (sin segunda codificación).
+- **Grabación** local en MP4 o FLV reutilizando el flujo ya codificado (sin segunda codificación). Si quedan menos de 2 GB libres en el disco, se cierra limpiamente (el archivo se puede abrir) en vez de llenarlo. Cada cierto tiempo (cada 30 s al principio; en grabaciones muy largas, como mucho cada 5 min) el MP4 queda cerrado y legible: si la app se cierra de golpe o se va la luz, el archivo se abre con todo lo grabado hasta ese punto.
 - **Estado en vivo**: bitrate por destino, frames perdidos, fps, CPU, memoria y **espectadores** de Twitch y YouTube.
 - **Estado de la GPU**: la barra de estado muestra el uso de GPU en vivo y un punto verde, ámbar o rojo según si la composición (Metal) y la codificación van de verdad por GPU y hardware o han caído a la CPU, o si macOS limita el rendimiento (temperatura, modo de bajo consumo). Al hacer clic se ve cada etapa, por qué falla y un botón para arreglarlo.
-- **Bitrate dinámico**: si un destino se satura, baja el bitrate de su lienzo hasta que la red se recupera y luego lo vuelve a subir poco a poco, en vez de limitarse a descartar frames o reconectar.
+- **Bitrate dinámico**: si tu subida no da abasto (se saturan todos los destinos de un lienzo), baja el bitrate de ese lienzo hasta que la red se recupera y luego lo vuelve a subir poco a poco, en vez de limitarse a descartar frames o reconectar. Si sólo va lento un destino (su servidor o su ruta), ese destino descarta frames y el resto conserva la calidad.
+- **Recuperación automática**: un destino caído reintenta en 1, 2, 4 y 8 s y luego cada 10 s. Si macOS detiene la captura de pantalla o del audio del sistema (monitor desconectado, reposo), se vuelve a abrir la misma pantalla. Si la cámara o el micro se desconectan, se paran o dejan de entregar, también se reabren. Si VideoToolbox pierde la sesión del codificador, se recrea sin cortar la emisión. Mientras se emite una pantalla o ventana, macOS no apaga la pantalla. En directo, el micro no cambia al nuevo predeterminado del sistema (p. ej. unos AirPods que se conectan) mientras el actual funcione. Si la cámara elegida no está conectada, no sale otra en su lugar: aparece en cuanto se conecta. Si el micro sólo entrega señal por un canal (una interfaz de dos entradas con el micro en la 1), se oye por los dos.
+- Durante el directo, **Controles → Resincronizar audio y vídeo** vacía las colas de envío de los destinos conectados y retoma la emisión desde un fotograma clave. Puede oírse un breve silencio mientras se realinea el audio.
 - **Comprobaciones antes de emitir**: avisa si el micrófono está silenciado o sin señal, si una fuente se ve en negro o no tiene imagen y si a un destino activo le falta la clave.
-- **Twitch Enhanced Broadcasting**: Midulive pide a Twitch qué calidades quiere (según el Mac y los lienzos), las codifica todas en el Media Engine y las envía por una única conexión multipista (Enhanced RTMP v2), como OBS. Con **Dual Format** envía también el lienzo vertical. Si Twitch no lo ofrece, emite normal y lo indica.
+- **Twitch Enhanced Broadcasting**: Midulive pide a Twitch qué calidades quiere (según el Mac y los lienzos), las codifica todas en el Media Engine y las envía por una única conexión multipista (Enhanced RTMP v2), como OBS. Con **Dual Format** envía también el lienzo vertical. Si Twitch no lo ofrece, emite normal y lo indica; si el lienzo principal supera el máximo de Twitch (8500 kbps) o va en HEVC, Twitch recibe un codificador H.264 propio a ese máximo. Si la conexión multipista no se recupera tras ~35 s de reintentos, se vuelve a pedir la configuración a Twitch y se conecta de nuevo.
 - **Modo prueba de Twitch**: en Ajustes → Emisión → Twitch, Twitch recibe la emisión (también con Enhanced Broadcasting) pero no la publica ni avisa a los seguidores (`bandwidthtest`). El resultado se ve en Twitch Inspector.
 - **Twitch y YouTube integrados**: inicia sesión y la clave de emisión se configura sola. Un panel lateral reúne el **chat de ambas plataformas** (leer, escribir y comandos de moderación de Twitch con autocompletado) y la **información del stream** de Twitch (título, categoría, etiquetas e idioma).
 - **Mensajes del chat en el directo**: pasa el ratón por un mensaje y pulsa el botón para mostrarlo en pantalla (fuente «Mensaje del chat», que se añade sola y se coloca como cualquier otra).
@@ -25,12 +27,19 @@ Alternativa nativa a OBS para macOS, escrita en Rust con [GPUI](https://gpui.rs)
 
 - Captura, composición, preview y codificación comparten los mismos buffers de GPU (IOSurface): el vídeo nunca pasa por la CPU.
 - Compositor propio en Metal que escribe directamente en NV12, el formato que consume el codificador.
-- Si la escena no cambia, no se vuelve a componer: se reenvía el último frame.
+- Si la escena no cambia, no se vuelve a componer: se reenvía el último frame. Una página web quieta tampoco cuenta como cambio: si su instantánea es idéntica a la anterior, no se publica.
+- Las páginas web se renderizan a 1× (la escala de su instantánea) aunque la pantalla sea Retina: la mitad de memoria en WebKit para la misma imagen. Su instantánea se vuelca fuera del hilo de la interfaz.
+- Los dos lienzos comparten la imagen rasterizada y la textura Metal de cada archivo, texto, cuenta atrás o tarjeta de chat. La caché libera las fuentes que dejan de verse.
+- La grabación MP4 escribe el índice en bloques de 64 KiB por tabla. Usa archivos temporales anónimos para los bloques completos y los libera al cerrar la grabación.
 - Lo caro sólo existe mientras se usa: el codificador vertical, mientras emites en vertical; el recorte de la persona, mientras alguna fuente visible lo pide; y cada página web, mientras se ve en alguna escena (sin preview visible ni emisión, la página se duerme y no se capturan frames).
 - Sin preview visible ni emisión ni grabación nadie usa los frames: la captura de pantalla baja a 1 fps, los vídeos siguen su reloj y su audio sin decodificar la imagen (al volver se retoman donde van), el recorte de la persona se detiene y los vúmetros se leen 4 veces por segundo. Si sigue así 30 s, la cámara también se detiene; vuelve en una fracción de segundo en cuanto se usa.
-- El preview se renderiza al tamaño exacto que ocupa en pantalla, sólo se repinta esa zona de la ventana y se pausa cuando la ventana no es visible. Los paneles de la ventana están cacheados: ni los frames del preview ni los vúmetros los reconstruyen.
+- El preview se renderiza al tamaño exacto que ocupa en pantalla, sólo se repinta esa zona de la ventana y se pausa cuando la ventana no es visible. Los paneles de la ventana y el cuerpo de Ajustes están cacheados: ni los frames del preview ni los vúmetros los reconstruyen, y al arrastrar una fuente sólo se repinta el preview.
 - Textos, cuentas atrás y mensajes del chat se rasterizan con CoreGraphics (~1 ms, sin el contexto de CoreImage, que cuesta ~20 ms y ~150 MB por uso).
-- Cliente RTMP/RTMPS y muxers MP4/FLV propios; no depende de ffmpeg.
+- Los chats de Twitch y YouTube y los destinos caídos duermen hasta que hay algo que hacer (un mensaje que llega o que envías, el siguiente sondeo o reintento), sin despertar cada 100-200 ms.
+- Cliente RTMP/RTMPS y muxers MP4/FLV propios; no depende de ffmpeg. Cada destino envía los paquetes con escrituras vectoriales directamente desde el buffer compartido (sin copiarlo; con TLS, rustls cifra desde él).
+- Los hilos con plazos (composición y audio) van con QoS interactiva: despiertan a su hora y en los núcleos de rendimiento; la decodificación de vídeo, el recorte de persona y el envío RTMP, con QoS alta.
+- VideoToolbox recibe al crear cada sesión el formato exacto de los frames del compositor, así no compara cada frame con todos los que admite.
+- La interfaz usa una copia de GPUI con dos parches (`vendor/gpui-pre`): registrar los elementos enfocables de cada frame ya no reordena un árbol (~40 % menos CPU por repintado) y una vista cacheada que se rehace reutiliza las cacheadas que contiene si no han cambiado. Cada columna del panel inferior es una vista cacheada propia: en directo, el tick de cada segundo sólo rehace destinos y controles. Los vúmetros se actualizan en el mismo repintado que cada frame del preview. Los diálogos de alto variable (editor de una fuente, panel de GPU, pestañas de Ajustes) se miden y van cacheados: los frames del preview no los rehacen. En directo, el tick de cada segundo sólo avisa a las vistas que muestran reloj, kbps y estado de los destinos.
 
 ## Uso
 
@@ -97,13 +106,32 @@ Toma el perfil y la colección de escenas activos de OBS: lienzo y fps, codifica
 
 ## Diagnóstico
 
+La app escribe un registro en `~/Library/Logs/Midulive/midulive.log`: inicio y fin de cada emisión, conexiones y reconexiones de cada destino, cambios del bitrate dinámico, dispositivos y capturas que se reabren y, si la app se cerrara por un fallo, el hilo y el punto exacto. Al arrancar, si pasa de 8 MB, se archiva como `midulive.old.log`. `MIDULIVE_LOG_DIR` cambia la carpeta.
+
+Para ensayar la recuperación sin desenchufar nada, `MIDULIVE_FAULTS` simula fallos (segundos desde que arranca cada captura; cada uno ocurre una vez): `screen-stop` (macOS detiene la captura de pantalla), `camera-stall` y `mic-stall` (el dispositivo deja de entregar).
+
+```sh
+open -n -a /Applications/Midulive.app --env MIDULIVE_FAULTS=screen-stop=15,camera-stall=20,mic-stall=25
+```
+
 ```sh
 # Prueba de extremo a extremo sin interfaz: compone, codifica, graba y emite.
 cargo run -- --selftest --secs 5 rtmp://127.0.0.1:1935/live
 cargo run -- --selftest --list     # pantallas, ventanas, cámaras y micrófonos detectados
+cargo test --locked day_long_recording -- --ignored  # índice de 26 horas de grabación aceleradas
+cargo test --locked repeated_publications_release_native_sessions -- --ignored  # 50 arranques y paradas de emisión y grabación
+cargo test --release ui_frame_costs -- --ignored --nocapture  # CPU de cada repintado de la ventana (preview, vúmetros, diálogos)
 ```
 
 Opciones del selftest: `--hevc`, `--software`, `--flv`, `--camera`, `--mic`, `--display`, `--window <id>`, `--video <ruta>`, `--browser <url>`, `--effects` (círculo, borde y sombra en la cámara o el vídeo), `--remove-bg`, `--vertical` (el último destino recibe el lienzo vertical), `--late-vertical` (con `--vertical`, ese destino entra a un tercio de la prueba y sale a dos tercios, con la emisión en marcha), `--preview-vertical`, `--transition` y `--snapshot <ruta.png>` (guarda el preview; con `--transition`, también un fotograma a mitad del fundido).
+
+Para medir la cadencia desde el primer frame, ejecuta el selftest en release. `--1080p60` usa 1920×1080 a 60 fps y 6000 kbps por lienzo (1080×1920 en vertical).
+
+```sh
+MIDULIVE_FRAME_TIMINGS=1 cargo run --release -- --selftest --1080p60 --secs 10
+```
+
+El diagnóstico mide la preparación de Metal y VideoToolbox al arrancar. Por cada frame muestra los intervalos saltados, el tiempo de composición, preview, envío a VideoToolbox y el margen en milisegundos hasta el siguiente plazo. Los tiempos suman el trabajo de ambos lienzos. Cuando programa y preview se generan en el mismo envío a Metal, su tiempo conjunto figura en la composición. El envío mide la llamada al encoder, cuya salida llega asíncronamente. Un margen negativo indica que se ha sobrepasado el plazo. La traza por frame sólo se activa con `MIDULIVE_FRAME_TIMINGS=1`.
 
 ### Fuente de navegador
 
@@ -131,9 +159,15 @@ src/
     chat.rs            chat por IRC sobre TLS, con reconexión
     commands.rs        comandos del chat (/ban, /slow, /raid…) vía API
   youtube/
-    pkce.rs            PKCE con CommonCrypto (sin dependencias)
+    pkce.rs            PKCE (SHA-256 con `sha2`, aleatoriedad con `getrandom`)
     api.rs             OAuth de Google (puerto local) y API: canal, clave, directo, chat
     chat.rs            sondeo adaptativo del chat y envío de mensajes
   ui/                  interfaz GPUI (chat.rs: chat combinado y mensaje en directo;
                        live_panel.rs: panel lateral; twitch.rs, youtube.rs: sesiones)
+vendor/gpui-pre/       GPUI 0.3.12 con dos parches de rendimiento (ver su MIDULIVE.md)
+crates/platform/       capa segura sobre los frameworks de macOS: todo el FFI `unsafe`
+                       (VideoToolbox, AudioToolbox, CoreMedia, ScreenCaptureKit, AVFoundation,
+                       WebKit, Vision, Metal, IOKit, libc) tras APIs seguras
 ```
+
+La aplicación no contiene código `unsafe`: `src/main.rs` declara `#![forbid(unsafe_code)]` y el compilador lo garantiza. Lo que exige `unsafe` por naturaleza (llamadas a C, métodos de Objective-C que `objc2` aún no ha auditado, delegados y acceso a la memoria de los `CVPixelBuffer`) vive en `crates/platform`, con un comentario `SAFETY` en cada bloque (`cargo clippy -p midulive-platform -- -W clippy::undocumented_unsafe_blocks`). La memoria de un `CVPixelBuffer` sólo se escribe desde la CPU a través de `PixelBufferMut`, un buffer recién salido del pool que nadie más puede leer.
