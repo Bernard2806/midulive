@@ -22,6 +22,12 @@
 	<string>14.0</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.video</string>
+	<key>LSEnvironment</key>
+	<dict>
+		<!-- WebKit usa el malloc del sistema en este proceso (ver main.rs). -->
+		<key>Malloc</key>
+		<string>1</string>
+	</dict>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>

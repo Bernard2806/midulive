@@ -10,7 +10,7 @@ use gpui_kit::{
 
 fn config_with_box() -> (Config, u64) {
     let dir = std::env::temp_dir().join(format!("midulive-mouse-test-{}", std::process::id()));
-    unsafe { std::env::set_var("MIDULIVE_CONFIG_DIR", &dir) };
+    crate::config::use_test_dir(dir);
     let mut config = Config::default();
     config.audio.mic_enabled = false;
     config.audio.system_enabled = false;
@@ -214,6 +214,59 @@ fn holding_the_stream_button_starts_and_stops_the_broadcast(cx: &mut TestAppCont
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// Una columna del panel que se reutiliza mientras el panel se rehace (p. ej.
+/// el mezclador cuando cambian los destinos en directo) sigue respondiendo a
+/// los clics: sus zonas activas se trasladan con ella.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn a_reused_dock_column_keeps_its_clicks(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (mut config, _) = config_with_box();
+    config.audio.mic_device = Some("AppleUSBAudioEngine:Acme:Micro de prueba:0000:1".into());
+    let menu_space = 32. * (crate::engine::devices::list_microphones().len() + 2) as f32;
+    config.ui.dock_height = 268. + menu_space;
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1320.), px(860. + menu_space)),
+        })),
+        ..WindowOptions::default()
+    };
+    let (handle, shell) = cx
+        .update(|cx| gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx))))
+        .expect("open window");
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    // Sin `refresh`: los frames normales reutilizan lo que no está sucio.
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        })
+    };
+    draw(&mut cx);
+    draw(&mut cx);
+    let button = cx.debug_bounds("mixer-mic-device").expect("selector de micrófono en el mezclador");
+    for _ in 0..3 {
+        // Un frame que rehace el panel y otro que lo reutiliza entero.
+        let before = shell.read_with(&cx, |shell, cx| shell.dock_panel_renders(cx));
+        shell.update(&mut cx, |s, cx| s.notify_dock(cx));
+        draw(&mut cx);
+        draw(&mut cx);
+        assert_eq!(shell.read_with(&cx, |shell, cx| shell.dock_panel_renders(cx)), before, "las columnas se reutilizan");
+    }
+    assert_eq!(cx.debug_bounds("mixer-mic-device"), Some(button), "en el mismo sitio");
+    cx.simulate_click(button.center(), Modifiers::default());
+    draw(&mut cx);
+    draw(&mut cx);
+    let first = point(button.origin.x + px(40.), button.origin.y + button.size.height + px(20.));
+    cx.simulate_click(first, Modifiers::default());
+    main.read_with(&cx, |m, _| assert_eq!(m.config.audio.mic_device, None, "el clic llega al menú del mezclador"));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
 #[gpui_kit::test]
 #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
 fn choosing_the_microphone_from_the_mixer(cx: &mut TestAppContext) {
@@ -224,10 +277,14 @@ fn choosing_the_microphone_from_the_mixer(cx: &mut TestAppContext) {
     // Micro desactivado (no se abre ningún dispositivo) y elegido uno que no está conectado.
     let (mut config, _) = config_with_box();
     config.audio.mic_device = Some("AppleUSBAudioEngine:Acme:Micro de prueba:0000:1".into());
+    // El menú se desplaza para caber en la ventana. Deja sitio bajo el botón
+    // también en equipos con varios micrófonos físicos o virtuales.
+    let menu_space = 32. * (crate::engine::devices::list_microphones().len() + 2) as f32;
+    config.ui.dock_height = 268. + menu_space;
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(0.), px(0.)),
-            size: size(px(1320.), px(860.)),
+            size: size(px(1320.), px(860. + menu_space)),
         })),
         ..WindowOptions::default()
     };

@@ -464,9 +464,12 @@ impl Client {
         if let Some(token) = page_token {
             path.push_str(&format!("&pageToken={}", encode(token)));
         }
-        let data = self.call("GET", &path, None)?;
+        let mut data = self.call("GET", &path, None)?;
         Ok(ChatPage {
-            items: data["items"].as_array().cloned().unwrap_or_default(),
+            items: match data["items"].take() {
+                Value::Array(items) => items,
+                _ => Vec::new(),
+            },
             next_page_token: data["nextPageToken"].as_str().map(str::to_string),
             polling_interval: Duration::from_millis(data["pollingIntervalMillis"].as_u64().unwrap_or(5000)),
             offline: data.get("offlineAt").is_some_and(|v| !v.is_null()),
@@ -516,21 +519,23 @@ mod tests {
     fn loopback_redirect_returns_code() {
         let auth = Authorization::start("cliente").unwrap();
         assert!(auth.url.contains("code_challenge_method=S256") && auth.url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
-        let (redirect, state) = (auth.redirect_uri.clone(), auth.state.clone());
-        let browser = std::thread::spawn(move || {
-            let get = |path: &str| {
-                let mut stream = TcpStream::connect(redirect.trim_start_matches("http://")).unwrap();
-                write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-                let mut page = String::new();
-                stream.read_to_string(&mut page).unwrap();
-                page
-            };
-            assert!(get("/favicon.ico").starts_with("HTTP/1.1 404"));
-            get(&format!("/?state={state}&code=4%2Fabc&scope=x"))
-        });
-        let code = auth.wait_code(&AtomicBool::new(false)).unwrap();
-        assert_eq!(code, "4/abc");
-        assert!(browser.join().unwrap().contains("YouTube conectado"));
+        let get = |path: &str| {
+            let mut stream = TcpStream::connect(auth.redirect_uri.trim_start_matches("http://")).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            stream
+        };
+        // Las dos peticiones ya están en la cola de accept cuando empieza la espera.
+        let favicon = get("/favicon.ico");
+        let redirect = get(&format!("/?state={}&code=4%2Fabc&scope=x", auth.state));
+        assert_eq!(auth.wait_code(&AtomicBool::new(false)).unwrap(), "4/abc");
+        let response = |mut stream: TcpStream| {
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut page = String::new();
+            stream.read_to_string(&mut page).unwrap();
+            page
+        };
+        assert!(response(favicon).starts_with("HTTP/1.1 404"));
+        assert!(response(redirect).contains("YouTube conectado"));
     }
 
     #[test]

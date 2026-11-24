@@ -3,12 +3,14 @@
 use super::flv::{Amf, MediaPacket, PacketKind, amf_decode_all};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use bytes::Bytes;
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const OUT_CHUNK_SIZE: usize = 4096;
+const CONTROL_READS_PER_POLL: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,12 +78,33 @@ impl Write for Transport {
             Transport::Tls(s) => s.write(buf),
         }
     }
+    /// `writev` en TCP; con TLS, rustls cifra directamente desde cada tramo.
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Transport::Plain(s) => s.write_vectored(bufs),
+            Transport::Tls(s) => s.write_vectored(bufs),
+        }
+    }
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Transport::Plain(s) => s.flush(),
             Transport::Tls(s) => s.flush(),
         }
     }
+}
+
+/// Escribe todos los tramos (como `write_all`, con escrituras vectoriales).
+fn write_all_vectored(w: &mut impl Write, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        match w.write_vectored(bufs) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "no se pudo escribir el mensaje entero")),
+            Ok(n) => IoSlice::advance_slices(&mut bufs, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
@@ -237,7 +260,31 @@ impl ChunkReader {
     }
 }
 
-/// Serializa un mensaje RTMP en chunks (siempre cabecera tipo 0).
+/// Cabecera de chunk tipo 0 (la del primer chunk de cada mensaje).
+fn message_header(out: &mut Vec<u8>, csid: u8, type_id: u8, stream_id: u32, timestamp: u32, len: usize) {
+    let extended = timestamp >= 0xFF_FFFF;
+    let ts_field = if extended { 0xFF_FFFF } else { timestamp };
+    out.push(csid & 0x3F);
+    out.extend_from_slice(&ts_field.to_be_bytes()[1..]);
+    out.extend_from_slice(&(len as u32).to_be_bytes()[1..]);
+    out.push(type_id);
+    out.extend_from_slice(&stream_id.to_le_bytes());
+    if extended {
+        out.extend_from_slice(&timestamp.to_be_bytes());
+    }
+}
+
+/// Cabecera de chunk tipo 3 (continuación del mismo mensaje).
+fn continuation_header(out: &mut Vec<u8>, csid: u8, timestamp: u32) {
+    out.push(0xC0 | (csid & 0x3F));
+    if timestamp >= 0xFF_FFFF {
+        out.extend_from_slice(&timestamp.to_be_bytes());
+    }
+}
+
+/// Serializa un mensaje RTMP en chunks (siempre cabecera tipo 0). El cliente
+/// envía con `Outgoing`, que produce los mismos bytes sin copiar el payload.
+#[cfg(test)]
 pub fn write_chunks(
     out: &mut Vec<u8>,
     csid: u8,
@@ -247,27 +294,86 @@ pub fn write_chunks(
     payload: &[u8],
     chunk_size: usize,
 ) {
-    let extended = timestamp >= 0xFF_FFFF;
-    let ts_field = if extended { 0xFF_FFFF } else { timestamp };
-    let len = payload.len() as u32;
-    out.push(csid & 0x3F);
-    out.extend_from_slice(&ts_field.to_be_bytes()[1..]);
-    out.extend_from_slice(&len.to_be_bytes()[1..]);
-    out.push(type_id);
-    out.extend_from_slice(&stream_id.to_le_bytes());
-    if extended {
-        out.extend_from_slice(&timestamp.to_be_bytes());
-    }
-    let mut chunks = payload.chunks(chunk_size);
-    if let Some(first) = chunks.next() {
-        out.extend_from_slice(first);
-    }
-    for chunk in chunks {
-        out.push(0xC0 | (csid & 0x3F));
-        if extended {
-            out.extend_from_slice(&timestamp.to_be_bytes());
+    message_header(out, csid, type_id, stream_id, timestamp, payload.len());
+    for (i, chunk) in payload.chunks(chunk_size).enumerate() {
+        if i > 0 {
+            continuation_header(out, csid, timestamp);
         }
         out.extend_from_slice(chunk);
+    }
+}
+
+/// Mensajes pendientes de enviar, ya troceados en chunks. Las cabeceras se
+/// escriben en `headers`; los payloads se envían desde los `Bytes` de cada
+/// paquete (compartidos por todos los destinos) con una escritura vectorial,
+/// sin copiarlos a un búfer intermedio.
+#[derive(Default)]
+struct Outgoing {
+    headers: Vec<u8>,
+    /// Tramos en orden de envío.
+    parts: Vec<Part>,
+    payloads: Vec<Bytes>,
+    /// Bytes en cola.
+    len: usize,
+}
+
+enum Part {
+    /// Rango de `headers`.
+    Header(std::ops::Range<usize>),
+    /// Rango del payload `payloads[índice]`.
+    Payload(usize, std::ops::Range<usize>),
+}
+
+impl Outgoing {
+    fn push_header(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        let start = self.headers.len();
+        write(&mut self.headers);
+        let end = self.headers.len();
+        self.len += end - start;
+        match self.parts.last_mut() {
+            // Cabeceras seguidas (mensajes sin payload): un solo tramo.
+            Some(Part::Header(range)) if range.end == start => range.end = end,
+            _ => self.parts.push(Part::Header(start..end)),
+        }
+    }
+
+    /// Añade un mensaje con la misma forma que `write_chunks`.
+    fn push_message(&mut self, csid: u8, type_id: u8, stream_id: u32, timestamp: u32, payload: &Bytes, chunk_size: usize) {
+        self.push_header(|out| message_header(out, csid, type_id, stream_id, timestamp, payload.len()));
+        if payload.is_empty() {
+            return;
+        }
+        let index = self.payloads.len();
+        self.payloads.push(payload.clone());
+        let mut start = 0;
+        while start < payload.len() {
+            if start > 0 {
+                self.push_header(|out| continuation_header(out, csid, timestamp));
+            }
+            let end = (start + chunk_size).min(payload.len());
+            self.parts.push(Part::Payload(index, start..end));
+            self.len += end - start;
+            start = end;
+        }
+    }
+
+    fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        let mut slices: Vec<IoSlice<'_>> = self
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Header(range) => IoSlice::new(&self.headers[range.clone()]),
+                Part::Payload(index, range) => IoSlice::new(&self.payloads[*index][range.clone()]),
+            })
+            .collect();
+        write_all_vectored(w, &mut slices)
+    }
+
+    fn clear(&mut self) {
+        self.headers.clear();
+        self.parts.clear();
+        self.payloads.clear();
+        self.len = 0;
     }
 }
 
@@ -276,7 +382,7 @@ pub fn write_chunks(
 pub struct RtmpClient {
     io: Transport,
     reader: ChunkReader,
-    scratch: Vec<u8>,
+    outgoing: Outgoing,
     stream_id: u32,
     key: String,
     window: u32,
@@ -332,7 +438,7 @@ impl RtmpClient {
         let mut client = RtmpClient {
             io,
             reader: ChunkReader::default(),
-            scratch: Vec::with_capacity(64 * 1024),
+            outgoing: Outgoing::default(),
             stream_id: 0,
             key: key.to_string(),
             window: 2_500_000,
@@ -395,13 +501,22 @@ impl RtmpClient {
         Ok(())
     }
 
+    /// Envía un mensaje de control o un comando (detrás de lo que hubiera en cola).
     fn send_raw(&mut self, csid: u8, type_id: u8, stream_id: u32, ts: u32, payload: &[u8]) -> io::Result<usize> {
-        self.scratch.clear();
-        write_chunks(&mut self.scratch, csid, type_id, stream_id, ts, payload, OUT_CHUNK_SIZE);
-        self.io.write_all(&self.scratch)?;
-        self.io.flush()?;
-        self.bytes_sent += self.scratch.len() as u64;
-        Ok(self.scratch.len())
+        let payload = Bytes::copy_from_slice(payload);
+        self.outgoing.push_message(csid, type_id, stream_id, ts, &payload, OUT_CHUNK_SIZE);
+        self.flush_pending()
+    }
+
+    pub fn flush_pending(&mut self) -> io::Result<usize> {
+        let n = self.outgoing.len;
+        if n > 0 {
+            self.outgoing.write_to(&mut self.io)?;
+            self.io.flush()?;
+            self.bytes_sent += n as u64;
+            self.outgoing.clear();
+        }
+        Ok(n)
     }
 
     fn send_command(&mut self, stream_id: u32, values: &[Amf]) -> io::Result<()> {
@@ -412,14 +527,15 @@ impl RtmpClient {
         self.send_raw(3, 20, stream_id, 0, &body).map(|_| ())
     }
 
-    /// Envía un paquete de audio/vídeo/metadatos. Devuelve los bytes escritos.
-    pub fn send(&mut self, pkt: &MediaPacket) -> io::Result<usize> {
+    /// Añade un mensaje completo. Varios mensajes listos pueden compartir una escritura TLS/TCP.
+    pub fn queue_media(&mut self, pkt: &MediaPacket) -> usize {
         let (csid, type_id) = match pkt.kind {
             PacketKind::Audio => (4, 8),
             PacketKind::Video => (6, 9),
             PacketKind::Script => (5, 18),
         };
-        self.send_raw(csid, type_id, self.stream_id, pkt.ts_ms, &pkt.data)
+        self.outgoing.push_message(csid, type_id, self.stream_id, pkt.ts_ms, &pkt.data, OUT_CHUNK_SIZE);
+        self.outgoing.len
     }
 
     fn read_messages_blocking(&mut self) -> Result<Vec<Message>> {
@@ -458,39 +574,53 @@ impl RtmpClient {
             17 if !msg.payload.is_empty() => return Ok(Some(amf_decode_all(&msg.payload[1..]))),
             _ => {}
         }
-        if self.bytes_in - self.bytes_acked >= self.window as u64 {
-            self.bytes_acked = self.bytes_in;
-            let ack = (self.bytes_in as u32).to_be_bytes();
-            self.send_raw(2, 3, 0, 0, &ack)?;
-        }
         Ok(None)
     }
 
-    fn wait_result(&mut self, txn: f64) -> Result<Vec<Amf>> {
-        loop {
-            for msg in self.read_messages_blocking()? {
-                let Some(cmd) = self.handle_control(&msg)? else { continue };
-                let name = cmd.first().and_then(Amf::as_str).unwrap_or("");
-                let id = cmd.get(1).and_then(Amf::as_f64).unwrap_or(-1.0);
-                if id == txn && name == "_result" {
-                    return Ok(cmd);
-                }
-                if name == "_error" && id == txn {
-                    bail!("{}", describe_status(&cmd));
-                }
-                check_fatal_status(&cmd)?;
-            }
+    // Un mensaje puede ocupar varias ventanas. El servidor puede esperar el ACK
+    // antes de completar el mensaje, incluso si sólo hemos recibido un fragmento.
+    fn acknowledge_received(&mut self) -> io::Result<()> {
+        if self.bytes_in - self.bytes_acked >= u64::from(self.window) {
+            let ack = (self.bytes_in as u32).to_be_bytes();
+            self.send_raw(2, 3, 0, 0, &ack)?;
+            self.bytes_acked = self.bytes_in;
         }
+        Ok(())
+    }
+
+    fn wait_result(&mut self, txn: f64) -> Result<Vec<Amf>> {
+        self.wait_command(|cmd| {
+            let name = cmd.first().and_then(Amf::as_str);
+            let matches_txn = cmd.get(1).and_then(Amf::as_f64) == Some(txn);
+            if matches_txn && name == Some("_error") {
+                bail!("{}", describe_status(cmd));
+            }
+            Ok(matches_txn && name == Some("_result"))
+        })
     }
 
     fn wait_publish_start(&mut self) -> Result<()> {
+        self.wait_command(|cmd| Ok(status_code(cmd) == Some("NetStream.Publish.Start")))?;
+        Ok(())
+    }
+
+    fn wait_command(&mut self, matches: impl Fn(&[Amf]) -> Result<bool>) -> Result<Vec<Amf>> {
         loop {
+            let mut found = None;
             for msg in self.read_messages_blocking()? {
-                let Some(cmd) = self.handle_control(&msg)? else { continue };
-                check_fatal_status(&cmd)?;
-                if status_code(&cmd).is_some_and(|c| c == "NetStream.Publish.Start") {
-                    return Ok(());
+                if let Some(cmd) = self.handle_control(&msg)? {
+                    let matched = matches(&cmd)?;
+                    check_fatal_status(&cmd)?;
+                    if matched {
+                        found = Some(cmd);
+                    }
                 }
+            }
+            self.acknowledge_received()?;
+            // Un ping o cambio de ventana puede venir detrás de la respuesta
+            // esperada en la misma lectura TCP/TLS.
+            if let Some(cmd) = found {
+                return Ok(cmd);
             }
         }
     }
@@ -501,7 +631,8 @@ impl RtmpClient {
         let mut buf = [0u8; 4096];
         let mut pending = Vec::new();
         let mut result = Ok(());
-        loop {
+        // Cede al envío de audio y vídeo aunque sigan entrando controles.
+        for _ in 0..CONTROL_READS_PER_POLL {
             match self.io.read(&mut buf) {
                 Ok(0) => {
                     result = Err(anyhow!("El servidor cerró la conexión"));
@@ -532,21 +663,42 @@ impl RtmpClient {
                 check_fatal_status(&cmd)?;
             }
         }
+        self.acknowledge_received()?;
         Ok(())
     }
 
     /// Cierre ordenado (mejor esfuerzo).
     pub fn close(mut self) {
-        let key = Amf::str(&self.key.clone());
+        let key = Amf::str(&self.key);
         let sid = self.stream_id;
         let _ = self.io.socket().set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = self.flush_pending();
         let _ = self.send_command(sid, &[Amf::str("FCUnpublish"), Amf::Number(6.0), Amf::Null, key]);
         let _ = self.send_command(sid, &[Amf::str("deleteStream"), Amf::Number(7.0), Amf::Null, Amf::Number(sid as f64)]);
         if let Transport::Tls(tls) = &mut self.io {
             tls.conn.send_close_notify();
             let _ = tls.flush();
         }
-        let _ = self.io.socket().shutdown(std::net::Shutdown::Both);
+        // Un cierre completo con ACKs de RTMP pendientes de lectura puede
+        // provocar un RST y truncar los últimos datos ya escritos en TCP.
+        // El FIN va detrás de los datos; drena la respuesta sin retener el hilo
+        // indefinidamente si el servidor mantiene abierto su lado.
+        let mut socket = self.io.socket();
+        if socket.shutdown(std::net::Shutdown::Write).is_ok() {
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            let mut buf = [0; 4096];
+            while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
+                    break;
+                }
+                match socket.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
     }
 }
 
@@ -590,6 +742,127 @@ fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback_client() -> (RtmpClient, TcpStream) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let client = RtmpClient {
+            io: Transport::Plain(socket), reader: ChunkReader::default(), outgoing: Outgoing::default(),
+            stream_id: 1, key: String::new(), window: u32::MAX, bytes_in: 0, bytes_acked: 0, bytes_sent: 0,
+        };
+        (client, peer)
+    }
+
+    /// Acepta como mucho `max` bytes por llamada, repartidos entre los tramos.
+    struct Trickle {
+        wire: Vec<u8>,
+        max: usize,
+    }
+
+    impl Write for Trickle {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.max);
+            self.wire.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            let mut left = self.max;
+            for buf in bufs {
+                let n = buf.len().min(left);
+                self.wire.extend_from_slice(&buf[..n]);
+                left -= n;
+                if left == 0 {
+                    break;
+                }
+            }
+            Ok(self.max - left)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn queued_messages_match_write_chunks_through_partial_vectored_writes() {
+        let big: Vec<u8> = (0..3 * OUT_CHUNK_SIZE + 17).map(|i| i as u8).collect();
+        let messages: [(u8, u8, u32, Vec<u8>); 5] = [
+            (6, 9, 40, big.clone()),
+            (4, 8, 41, vec![0xAF, 1, 2, 3]),
+            (5, 18, 0, Vec::new()),
+            (6, 9, 0x0100_0000, big[..OUT_CHUNK_SIZE + 1].to_vec()),
+            (3, 20, 7, vec![9; OUT_CHUNK_SIZE]),
+        ];
+        let mut expected = Vec::new();
+        let mut queue = Outgoing::default();
+        for (csid, type_id, ts, payload) in &messages {
+            write_chunks(&mut expected, *csid, *type_id, 1, *ts, payload, OUT_CHUNK_SIZE);
+            queue.push_message(*csid, *type_id, 1, *ts, &Bytes::from(payload.clone()), OUT_CHUNK_SIZE);
+        }
+        assert_eq!(queue.len, expected.len());
+        for max in [1, 7, 4097, usize::MAX] {
+            let mut out = Trickle { wire: Vec::new(), max };
+            queue.write_to(&mut out).unwrap();
+            assert_eq!(out.wire, expected, "{max} bytes por escritura");
+        }
+    }
+
+    #[test]
+    fn close_delivers_queued_media_before_unpublishing() {
+        let (mut client, mut peer) = loopback_client();
+        let frame = super::super::flv::audio_frame(&[1, 2, 3], 123);
+        client.queue_media(&frame);
+        let close = std::thread::spawn(move || client.close());
+        // Aún puede llegar tráfico del servidor mientras recibe nuestro FIN.
+        peer.write_all(&[0; 128]).unwrap();
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).unwrap();
+        drop(peer);
+        close.join().unwrap();
+        let messages = ChunkReader::default().feed(&wire).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!((messages[0].type_id, messages[0].timestamp), (8, 123));
+        assert_eq!(messages[0].payload, frame.data);
+        for (msg, name) in messages[1..].iter().zip(["FCUnpublish", "deleteStream"]) {
+            assert_eq!(amf_decode_all(&msg.payload)[0].as_str(), Some(name));
+        }
+    }
+
+    #[test]
+    fn coalesced_ping_and_partial_message_get_responses() {
+        let (mut client, mut peer) = loopback_client();
+        let mut body = Vec::new();
+        for v in [Amf::str("_result"), Amf::Number(1.0)] {
+            v.encode(&mut body);
+        }
+        let mut wire = Vec::new();
+        write_chunks(&mut wire, 3, 20, 0, 0, &body, 128);
+        write_chunks(&mut wire, 2, 4, 0, 0, &[0, 6, 1, 2, 3, 4], 128);
+        write_chunks(&mut wire, 2, 5, 0, 0, &32u32.to_be_bytes(), 128);
+        peer.write_all(&wire).unwrap();
+        client.wait_result(1.0).unwrap();
+        let mut expected = Vec::new();
+        write_chunks(&mut expected, 2, 4, 0, 0, &[0, 7, 1, 2, 3, 4], 128);
+        write_chunks(&mut expected, 2, 3, 0, 0, &(wire.len() as u32).to_be_bytes(), 128);
+        let mut received = vec![0; expected.len()];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+
+        let mut fragment = Vec::new();
+        write_chunks(&mut fragment, 4, 18, 0, 0, &[0; 256], 128);
+        peer.write_all(&fragment[..64]).unwrap();
+        // poll_incoming no bloquea: espera primero a que TCP entregue el fragmento.
+        client.io.socket().peek(&mut [0]).unwrap();
+        client.poll_incoming().unwrap();
+        expected.clear();
+        write_chunks(&mut expected, 2, 3, 0, 0, &(wire.len() as u32 + 64).to_be_bytes(), 128);
+        received.resize(expected.len(), 0);
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected);
+    }
 
     #[test]
     fn parses_urls() {

@@ -1,7 +1,7 @@
 //! Deshacer y rehacer de escenas, fuentes y lienzo mediante instantáneas.
 //!
-//! Cada paso guarda el estado completo de las escenas anterior al cambio: son
-//! pocas y pequeñas, y así no hay que escribir la inversa de cada operación.
+//! Cada paso conserva el estado completo anterior al cambio. Las escenas
+//! idénticas se comparten entre pasos y sólo se copian al editarlas o restaurarlas.
 //! Las ediciones continuas sobre una misma fuente (teclear en sus
 //! propiedades, moverla con las flechas) se funden en un único paso.
 //!
@@ -9,6 +9,8 @@
 //! control en directo, no una edición: ni crea pasos ni se rebobina al deshacer.
 
 use crate::config::{CountdownState, Scene, Source, SourceKind};
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 fn source_eq(a: &Source, b: &Source) -> bool {
@@ -31,7 +33,7 @@ fn scene_eq(a: &Scene, b: &Scene) -> bool {
         && a.sources.iter().zip(&b.sources).all(|(x, y)| source_eq(x, y))
 }
 
-fn scenes_eq(a: &[Scene], b: &[Scene]) -> bool {
+fn scenes_eq(a: &[Rc<Scene>], b: &[Scene]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| scene_eq(x, y))
 }
 
@@ -66,6 +68,27 @@ pub struct Step {
     pub active_scene: u64,
 }
 
+struct Snapshot {
+    scenes: Vec<Rc<Scene>>,
+    active_scene: u64,
+}
+
+impl Snapshot {
+    fn capture(scenes: &[Scene], active_scene: u64, previous: &[Rc<Scene>]) -> Self {
+        let scenes = scenes.iter().enumerate().map(|(i, scene)| {
+            match previous.get(i) {
+                Some(old) if old.as_ref() == scene => old.clone(),
+                _ => Rc::new(scene.clone()),
+            }
+        }).collect();
+        Self { scenes, active_scene }
+    }
+
+    fn restore(&self) -> Step {
+        Step { scenes: self.scenes.iter().map(|s| s.as_ref().clone()).collect(), active_scene: self.active_scene }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
     AddedSource { scene: u64, source: u64 },
@@ -74,19 +97,19 @@ enum Change {
 }
 
 pub struct History {
-    undo: Vec<Step>,
-    redo: Vec<Step>,
+    undo: VecDeque<Snapshot>,
+    redo: Vec<Snapshot>,
     /// Estado tras el último cambio registrado.
-    base: Step,
+    base: Snapshot,
     last: Option<(Change, Instant)>,
 }
 
 impl History {
     pub fn new(scenes: &[Scene], active_scene: u64) -> Self {
         Self {
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
-            base: Step { scenes: scenes.to_vec(), active_scene },
+            base: Snapshot::capture(scenes, active_scene, &[]),
             last: None,
         }
     }
@@ -111,17 +134,18 @@ impl History {
             self.base.active_scene = active_scene;
             return;
         }
-        let change = classify(&self.base.scenes, scenes);
+        let change = if merge { classify(&self.base.scenes, scenes) } else { Change::Other };
         let merged = merge && self.merges_with_last(change, now);
-        let previous = std::mem::replace(&mut self.base, Step { scenes: scenes.to_vec(), active_scene });
+        let next = Snapshot::capture(scenes, active_scene, &self.base.scenes);
+        let previous = std::mem::replace(&mut self.base, next);
         if !merged {
-            self.undo.push(previous);
+            self.undo.push_back(previous);
             if self.undo.len() > MAX_STEPS {
-                self.undo.remove(0);
+                self.undo.pop_front();
             }
-        } else if self.undo.last().is_some_and(|top| scenes_eq(&top.scenes, scenes)) {
+        } else if self.undo.back().is_some_and(|top| scenes_eq(&top.scenes, scenes)) {
             // Las ediciones fundidas se anularon entre sí (mostrar y ocultar, p. ej.).
-            self.undo.pop();
+            self.undo.pop_back();
         }
         self.redo.clear();
         // Fundido con una creación, el paso sigue siendo «añadir»: sólo lo
@@ -148,22 +172,22 @@ impl History {
 
     /// Devuelve el estado al que volver. Registra antes cualquier cambio pendiente.
     pub fn undo(&mut self) -> Option<Step> {
-        let step = self.undo.pop()?;
-        self.redo.push(std::mem::replace(&mut self.base, step.clone()));
+        let step = self.undo.pop_back()?;
+        self.redo.push(std::mem::replace(&mut self.base, step));
         self.last = None;
-        Some(step)
+        Some(self.base.restore())
     }
 
     pub fn redo(&mut self) -> Option<Step> {
         let step = self.redo.pop()?;
-        self.undo.push(std::mem::replace(&mut self.base, step.clone()));
+        self.undo.push_back(std::mem::replace(&mut self.base, step));
         self.last = None;
-        Some(step)
+        Some(self.base.restore())
     }
 }
 
 /// Qué tocó el paso de `old` a `new`, para decidir si se funde con el anterior.
-fn classify(old: &[Scene], new: &[Scene]) -> Change {
+fn classify(old: &[Rc<Scene>], new: &[Scene]) -> Change {
     if old.len() != new.len() || old.iter().zip(new).any(|(a, b)| a.id != b.id) {
         return Change::Other;
     }
@@ -253,6 +277,20 @@ mod tests {
         // Un cambio nuevo descarta lo que se podía rehacer.
         h.record(&[scene(1, &[(10, 7.)])], 1, false);
         assert!(!h.can_redo());
+    }
+
+    #[core::prelude::v1::test]
+    fn untouched_scenes_are_shared_across_the_undo_limit() {
+        let mut scenes = [scene(1, &[(10, 0.)]), scene(2, &[(20, 0.)])];
+        let mut h = History::new(&scenes, 1);
+        let untouched = h.base.scenes[1].clone();
+        for x in 1..=MAX_STEPS + 2 {
+            scenes[0].sources[0].x = x as f32;
+            h.record(&scenes, 1, false);
+        }
+        assert_eq!(h.undo.len(), MAX_STEPS);
+        assert!(h.undo.iter().all(|s| Rc::ptr_eq(&s.scenes[1], &untouched)));
+        assert_eq!(h.undo.front().unwrap().scenes[0].sources[0].x, 2.);
     }
 
     #[core::prelude::v1::test]

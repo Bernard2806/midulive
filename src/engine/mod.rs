@@ -25,6 +25,10 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+pub(super) fn frame_timings_enabled() -> bool {
+    std::env::var_os("MIDULIVE_FRAME_TIMINGS").is_some_and(|v| v == "1")
+}
+
 /// Arranca la captura de vídeo para `key`. La sesión se detiene al soltar el valor devuelto.
 /// `control` sólo se usa con vídeos: su audio y si se repite. `consuming` indica
 /// si alguien usa los frames (las páginas web no se capturan si no).
@@ -49,7 +53,7 @@ pub fn start_capture(
             Box::new(AvCapture::camera(device, slot, video.height.min(video.width), consuming.clone()))
         }
         CaptureKey::Video(path) => {
-            Box::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone()))
+            Box::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone(), video.fps))
         }
         CaptureKey::Browser(source) => Box::new(browser::BrowserCapture::start(source, slot, consuming.clone())),
     }

@@ -5,6 +5,7 @@ mod dialogs;
 mod gpu;
 mod history;
 mod main_view;
+mod measured;
 mod meters;
 mod settings;
 mod chat;
@@ -271,7 +272,6 @@ pub fn run() {
                 KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
                 KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
             ]);
-            cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
             cx.set_menus([
                 Menu::new("Midulive").items([
                     MenuItem::action("Ajustes…", OpenSettings),
@@ -318,6 +318,26 @@ pub fn run() {
             cx.activate(true);
         },
     );
+}
+
+/// Cifras de ancho fijo (OpenType `tnum`): un contador que cambia no mueve lo
+/// que tiene al lado.
+pub fn tabular_figures() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// Texto que ocupa al menos el ancho de `template` (más si no cabe), para que
+/// la barra de estado no baile cuando cambian las cifras. Con
+/// [`tabular_figures`], basta con que la plantilla tenga tantos dígitos como el
+/// valor más largo esperado.
+pub fn steady(text: impl Into<SharedString>, template: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .whitespace_nowrap()
+        // Sin alto ni pintura: sólo aporta su ancho.
+        .child(div().h_0().overflow_hidden().child(template))
+        .child(text.into())
 }
 
 /// "01:02:03"

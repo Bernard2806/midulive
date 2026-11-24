@@ -5,14 +5,19 @@ use super::api::Client;
 use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const HOST: &str = "irc.chat.twitch.tv";
 const PORT: u16 = 6697;
-/// Cada cuánto se atienden los mensajes salientes y la orden de parar.
+/// Plazo de cada lectura y, entre reintentos, cada cuánto se mira la orden de parar.
 const POLL: Duration = Duration::from_millis(150);
+/// Con la conexión abierta el hilo duerme hasta que llegan datos, un mensaje
+/// saliente o la orden de parar (las despierta `Waker`); como mucho este tiempo.
+const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// Twitch manda PING cada ~5 min: sin datos en este tiempo, la conexión está muerta.
 const SILENCE_LIMIT: Duration = Duration::from_secs(6 * 60);
 
@@ -56,24 +61,60 @@ pub enum ChatEvent {
 pub struct ChatHandle {
     outgoing: Sender<String>,
     stop: Arc<AtomicBool>,
+    waker: Option<UnixStream>,
 }
 
 impl ChatHandle {
-    pub fn send(&self, text: String) {
-        let _ = self.outgoing.send(text);
+    pub fn send(&self, text: String) -> bool {
+        if self.outgoing.try_send(text).is_err() { return false; }
+        self.wake();
+        true
+    }
+
+    fn wake(&self) {
+        // No bloquea: si ya hay bytes pendientes, el hilo despertará igual.
+        if let Some(mut waker) = self.waker.as_ref() {
+            let _ = waker.write(&[1]);
+        }
     }
 }
 
 impl Drop for ChatHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.wake();
+    }
+}
+
+/// Extremo del hilo del chat: se vuelve legible con cada `ChatHandle::wake`.
+struct Waker(Option<UnixStream>);
+
+impl Waker {
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        while let Some(mut stream) = self.0.as_ref()
+            && matches!(stream.read(&mut buf), Ok(n) if n > 0)
+        {}
     }
 }
 
 pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender<ChatEvent>) -> ChatHandle {
-    let (outgoing, rx) = crossbeam_channel::unbounded();
+    let (outgoing, rx) = crossbeam_channel::bounded(32);
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = ChatHandle { outgoing, stop: stop.clone() };
+    // Sin el par de sockets, el hilo se despierta cada `POLL` (como antes).
+    let pair = UnixStream::pair()
+        .and_then(|(a, b)| {
+            a.set_nonblocking(true)?;
+            b.set_nonblocking(true)?;
+            Ok((a, b))
+        })
+        .map_err(|e| log::warn!("Chat de Twitch: sin despertador ({e})"))
+        .ok();
+    let (waker, wake_rx) = match pair {
+        Some((a, b)) => (Some(a), Waker(Some(b))),
+        None => (None, Waker(None)),
+    };
+    let handle = ChatHandle { outgoing, stop: stop.clone(), waker };
     let channel = login.to_lowercase();
     std::thread::Builder::new()
         .name("twitch-chat".into())
@@ -82,7 +123,7 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
             while !stop.load(Ordering::Relaxed) {
                 let _ = events.send_blocking(ChatEvent::Status(ChatStatus::Connecting));
                 let started = Instant::now();
-                match session(&client, &channel, &rx, &events, &stop) {
+                match session(&client, &channel, &rx, &events, &stop, &wake_rx) {
                     // RECONNECT del servidor o parada pedida.
                     Ok(()) => backoff = Duration::from_secs(1),
                     Err(e) => {
@@ -117,6 +158,7 @@ fn session(
     outgoing: &Receiver<String>,
     events: &async_channel::Sender<ChatEvent>,
     stop: &AtomicBool,
+    waker: &Waker,
 ) -> Result<()> {
     let (token, generation) = client.access_token();
     let mut stream = super::http::tls_connect(HOST, PORT, Duration::from_secs(10))?;
@@ -125,6 +167,8 @@ fn session(
     );
     stream.write_all(login.as_bytes())?;
     stream.flush()?;
+    // Con despertador sólo se lee cuando el socket tiene datos; el plazo acota la
+    // espera por un registro TLS a medias (y, sin despertador, el sondeo).
     stream.sock.set_read_timeout(Some(POLL))?;
 
     let mut pending = Vec::<u8>::new();
@@ -139,6 +183,23 @@ fn session(
             let line = format!("PRIVMSG #{channel} :{}\r\n", outgoing_text(&text));
             stream.write_all(line.as_bytes())?;
             stream.flush()?;
+        }
+        if let Some(wake) = &waker.0 {
+            // Lo que rustls ya tiene descifrado se lee sin esperar al socket.
+            let buffered = stream
+                .conn
+                .process_new_packets()
+                .map_err(|e| anyhow!(e).context("Conexión del chat perdida"))?
+                .plaintext_bytes_to_read()
+                > 0;
+            let left = SILENCE_LIMIT.saturating_sub(last_data.elapsed()).min(IDLE_CHECK);
+            if !buffered && !socket_ready(&stream.sock, wake, waker, left) {
+                // Plazo agotado o despertador: se vuelve a mirar la parada y los envíos.
+                if last_data.elapsed() > SILENCE_LIMIT {
+                    bail!("El chat dejó de responder");
+                }
+                continue;
+            }
         }
         match stream.read(&mut buf) {
             Ok(0) => bail!("El servidor de chat cerró la conexión"),
@@ -182,6 +243,22 @@ fn session(
             }
         }
     }
+}
+
+/// Espera a que `sock` tenga datos (o se cierre), a que se despierte el hilo o
+/// a que pase `timeout`. `true` sólo si hay algo que leer del socket.
+fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Duration) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(sock, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
+    // Se redondea hacia arriba al milisegundo (como antes): nunca antes de tiempo.
+    let millis = timeout.as_millis().min(i32::MAX as u128 - 1) as i64 + 1;
+    let timeout = Timespec { tv_sec: millis / 1000, tv_nsec: (millis % 1000) * 1_000_000 };
+    let ready = poll(&mut fds, Some(&timeout)).unwrap_or(0);
+    let (sock_events, wake_events) = (fds[0].revents(), fds[1].revents());
+    if !wake_events.is_empty() {
+        waker.drain();
+    }
+    ready > 0 && !sock_events.is_empty()
 }
 
 /// Texto a enviar: una sola línea; `/me` se convierte en ACTION.
@@ -318,6 +395,38 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_connection_sleeps_until_data_or_wake() {
+        let (mut server, sock) = UnixStream::pair().unwrap();
+        let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        wake_tx.set_nonblocking(true).unwrap();
+        wake_rx.set_nonblocking(true).unwrap();
+        let (outgoing, _rx) = crossbeam_channel::bounded(2);
+        let handle = ChatHandle { outgoing, stop: Arc::default(), waker: Some(wake_tx) };
+        let waker = Waker(Some(wake_rx));
+        let wake = waker.0.as_ref().unwrap();
+
+        // Sin nada: agota el plazo.
+        let start = Instant::now();
+        assert!(!socket_ready(&sock, wake, &waker, Duration::from_millis(60)));
+        assert!(start.elapsed() >= Duration::from_millis(50));
+
+        // Un envío (o soltar el handle) despierta al momento y se vacía el despertador.
+        assert!(handle.send("hola".into()));
+        assert!(handle.send("adiós".into()));
+        assert!(!handle.send("lleno".into()));
+        let start = Instant::now();
+        assert!(!socket_ready(&sock, wake, &waker, Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!socket_ready(&sock, wake, &waker, Duration::from_millis(10)), "el despertador quedó sin vaciar");
+
+        // Datos del servidor.
+        server.write_all(b"PING :tmi.twitch.tv\r\n").unwrap();
+        assert!(socket_ready(&sock, wake, &waker, Duration::from_secs(5)));
+        drop(handle);
+        assert!(socket_ready(&sock, wake, &waker, Duration::from_secs(5)));
+    }
 
     #[test]
     fn parses_privmsg_with_tags() {

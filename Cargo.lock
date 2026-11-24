@@ -2373,8 +2373,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29db89613527079737f53752eab27fb65c9a7dd94979256c65a0e590c9fd34d8"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3943,20 +3941,49 @@ name = "midulive"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "async-channel",
- "block2 0.6.2",
+ "bytes",
+ "chrono",
  "crossbeam-channel",
  "dirs 7.0.0",
  "dispatch2",
+ "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre",
+ "log",
+ "midulive-platform",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image 0.3.2",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "parking_lot 0.13.0",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "webpki-roots",
+]
+
+[[package]]
+name = "midulive-platform"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
  "libc",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-audio-toolbox",
  "objc2-av-foundation",
- "objc2-core-audio",
  "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -3970,11 +3997,6 @@ dependencies = [
  "objc2-video-toolbox",
  "objc2-vision",
  "objc2-web-kit",
- "parking_lot 0.13.0",
- "rustls",
- "serde",
- "serde_json",
- "webpki-roots",
 ]
 
 [[package]]
@@ -4474,13 +4496,10 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
 dependencies = [
- "block2 0.6.2",
  "dispatch2",
- "libc",
  "objc2 0.6.5",
  "objc2-core-audio-types",
  "objc2-core-foundation",
- "objc2-foundation 0.3.2",
 ]
 
 [[package]]

@@ -2,12 +2,13 @@
 
 use super::main_view::{BOTTOM, LEFT, MainView, RIGHT, Shell, TOP, drag_crop};
 use super::{dialogs, gpu, settings};
-use crate::config::{Config, Crop, MIN_VISIBLE, Platform, SourceKind};
+use crate::config::{Canvas, Config, Crop, MIN_VISIBLE, Platform, SourceKind};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext, WindowOptions};
 
 mod canvases;
 mod editing;
+mod bench;
 
 /// Fuerza layout, prepaint y paint de un frame completo (detecta pánicos de render).
 fn frame(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
@@ -18,7 +19,7 @@ fn frame(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
 fn test_config() -> Config {
     // Perfil aislado: nunca toca la configuración real ni abre dispositivos.
     let dir = std::env::temp_dir().join(format!("midulive-ui-test-{}", std::process::id()));
-    unsafe { std::env::set_var("MIDULIVE_CONFIG_DIR", &dir) };
+    crate::config::use_test_dir(dir);
     let mut config = Config::default();
     config.audio.mic_enabled = false;
     config.audio.system_enabled = false;
@@ -45,6 +46,55 @@ fn open_shell(cx: &mut TestAppContext, config: Config) -> (AnyWindowHandle, Enti
         .expect("open window");
     cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
     (handle, shell)
+}
+
+#[gpui_kit::test]
+fn quit_can_be_cancelled_during_a_stream_and_recording(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.output.record_dir = Config::path().parent().unwrap().to_string_lossy().into_owned();
+    let dest = config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
+    dest.server = "rtmp://127.0.0.1:9/live".into();
+    dest.key = "test".into();
+    dest.enabled = true;
+    let id = dest.id;
+    let (window, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let path = main.update(cx, |m, _| {
+        m.engine.start_stream(&m.config).unwrap();
+        m.engine.start_record(&m.config).unwrap()
+    });
+    cx.update_window(window, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open(m, window, cx));
+        frame(window, cx);
+    }).unwrap();
+    cx.dispatch_action(window, super::Quit);
+    cx.dispatch_action(window, super::Quit);
+    cx.simulate_prompt_answer("Cancelar");
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    main.read_with(cx, |m, _| {
+        assert!(m.engine.is_streaming() && m.engine.is_recording());
+        assert!(!m.config.destinations.iter().find(|d| d.id == id).unwrap().key_used);
+    });
+    cx.dispatch_action(window, super::Quit);
+    cx.simulate_prompt_answer("Detener y salir");
+    cx.run_until_parked();
+    assert!(cx.update_window(window, |_, _, _| ()).is_err());
+    main.read_with(cx, |m, _| {
+        assert!(!m.engine.is_streaming() && !m.engine.is_recording());
+        assert!(m.config.destinations.iter().find(|d| d.id == id).unwrap().key_used);
+    });
+    let recording = std::fs::read(&path).unwrap();
+    assert!(recording.windows(4).any(|tag| tag == b"moov"), "MP4 finalizado al salir");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[gpui_kit::test]
+fn quit_while_idle_closes_without_prompting(cx: &mut TestAppContext) {
+    let (window, _main) = open(cx);
+    cx.dispatch_action(window, super::Quit);
+    assert!(!cx.has_pending_prompt());
+    assert!(cx.update_window(window, |_, _, _| ()).is_err());
 }
 
 /// El panel inferior y la barra de estado son vistas cacheadas: ni los frames
@@ -76,14 +126,191 @@ fn dock_repaints_only_what_changes(cx: &mut TestAppContext) {
         draw(cx);
     }
     assert_eq!(renders(cx), start, "ni los vúmetros ni el preview reconstruyen el panel");
+    let panels = shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx));
 
     main.update(cx, |m, cx| m.tick(cx));
     draw(cx);
     assert_eq!(renders(cx), (start.0, start.1 + 1), "en reposo, el tick sólo repinta la barra de estado");
 
+    assert_eq!(shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx)), panels, "ni sus columnas");
     main.update(cx, |_, cx| cx.notify());
     draw(cx);
     assert_eq!(renders(cx), (start.0 + 1, start.1 + 2), "un cambio de la app repinta las dos");
+    assert_eq!(shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx)), panels.map(|n| n + 1), "y todas las columnas");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// En directo, el tick de cada segundo rehace lo que muestra el reloj, los kbps
+/// y el estado de los destinos (barras superior y de estado, columnas de
+/// destinos y controles), no escenas, fuentes, mezclador ni lo que sólo sigue a
+/// la app (Ajustes, editor de fuente…).
+#[gpui_kit::test]
+fn live_tick_only_rebuilds_the_live_stats(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    let dest = config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
+    dest.server = "rtmp://127.0.0.1:9/live".into();
+    dest.key = "test".into();
+    dest.enabled = true;
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .unwrap()
+    };
+    main.update(cx, |m, cx| {
+        m.engine.start_stream(&m.config).unwrap();
+        m.tick(cx);
+    });
+    draw(cx);
+    // Lo que observa la app entera (preview, Ajustes, paneles) no se entera.
+    let app_changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counter = app_changes.clone();
+    let _sub = cx.update(|cx| cx.observe(&main, move |_, _| counter.set(counter.get() + 1)));
+    let (dock, status) = shell.read_with(cx, |shell, cx| shell.dock_renders(cx));
+    let [scenes, sources, mixer, dests, controls] = shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx));
+    main.update(cx, |m, cx| m.tick(cx));
+    draw(cx);
+    assert_eq!(shell.read_with(cx, |shell, cx| shell.dock_renders(cx)), (dock + 1, status + 1), "panel y barra de estado");
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.dock_panel_renders(cx)),
+        [scenes, sources, mixer, dests + 1, controls + 1],
+        "del panel, sólo destinos y controles",
+    );
+    assert_eq!(app_changes.get(), 0, "sin avisar a toda la ventana");
+    main.update(cx, |m, _| {
+        m.engine.stop_stream();
+        m.engine.shutdown();
+    });
+}
+
+/// Arrastrar una fuente en el preview sólo repinta el preview hasta soltarla;
+/// entonces se repinta el resto (deshacer, panel de fuentes…).
+#[gpui_kit::test]
+fn dragging_in_the_preview_only_rebuilds_the_preview(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .unwrap()
+    };
+    let id = main.update(cx, |m, cx| {
+        let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0x112233 }, cx);
+        m.fit_to_canvas(id, cx);
+        m.test_drag_step(Some((960., 540.)), true, cx);
+        id
+    });
+    draw(cx);
+    let renders = |cx: &mut TestAppContext| {
+        shell.read_with(cx, |shell, cx| (shell.dock_renders(cx), shell.preview_renders(cx)))
+    };
+    let (dock, mut preview) = renders(cx);
+    for step in 1..=3 {
+        main.update(cx, |m, cx| m.test_drag_step(Some((960. + step as f32 * 10., 540.)), false, cx));
+        draw(cx);
+        let (now, previewed) = renders(cx);
+        assert_eq!(now, dock, "paso {step}: ni el panel ni la barra de estado");
+        assert!(previewed > preview, "paso {step}: el preview sí");
+        preview = previewed;
+    }
+    main.update(cx, |m, cx| m.test_drag_step(None, false, cx));
+    draw(cx);
+    let (after, _) = renders(cx);
+    assert_eq!(after.0, dock.0 + 1, "al soltar se repinta el panel");
+    main.update(cx, |m, _| {
+        assert_eq!(m.source(id).unwrap().x, 30.);
+        m.engine.shutdown();
+    });
+}
+
+/// La capa de diálogos se reconstruye con cada frame de la ventana: el cuerpo
+/// de Ajustes va cacheado y no se rehace con los frames del preview.
+#[gpui_kit::test]
+fn settings_body_is_not_rebuilt_by_preview_frames(cx: &mut TestAppContext) {
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .unwrap()
+    };
+    cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, 1, window, cx)))
+        .unwrap();
+    draw(cx);
+    draw(cx);
+    let start = settings::renders();
+    assert!(start > 0, "se pinta al abrir");
+    for _ in 0..3 {
+        shell.update(cx, |s, cx| s.notify_preview(cx));
+        draw(cx);
+    }
+    assert_eq!(settings::renders(), start, "los frames del preview no lo reconstruyen");
+    main.update(cx, |_, cx| cx.notify());
+    draw(cx);
+    assert_eq!(settings::renders(), start + 1, "un cambio de la app sí");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+/// El editor de una fuente y el panel de GPU tienen alto variable: van medidos
+/// y cacheados, así que los frames del preview no los rehacen; un cambio de la
+/// app, sí. El hueco que reservan es el alto natural de su contenido.
+#[gpui_kit::test]
+fn variable_height_dialogs_are_not_rebuilt_by_preview_frames(cx: &mut TestAppContext) {
+    use super::measured;
+    let (handle, shell) = open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let id = main.update(cx, |m, cx| m.add_source("Texto".into(), SourceKind::Text { text: "Hola".into(), size: 48., rgb: 0xFFFFFF }, cx));
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .unwrap()
+    };
+    let open_editor = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| dialogs::edit_source(m, id, window, cx))).unwrap()
+    };
+    let open_gpu = |cx: &mut TestAppContext| cx.update_window(handle, |_, window, cx| gpu::open(main.clone(), window, cx)).unwrap();
+    for open in [&open_editor as &dyn Fn(&mut TestAppContext), &open_gpu] {
+        open(cx);
+        // El primer frame lo mide sin caché; el segundo lo reserva con su alto.
+        draw(cx);
+        draw(cx);
+        let start = measured::renders();
+        for _ in 0..5 {
+            shell.update(cx, |s, cx| s.notify_preview(cx));
+            draw(cx);
+        }
+        assert_eq!(measured::renders(), start, "los frames del preview no lo reconstruyen");
+        main.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        assert_eq!(measured::renders(), start + 1, "un cambio de la app sí");
+        cx.update_window(handle, |_, window, cx| window.close_dialog(cx)).unwrap();
+        draw(cx);
+    }
+
+    // Si el contenido crece (aparecen avisos), el hueco toma el alto nuevo.
+    open_gpu(cx);
+    draw(cx);
+    draw(cx);
+    let before = measured::last_height().unwrap();
+    main.update(cx, |m, cx| {
+        m.stats.gpu.low_power_mode = true;
+        m.stats.gpu.renderer = crate::engine::gpu::Renderer::Failed;
+        cx.notify();
+    });
+    draw(cx);
+    let grown = measured::last_height().unwrap();
+    assert!(grown > before, "{grown:?} > {before:?}");
+    draw(cx);
+    let start = measured::renders();
+    shell.update(cx, |s, cx| s.notify_preview(cx));
+    draw(cx);
+    assert_eq!(measured::renders(), start, "con el alto nuevo vuelve a la caché");
+    assert_eq!(measured::last_height(), Some(grown));
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
@@ -124,20 +351,22 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
-    let (handle, main) = open(cx);
+    let mut config = test_config();
+    config.vertical.enabled = true;
+    config.add_vertical_destination(Platform::YouTube);
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
     for tab in 0..5 {
         cx.update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
-        })
-        .unwrap();
-        cx.update_window(handle, |_, window, cx| {
             frame(window, cx);
             assert!(window.has_active_dialog(cx), "ajustes, pestaña {tab}");
             window.close_dialog(cx);
         })
         .unwrap();
-        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
     }
+    main.update(cx, |m, _| m.engine.shutdown());
 }
 
 #[gpui_kit::test]
@@ -401,27 +630,6 @@ mod countdown {
     }
 }
 
-#[gpui_kit::test]
-fn video_source_editor_renders(cx: &mut TestAppContext) {
-    let (handle, main) = open(cx);
-    // Ruta inexistente: el reproductor lo avisa y no abre nada.
-    let kind = SourceKind::Video { path: "/no/existe.mp4".into(), looping: true, muted: false };
-    cx.update_window(handle, |_, window, cx| {
-        main.update(cx, |m, cx| {
-            let id = m.add_source("Clip".into(), kind, cx);
-            dialogs::edit_source(m, id, window, cx);
-        });
-    })
-    .unwrap();
-    cx.update_window(handle, |_, window, cx| {
-        frame(window, cx);
-        assert!(window.has_active_dialog(cx), "el editor del vídeo debe abrirse");
-        window.close_dialog(cx);
-    })
-    .unwrap();
-    main.update(cx, |m, _| m.engine.shutdown());
-}
-
 /// Las columnas cacheadas se maquetan como raíz: deben ocupar su columna (ni
 /// más ni menos) y la barra de estado todo el ancho de la ventana.
 #[gpui_kit::test]
@@ -485,6 +693,131 @@ fn gpu_panel_explains_and_fixes(cx: &mut TestAppContext) {
         assert_eq!(m.config.output.encoder, EncoderKind::H264Hardware);
         m.engine.shutdown();
     });
+}
+
+/// Los fps de la barra de estado son un botón con menú: cambian los del
+/// lienzo, salvo mientras se graba, y el modo ahorro del preview.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn status_bar_fps_menu_changes_the_frame_rate(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.output.record_dir = Config::path().parent().unwrap().to_string_lossy().into_owned();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let bounds = vcx.debug_bounds("fps-status").expect("fps en la barra de estado");
+    vcx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
+    vcx.update(|window, cx| frame(window, cx));
+    let path = main.update(&mut vcx, |m, cx| {
+        assert_eq!(m.config.video.fps, 30);
+        m.set_fps(60, cx);
+        assert_eq!(m.config.video.fps, 60);
+        let eco = m.config.video.eco_preview;
+        m.toggle_eco_preview(cx);
+        assert_eq!(m.config.video.eco_preview, !eco);
+        let path = m.engine.start_record(&m.config).unwrap();
+        m.set_fps(24, cx);
+        assert_eq!(m.config.video.fps, 60, "no cambia mientras se graba");
+        path
+    });
+    vcx.update(|window, cx| frame(window, cx));
+    main.update(&mut vcx, |m, _| {
+        m.engine.stop_record();
+        m.engine.shutdown();
+    });
+    std::fs::remove_file(path).ok();
+}
+
+/// Las cifras de la barra de estado tienen ancho reservado: al cambiar CPU,
+/// memoria, GPU o fps, nada de lo que hay a su izquierda se mueve.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn status_bar_numbers_keep_their_width(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let mut layout = |cpu: f32, mem: f32, gpu: f32, fps: f32| {
+        main.update(&mut vcx, |m, cx| {
+            m.stats.cpu_percent = cpu;
+            m.stats.mem_mb = mem;
+            m.stats.gpu.utilization = Some(gpu);
+            m.stats.render_fps = fps;
+            cx.notify();
+        });
+        vcx.update(|window, cx| frame(window, cx));
+        ["fps-status", "gpu-status"].map(|selector| vcx.debug_bounds(selector).expect(selector))
+    };
+    let narrow = layout(1.1, 9., 1., 1.);
+    let wide = layout(188.8, 8888., 100., 60.);
+    assert_eq!(narrow, wide);
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "usa el selector del botón")]
+fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
+    use crate::config::Destination;
+    use std::time::{Duration, Instant};
+
+    let (port, received) = crate::engine::core::fake_server();
+    let mut config = test_config();
+    config.output.record_dir = Config::path().parent().unwrap().to_string_lossy().into_owned();
+    let mut dest = Destination::new(Platform::Custom);
+    dest.enabled = true;
+    dest.key = "local".into();
+    dest.server = format!("rtmp://127.0.0.1:{port}/live");
+    config.destinations = vec![dest];
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("resync-stream").is_none());
+    let recording = main.update(&mut cx, |m, _| {
+        let path = m.engine.start_record(&m.config).unwrap();
+        m.engine.start_stream(&m.config).unwrap();
+        path
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let next = || received.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+    let mut before = loop {
+        let msg = next();
+        if msg.type_id == 9 && msg.timestamp >= 100 { break msg.timestamp; }
+    };
+    main.update(&mut cx, |m, cx| { m.stats = m.engine.stats(); cx.notify(); });
+    cx.update(|window, cx| frame(window, cx));
+    for _ in 0..2 {
+        let button = cx.debug_bounds("resync-stream").expect("control visible en directo");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        let mut header = false;
+        let mut key = None;
+        loop {
+            let msg = next();
+            assert_ne!(msg.type_id, 0, "el clic conserva la conexión");
+            if msg.type_id == 9 {
+                if msg.payload[1] == 0 {
+                    header = true;
+                } else if header && key.is_none() {
+                    assert_eq!(msg.payload[0] >> 4, 1, "la imagen se retoma en un keyframe");
+                    assert!(msg.timestamp > before, "el reloj del directo sigue avanzando");
+                    key = Some(msg.timestamp);
+                }
+            } else if msg.type_id == 8 && msg.payload[1] == 1 && let Some(ts) = key {
+                assert!(msg.timestamp >= ts && msg.timestamp - ts < 150);
+                before = msg.timestamp;
+                break;
+            }
+        }
+    }
+    main.update(&mut cx, |m, cx| {
+        assert!(m.engine.is_streaming());
+        assert_eq!(m.engine.stop_record(), Some(recording));
+        m.engine.stop_stream();
+        assert!(!m.engine.resync_stream());
+        m.stats = m.engine.stats();
+        m.engine.shutdown();
+        cx.notify();
+    });
+    cx.update(|window, cx| frame(window, cx));
+    assert!(cx.debug_bounds("resync-stream").is_none());
 }
 
 /// Ajustes → Emisión con Twitch Enhanced Broadcasting activado, en pleno

@@ -98,26 +98,9 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn pasted_source_is_offset_and_renamed() {
-        let mut scene = Scene::new("Escena");
+    fn pasting_into_an_empty_scene_keeps_name_and_position() {
         let source = Source::new("Color", SourceKind::Color { rgb: 0 }, (1920, 1080));
-        scene.sources.push(source.clone());
-        let copy = source_for(&scene, &source);
-        assert_ne!(copy.id, source.id);
-        assert_eq!(copy.name, "Color (copia)");
-        assert_eq!((copy.x, copy.y), (24., 24.));
-        // En una escena vacía queda tal cual.
         let copy = source_for(&Scene::new("Otra"), &source);
         assert_eq!((copy.name.as_str(), copy.x, copy.y), ("Color", 0., 0.));
-    }
-
-    #[core::prelude::v1::test]
-    fn pasted_scene_gets_fresh_ids() {
-        let mut scene = Scene::new("Directo");
-        scene.sources.push(Source::new("Color", SourceKind::Color { rgb: 0 }, (1920, 1080)));
-        let copy = scene_for(std::slice::from_ref(&scene), &scene);
-        assert_ne!(copy.id, scene.id);
-        assert_ne!(copy.sources[0].id, scene.sources[0].id);
-        assert_eq!(copy.name, "Directo (copia)");
     }
 }

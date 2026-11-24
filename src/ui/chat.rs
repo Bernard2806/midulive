@@ -15,6 +15,13 @@ use std::collections::VecDeque;
 
 /// Mensajes que se conservan (los más antiguos se descartan).
 const MAX_LINES: usize = 500;
+pub(super) const EVENT_BATCH: usize = 64;
+
+/// Los lectores de red esperan si la interfaz se retrasa; cada evento mantiene
+/// su orden, también los borrados de moderación y los cambios de sesión.
+pub(super) fn events<T>() -> (async_channel::Sender<T>, async_channel::Receiver<T>) {
+    async_channel::bounded(MAX_LINES)
+}
 
 pub type BadgeKey = (String, String);
 

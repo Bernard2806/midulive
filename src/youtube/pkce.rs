@@ -1,26 +1,14 @@
-//! PKCE (RFC 7636) sin dependencias: SHA-256 de CommonCrypto y aleatoriedad del sistema.
+//! PKCE (RFC 7636): SHA-256 (`sha2`) y aleatoriedad del sistema (`getrandom`).
 
-use std::ffi::c_void;
-
-unsafe extern "C" {
-    // libSystem (CommonCrypto).
-    fn CC_SHA256(data: *const c_void, len: u32, md: *mut u8) -> *mut u8;
-}
+use sha2::{Digest, Sha256};
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut digest = [0u8; 32];
-    // SAFETY: CommonCrypto lee `len` bytes de `data` y escribe 32 en `digest`.
-    unsafe { CC_SHA256(data.as_ptr().cast(), data.len() as u32, digest.as_mut_ptr()) };
-    digest
+    Sha256::digest(data).into()
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
-    for chunk in bytes.chunks_mut(256) {
-        // SAFETY: getentropy admite hasta 256 bytes por llamada.
-        let ok = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } == 0;
-        assert!(ok, "getentropy falló");
-    }
+    getrandom::fill(&mut bytes).expect("getentropy falló");
     bytes
 }
 

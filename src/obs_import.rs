@@ -8,7 +8,7 @@
 
 use crate::config::{
     AUDIO_BITRATES, COUNTDOWN_MAX_SECS, Config, Countdown, CountdownFont, CountdownFormat, CountdownWeight,
-    Crop, Destination, EncoderKind, H264Profile, Platform, RateControl, Rect, RecordFormat, Scene, Source,
+    Crop, Destination, EncoderKind, H264Profile, Platform, RateControl, Rect, Scene, Source,
     SourceKind,
 };
 use anyhow::{Context, Result};
@@ -69,18 +69,11 @@ impl Machine for System {
         crate::engine::compositor::image_size(path)
     }
     fn video_size(&self, path: &str) -> Option<(f32, f32)> {
-        use objc2_av_foundation::{AVMediaTypeVideo, AVURLAsset};
-        use objc2_foundation::{NSString, NSURL};
         if !Path::new(path).is_file() {
             return None;
         }
-        objc2::rc::autoreleasepool(|_| unsafe {
-            let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-            let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
-            #[allow(deprecated)] // la variante asíncrona no aporta nada en una orden de terminal
-            let track = asset.tracksWithMediaType(AVMediaTypeVideo?).firstObject()?;
-            let size = track.naturalSize();
-            let turn = track.preferredTransform();
+        objc2::rc::autoreleasepool(|_| {
+            let (size, turn) = platform::av::Asset::open(path).video_geometry()?;
             // Vídeos grabados en vertical: la transformación gira 90°.
             let rotated = turn.b.abs() > 0.5 && turn.c.abs() > 0.5;
             let (w, h) = if rotated { (size.height, size.width) } else { (size.width, size.height) };
@@ -93,45 +86,12 @@ impl Machine for System {
 }
 
 fn system_displays() -> Vec<ObsDisplay> {
-    use objc2_core_foundation::{CFRetained, CFString};
     use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
 
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
-    }
-    #[link(name = "ColorSync", kind = "framework")]
-    unsafe extern "C" {
-        fn CGDisplayCreateUUIDFromDisplayID(display: u32) -> *const c_void;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFUUIDCreateString(alloc: *const c_void, uuid: *const c_void) -> *const c_void;
-        fn CFRelease(cf: *const c_void);
-    }
-
-    let mut ids = [0u32; 16];
-    let mut count = 0u32;
-    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0 {
-        return Vec::new();
-    }
-    ids[..count as usize]
-        .iter()
-        .map(|&id| {
-            let uuid = unsafe {
-                let uuid = CGDisplayCreateUUIDFromDisplayID(id);
-                if uuid.is_null() {
-                    String::new()
-                } else {
-                    let text = CFUUIDCreateString(std::ptr::null(), uuid);
-                    CFRelease(uuid);
-                    NonNull::new(text as *mut CFString)
-                        .map(|p| CFRetained::from_raw(p).to_string())
-                        .unwrap_or_default()
-                }
-            };
+    platform::cg::active_displays()
+        .into_iter()
+        .map(|id| {
+            let uuid = platform::cg::display_uuid(id);
             let mode = CGDisplayCopyDisplayMode(id);
             let pixels = (
                 CGDisplayMode::pixel_width(mode.as_deref()) as u32,
@@ -583,11 +543,10 @@ impl Importer<'_> {
         if let Some(dir) = dir {
             out.record_dir = dir;
         }
-        if let Some(format) = format {
-            out.record_format = if format == "flv" { RecordFormat::Flv } else { RecordFormat::Mp4 };
-            if !matches!(format.as_str(), "flv" | "mp4") {
-                self.notes.push(format!("Grabación en «{format}» de OBS: Midulive graba en MP4"));
-            }
+        if let Some(format) = format
+            && format != "mp4"
+        {
+            self.notes.push(format!("Grabación en «{format}» de OBS: Midulive graba en MP4"));
         }
         if let Some(reconnect) = ini.flag("Output", "Reconnect") {
             out.auto_reconnect = reconnect;
@@ -1210,7 +1169,7 @@ fn print_report(result: &Import) {
         c.output.keyframe_interval_sec,
         c.output.audio_bitrate_kbps
     );
-    println!("Grabación: {} en {}", c.output.record_format.label(), c.output.record_dir);
+    println!("Grabación: MP4 en {}", c.output.record_dir);
     let a = &c.audio;
     println!(
         "Micro:     {} · volumen {:.0} %{}",

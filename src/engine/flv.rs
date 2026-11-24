@@ -1,7 +1,6 @@
-//! Empaquetado FLV / AMF0 compartido por RTMP y la grabación local.
+//! Empaquetado FLV / AMF0 para RTMP y metadatos de la grabación.
 
-use std::io::{self, Write};
-use std::sync::Arc;
+use bytes::Bytes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketKind {
@@ -26,7 +25,7 @@ pub struct MediaPacket {
     pub kind: PacketKind,
     pub ts_ms: u32,
     /// Cuerpo del tag FLV (idéntico al payload del mensaje RTMP).
-    pub data: Arc<[u8]>,
+    pub data: Bytes,
     pub keyframe: bool,
     /// Cabecera de secuencia (SPS/PPS, AudioSpecificConfig) o metadatos.
     pub header: bool,
@@ -249,12 +248,6 @@ pub fn metadata_body(info: &StreamInfo) -> Vec<u8> {
 
 /// Cabecera de secuencia de vídeo. `config` es un AVCDecoderConfigurationRecord
 /// o un HEVCDecoderConfigurationRecord.
-pub fn video_sequence_header(config: &[u8], hevc: bool) -> MediaPacket {
-    video_sequence_header_track(config, hevc, 0)
-}
-
-/// Como [`video_sequence_header`], para la pista `track` (Enhanced RTMP
-/// multipista, igual que OBS: la pista 0 va sin identificador de pista).
 pub fn video_sequence_header_track(config: &[u8], hevc: bool, track: u8) -> MediaPacket {
     let mut body = Vec::with_capacity(config.len() + 8);
     if track > 0 {
@@ -288,27 +281,18 @@ fn fourcc(hevc: bool) -> &'static [u8; 4] {
 }
 
 /// Frame de vídeo. `nalus` va en formato AVCC/HVCC (prefijos de longitud de 4 bytes).
+#[cfg(test)]
 pub fn video_frame(nalus: &[u8], keyframe: bool, ts_ms: u32, cts_ms: i32, hevc: bool) -> MediaPacket {
-    video_frame_with(nalus.len(), keyframe, ts_ms, cts_ms, hevc, |dst| {
-        dst.copy_from_slice(nalus);
+    video_frame_track(nalus.len(), keyframe, ts_ms, cts_ms, hevc, 0, |dst| {
+        dst.extend_from_slice(nalus);
         true
     })
     .expect("fill never fails")
 }
 
-/// Igual que [`video_frame`], pero el llamante rellena el payload in situ (evita una copia).
-pub fn video_frame_with(
-    len: usize,
-    keyframe: bool,
-    ts_ms: u32,
-    cts_ms: i32,
-    hevc: bool,
-    fill: impl FnOnce(&mut [u8]) -> bool,
-) -> Option<MediaPacket> {
-    video_frame_track(len, keyframe, ts_ms, cts_ms, hevc, 0, fill)
-}
-
-/// Como [`video_frame_with`], para la pista `track` (Enhanced RTMP multipista).
+/// Rellena el payload directamente en el paquete que compartirán todos los destinos.
+/// `fill` debe añadir exactamente `len` bytes al final del cuerpo (sin rellenarlo
+/// antes con ceros: se copia una sola vez desde VideoToolbox).
 pub fn video_frame_track(
     len: usize,
     keyframe: bool,
@@ -316,7 +300,7 @@ pub fn video_frame_track(
     cts_ms: i32,
     hevc: bool,
     track: u8,
-    fill: impl FnOnce(&mut [u8]) -> bool,
+    fill: impl FnOnce(&mut Vec<u8>) -> bool,
 ) -> Option<MediaPacket> {
     let mut body = Vec::with_capacity(len + 10);
     let frame_type = if keyframe { KEYFRAME } else { INTER_FRAME };
@@ -341,8 +325,7 @@ pub fn video_frame_track(
         body.extend_from_slice(&cts[1..4]);
     }
     let header_len = body.len();
-    body.resize(header_len + len, 0);
-    if !fill(&mut body[header_len..]) {
+    if !fill(&mut body) || body.len() != header_len + len {
         return None;
     }
     Some(MediaPacket { kind: PacketKind::Video, ts_ms, data: body.into(), keyframe, header: false, track })
@@ -352,8 +335,8 @@ pub fn video_frame_track(
 pub const AAC_LC_48K_STEREO_ASC: [u8; 2] = [0x11, 0x90];
 
 pub fn audio_sequence_header() -> MediaPacket {
-    let body = [0xAF, 0x00, AAC_LC_48K_STEREO_ASC[0], AAC_LC_48K_STEREO_ASC[1]];
-    MediaPacket { kind: PacketKind::Audio, ts_ms: 0, data: body.to_vec().into(), keyframe: false, header: true, track: 0 }
+    const BODY: &[u8] = &[0xAF, 0x00, AAC_LC_48K_STEREO_ASC[0], AAC_LC_48K_STEREO_ASC[1]];
+    MediaPacket { kind: PacketKind::Audio, ts_ms: 0, data: Bytes::from_static(BODY), keyframe: false, header: true, track: 0 }
 }
 
 pub fn audio_frame(aac: &[u8], ts_ms: u32) -> MediaPacket {
@@ -361,32 +344,6 @@ pub fn audio_frame(aac: &[u8], ts_ms: u32) -> MediaPacket {
     body.extend_from_slice(&[0xAF, 0x01]);
     body.extend_from_slice(aac);
     MediaPacket { kind: PacketKind::Audio, ts_ms, data: body.into(), keyframe: false, header: false, track: 0 }
-}
-
-// ---------- Archivo FLV ----------
-
-pub fn write_flv_header<W: Write>(w: &mut W) -> io::Result<()> {
-    w.write_all(&[b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0])
-}
-
-pub fn write_flv_tag<W: Write>(w: &mut W, tag_type: u8, ts_ms: u32, body: &[u8]) -> io::Result<()> {
-    let size = body.len() as u32;
-    let header = [
-        tag_type,
-        (size >> 16) as u8,
-        (size >> 8) as u8,
-        size as u8,
-        (ts_ms >> 16) as u8,
-        (ts_ms >> 8) as u8,
-        ts_ms as u8,
-        (ts_ms >> 24) as u8,
-        0,
-        0,
-        0,
-    ];
-    w.write_all(&header)?;
-    w.write_all(body)?;
-    w.write_all(&(size + 11).to_be_bytes())
 }
 
 #[cfg(test)]
@@ -443,25 +400,17 @@ mod tests {
         assert_eq!(pkt.track, 2);
         // Frame sin CTS: «frames X», sin los 3 bytes de desfase.
         let pkt = video_frame_track(2, false, 40, 0, false, 1, |d| {
-            d.copy_from_slice(&[9, 9]);
+            d.extend_from_slice(&[9, 9]);
             true
         })
         .unwrap();
         assert_eq!(&pkt.data[..], &[0xA6, 0x03, b'a', b'v', b'c', b'1', 1, 9, 9]);
         // Con CTS: «coded frames» y desfase de 24 bits.
         let pkt = video_frame_track(1, true, 40, 33, true, 3, |d| {
-            d[0] = 7;
+            d.push(7);
             true
         })
         .unwrap();
         assert_eq!(&pkt.data[..], &[0x96, 0x01, b'h', b'v', b'c', b'1', 3, 0, 0, 33, 7]);
-    }
-
-    #[test]
-    fn flv_tag_layout() {
-        let mut out = Vec::new();
-        write_flv_tag(&mut out, 9, 0x0102_0304, &[1, 2, 3]).unwrap();
-        assert_eq!(out[..11], [9, 0, 0, 3, 0x02, 0x03, 0x04, 0x01, 0, 0, 0]);
-        assert_eq!(out[out.len() - 4..], 14u32.to_be_bytes());
     }
 }

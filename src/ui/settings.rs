@@ -4,7 +4,7 @@ use super::main_view::{MainView, on};
 use super::palette;
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, Platform, RESOLUTIONS, RateControl,
-    RecordFormat, VERTICAL_RESOLUTIONS,
+    RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS,
 };
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -49,25 +49,61 @@ pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Cont
     let config = m.config.clone();
     let twitch = m.twitch.clone();
     let youtube = m.youtube.clone();
+    let live = m.live_signal.clone();
     let view = cx.new(|cx| {
-        let mut view = SettingsView::new(main, twitch, youtube, &config, window, cx);
+        let mut view = SettingsView::new(main, twitch, youtube, live, &config, window, cx);
         view.tab = tab.min(4);
         view
     });
-    window.open_dialog(cx, move |dialog, _, _| {
+    // La capa del diálogo se reconstruye con cada frame de la ventana (el preview
+    // pinta 30-60 por segundo): pestañas y cuerpo van cacheados y sólo se rehacen al cambiar.
+    let tabs = cx.new(|cx| SettingsTabs { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
+    let tabs = cx.new(|_| super::measured::Measured::new(tabs));
+    window.open_dialog(cx, move |dialog, _, cx| {
         dialog
             .title("Ajustes")
             .w(px(780.))
-            .child(view.clone())
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(super::measured::Measured::element(&tabs, cx))
+                    .child(AnyView::from(view.clone()).cached(StyleRefinement::default().w_full().h(px(BODY_HEIGHT)))),
+            )
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label("Hecho"))))
     });
 }
+
+/// Pestañas de Ajustes (cacheadas aparte del cuerpo).
+struct SettingsTabs {
+    view: Entity<SettingsView>,
+    _sub: Subscription,
+}
+
+impl Render for SettingsTabs {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = self.view.clone();
+        TabBar::new("settings-tabs")
+            .segmented()
+            .selected_index(self.view.read(cx).tab)
+            .children(TABS.map(|label| Tab::new().label(label)))
+            .on_click(move |ix: &usize, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.tab = *ix;
+                    cx.notify();
+                });
+            })
+    }
+}
+
+const TABS: [&str; 5] = ["Emisión", "Salida", "Vídeo", "Audio", "Grabación"];
+const BODY_HEIGHT: f32 = 470.;
 
 impl SettingsView {
     fn new(
         main: Entity<MainView>,
         twitch: Entity<super::twitch::Twitch>,
         youtube: Entity<super::youtube::YouTube>,
+        live: Entity<super::main_view::Ticker>,
         config: &crate::config::Config,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -80,6 +116,8 @@ impl SettingsView {
             }),
             cx.observe(&twitch, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
+            // Estado de Enhanced Broadcasting durante el directo.
+            cx.observe(&live, |_, _, cx| cx.notify()),
         ];
         let bitrate = cx.new(|cx| {
             InputState::new(window, cx).default_value(config.output.video_bitrate_kbps.to_string()).placeholder("6000")
@@ -176,17 +214,22 @@ impl SettingsView {
 
     /// Crea los campos de destinos nuevos y actualiza las claves cambiadas desde fuera.
     fn sync_dest_inputs(&mut self, main: &Entity<MainView>, window: &mut Window, cx: &mut Context<Self>) {
-        let dests = main.read(cx).config.destinations.clone();
-        for dest in &dests {
+        // Se llama con cada cambio de la app: sólo se copia lo que hay que tocar.
+        let (mut missing, mut keys) = (Vec::new(), Vec::new());
+        for dest in &main.read(cx).config.destinations {
             match self.dests.iter().find(|d| d.id == dest.id) {
-                None => self.add_dest_inputs(dest, window, cx),
-                Some(inputs) => {
-                    if inputs.key.read(cx).value().trim() != dest.key {
-                        let key = dest.key.clone();
-                        inputs.key.update(cx, |s, cx| s.set_value(key, window, cx));
-                    }
+                None => missing.push(dest.clone()),
+                Some(inputs) if inputs.key.read(cx).value().trim() != dest.key => {
+                    keys.push((inputs.key.clone(), dest.key.clone()));
                 }
+                Some(_) => {}
             }
+        }
+        for dest in &missing {
+            self.add_dest_inputs(dest, window, cx);
+        }
+        for (input, key) in keys {
+            input.update(cx, |s, cx| s.set_value(key, window, cx));
         }
     }
 
@@ -802,7 +845,10 @@ impl SettingsView {
 
     fn record_tab(&self, cx: &mut Context<Self>) -> Div {
         let main = self.main.clone();
-        let format = main.read(cx).config.output.record_format;
+        let m = main.read(cx);
+        let quality = m.config.output.record_quality;
+        let codec = m.config.output.record_codec;
+        let recording = m.stats.recording;
         let dir_state = self.record_dir.clone();
         let browse = Button::new("browse-dir").outline().small().label("Elegir…").on_click(cx.listener(
             move |_, _: &ClickEvent, window, cx| {
@@ -832,7 +878,25 @@ impl SettingsView {
             on(&main, |m, _: &ClickEvent, _, cx| cx.open_with_system(std::path::Path::new(&m.config.output.record_dir))),
         );
         let app: &App = cx;
+        let codec_name = match codec {
+            RecordCodec::Hevc => "HEVC",
+            RecordCodec::H264 => "H.264",
+        };
+        let summary = match quality {
+            RecordQuality::High => format!(
+                "Usa un codificador {codec_name} por hardware propio con calidad constante alta ({}×{} {} fps): texto y detalles nítidos sin depender del bitrate de emisión.",
+                m.config.video.width, m.config.video.height, m.config.video.fps,
+            ),
+            RecordQuality::Indistinguishable => format!(
+                "Usa un codificador {codec_name} por hardware propio con calidad casi sin pérdidas ({}×{} {} fps): máxima nitidez para edición y texto pequeño.",
+                m.config.video.width, m.config.video.height, m.config.video.fps,
+            ),
+            RecordQuality::SameAsStream => {
+                "La grabación reutiliza el vídeo ya codificado para el directo: no añade carga al codificador.".into()
+            }
+        };
         v_flex()
+            .when(recording, |el| el.child(notice("Hay una grabación en curso: los cambios se aplicarán en la siguiente.", app)))
             .child(field(
                 "Carpeta de grabaciones",
                 None,
@@ -840,16 +904,32 @@ impl SettingsView {
                 app,
             ))
             .child(field(
-                "Formato",
-                Some("MP4 es el más compatible. FLV sigue siendo reproducible aunque la app se cierre de golpe."),
+                "Calidad",
+                Some("Alta calidad graba con mayor nitidez y color fiel sin depender del bitrate de emisión."),
                 choice(
-                    "record-format",
+                    "record-quality",
                     &main,
-                    RecordFormat::ALL.iter().map(|f| (f.label().to_string(), *f)).collect(),
-                    format,
+                    RecordQuality::ALL.iter().map(|q| (q.label().to_string(), *q)).collect(),
+                    quality,
                     false,
                     |m, v, cx| {
-                        m.config.output.record_format = v;
+                        m.config.output.record_quality = v;
+                        m.settings_changed(cx);
+                    },
+                ),
+                app,
+            ))
+            .child(field(
+                "Códec de grabación",
+                Some("HEVC da mejor nitidez en texto y archivos más ligeros. H.264 ofrece la máxima compatibilidad."),
+                choice(
+                    "record-codec",
+                    &main,
+                    RecordCodec::ALL.iter().map(|c| (c.label().to_string(), *c)).collect(),
+                    codec,
+                    quality == RecordQuality::SameAsStream,
+                    |m, v, cx| {
+                        m.config.output.record_codec = v;
                         m.settings_changed(cx);
                     },
                 ),
@@ -860,13 +940,26 @@ impl SettingsView {
                     .pt_2()
                     .text_xs()
                     .text_color(app.theme().muted_foreground)
-                    .child("La grabación reutiliza el vídeo ya codificado para el directo: no añade carga de CPU."),
+                    .child(summary),
             )
     }
 }
 
+/// Veces que se ha construido el cuerpo de Ajustes en este hilo.
+#[cfg(test)]
+pub fn renders() -> usize {
+    RENDERS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        RENDERS.with(|n| n.set(n.get() + 1));
         let body = match self.tab {
             0 => self.stream_tab(cx),
             1 => self.output_tab(cx),
@@ -874,18 +967,7 @@ impl Render for SettingsView {
             3 => self.audio_tab(cx),
             _ => self.record_tab(cx),
         };
-        v_flex()
-            .gap_3()
-            .child(
-                TabBar::new("settings-tabs")
-                    .segmented()
-                    .selected_index(self.tab)
-                    .children(["Emisión", "Salida", "Vídeo", "Audio", "Grabación"].map(|label| Tab::new().label(label)))
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.tab = *ix;
-                        cx.notify();
-                    })),
-            )
-            .child(div().h(px(470.)).child(v_flex().size_full().pr_2().overflow_y_scrollbar().child(body)))
+        // Las pestañas las pinta el diálogo (ver `open_tab`): aquí sólo el cuerpo.
+        div().size_full().child(v_flex().size_full().pr_2().overflow_y_scrollbar().child(body))
     }
 }

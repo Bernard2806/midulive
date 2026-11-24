@@ -1,77 +1,77 @@
 #!/usr/bin/env python3
-"""Genera resources/AppIcon.icns en estilo pixel-art.
+"""Genera resources/AppIcon.icns: una antena de emisión en pixel-art sobre el mismo
+cuadrado oscuro redondeado que los iconos de midterm y Mini.
 
-El icono se dibuja en una rejilla de 32×32 y se amplía sin suavizado.
-Requiere Pillow e `iconutil` (macOS).  Uso: ./scripts/make-icon.py
+Requiere Pillow e `iconutil` (macOS).  Uso: ./scripts/make-icon.py [preview.png]
 """
-import math
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
-GRID = 32
-CENTER = 16.0
+SIZE = 1024
+SS = 4  # supersampling para suavizar el borde redondeado
 
-BANDS = [  # degradado vertical en franjas, de arriba abajo
-    (150, 132, 255),
-    (132, 112, 250),
-    (116, 96, 240),
-    (101, 82, 226),
-    (88, 70, 208),
-    (76, 59, 188),
+INKS = {
+    "L": (237, 237, 237),  # claro
+    "M": (163, 163, 168),  # gris medio
+    "B": (87, 168, 255),  # acento
+}
+
+# Punto en directo (acento) con dos ondas a cada lado; la exterior, más tenue.
+ART = [
+    "..M...........M..",
+    ".M.............M.",
+    "M...L.......L...M",
+    "M..L...BBB...L..M",
+    "M..L...BBB...L..M",
+    "M..L...BBB...L..M",
+    "M...L.......L...M",
+    ".M.............M.",
+    "..M...........M..",
 ]
-WHITE = (255, 255, 255, 255)
-SOFT = (214, 206, 255, 255)
-
-
-def arc(radius: float, half_height: int, color) -> dict:
-    """Par de arcos enfrentados de una celda de grosor, sin huecos entre filas."""
-    cells = {}
-    for row in range(-half_height, half_height):
-        dy = row + 0.5
-        dx = round(math.sqrt(radius * radius - dy * dy))
-        y = int(CENTER) + row
-        cells[(int(CENTER) + dx, y)] = color
-        cells[(int(CENTER) - dx - 1, y)] = color
-    return cells
+PITCH = 38
+CELL = PITCH - 4
 
 
 def draw() -> Image.Image:
-    # El lila llena todo el lienzo; macOS aplica su propia máscara redondeada.
-    img = Image.new("RGBA", (GRID, GRID))
-    px = img.load()
-    for y in range(GRID):
-        t = y / GRID * len(BANDS)
-        band = min(int(t), len(BANDS) - 1)
-        dither = band > 0 and t - band < len(BANDS) / GRID  # primera fila de cada franja
-        for x in range(GRID):
-            px[x, y] = (*BANDS[band - 1 if dither and (x + y) % 2 == 0 else band], 255)
-    for dy in range(-2, 2):  # punto central de 4×4
-        for dx in range(-2, 2):
-            px[int(CENTER) + dx, int(CENTER) + dy] = WHITE
-    for cell, color in {**arc(6.0, 5, WHITE), **arc(10.4, 7, SOFT)}.items():
-        px[cell] = color
-    return img
+    s = SIZE * SS
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    # Cuerpo: rejilla de iconos de macOS (cuadrado de 824 con 100 de margen), como midterm.
+    d.rounded_rectangle(
+        (100 * SS, 100 * SS, 924 * SS - 1, 924 * SS - 1),
+        radius=185 * SS,
+        fill=(11, 11, 11, 255),
+        outline=(41, 41, 41, 255),
+        width=6 * SS,
+    )
+    width = PITCH * (len(ART[0]) - 1) + CELL
+    height = PITCH * (len(ART) - 1) + CELL
+    ox, oy = (SIZE - width) // 2, (SIZE - height) // 2
+    for r, row in enumerate(ART):
+        for c, ch in enumerate(row):
+            if ch in INKS:
+                x, y = (ox + c * PITCH) * SS, (oy + r * PITCH) * SS
+                d.rectangle((x, y, x + CELL * SS - 1, y + CELL * SS - 1), fill=INKS[ch])
+    return img.resize((SIZE, SIZE), Image.LANCZOS)
 
 
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
     master = draw()
     if len(sys.argv) > 1:  # vista previa: ./scripts/make-icon.py preview.png
-        master.resize((512, 512), Image.NEAREST).save(sys.argv[1])
+        master.save(sys.argv[1])
         return
     with tempfile.TemporaryDirectory() as tmp:
         iconset = Path(tmp) / "AppIcon.iconset"
         iconset.mkdir()
-        big = master.resize((1024, 1024), Image.NEAREST)
         for size in (16, 32, 128, 256, 512):
             for scale in (1, 2):
                 px = size * scale
-                # Múltiplos de la rejilla: ampliación exacta; el resto, reducción desde 1024.
-                img = master.resize((px, px), Image.NEAREST) if px % GRID == 0 else big.resize((px, px), Image.LANCZOS)
+                img = master if px == SIZE else master.resize((px, px), Image.LANCZOS)
                 img.save(iconset / f"icon_{size}x{size}{'@2x' if scale == 2 else ''}.png")
         out = root / "resources" / "AppIcon.icns"
         subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(out)], check=True)

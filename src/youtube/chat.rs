@@ -71,8 +71,8 @@ pub struct ChatHandle {
 }
 
 impl ChatHandle {
-    pub fn send(&self, text: String) {
-        let _ = self.outgoing.send(text);
+    pub fn send(&self, text: String) -> bool {
+        self.outgoing.try_send(text).is_ok()
     }
 }
 
@@ -83,7 +83,7 @@ impl Drop for ChatHandle {
 }
 
 pub fn connect(client: Arc<Client>, events: async_channel::Sender<Event>) -> ChatHandle {
-    let (outgoing, rx) = crossbeam_channel::unbounded();
+    let (outgoing, rx) = crossbeam_channel::bounded(32);
     let stop = Arc::new(AtomicBool::new(false));
     let handle = ChatHandle { outgoing, stop: stop.clone() };
     std::thread::Builder::new()
@@ -166,10 +166,17 @@ impl Poller {
             while let Ok(text) = self.outgoing.try_recv() {
                 self.send(live_chat_ids, &text);
             }
-            if Instant::now() >= until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Wait::Elapsed;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            // Duerme hasta el siguiente envío (o hasta que se suelte el ChatHandle);
+            // como mucho un segundo, para notar también que la UI cerró los eventos.
+            match self.outgoing.recv_timeout(left.min(Duration::from_secs(1))) {
+                Ok(text) => self.send(live_chat_ids, &text),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Wait::Stop,
+            }
         }
     }
 

@@ -346,21 +346,21 @@ impl YouTube {
 
     fn start_chat(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else { return };
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = combined::events();
         self.poller = Some(yt_chat::connect(client, tx));
         let session = self.session;
         cx.spawn(async move |this, cx| {
+            let mut batch = Vec::with_capacity(combined::EVENT_BATCH);
             while let Ok(first) = rx.recv().await {
-                let mut batch = vec![first];
-                while let Ok(event) = rx.try_recv() {
-                    batch.push(event);
-                }
+                batch.push(first);
+                batch.extend((1..combined::EVENT_BATCH).map_while(|_| rx.try_recv().ok()));
+                let full = batch.len() == combined::EVENT_BATCH;
                 let alive = this
                     .update(cx, |this, cx| {
                         if this.session != session {
                             return false;
                         }
-                        for event in batch {
+                        for event in batch.drain(..) {
                             this.on_event(event, cx);
                         }
                         cx.notify();
@@ -369,6 +369,9 @@ impl YouTube {
                     .unwrap_or(false);
                 if !alive {
                     break;
+                }
+                if full {
+                    cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
                 }
             }
         })
@@ -414,8 +417,11 @@ impl YouTube {
         }
         match (&self.poller, self.is_live()) {
             (Some(poller), true) => {
-                poller.send(text.to_string());
-                true
+                let sent = poller.send(text.to_string());
+                if !sent {
+                    self.push(Line::Error("YouTube: no se pudo encolar el mensaje".into()), cx);
+                }
+                sent
             }
             _ => {
                 self.push(Line::Error("YouTube: no hay ningún directo activo con chat".into()), cx);

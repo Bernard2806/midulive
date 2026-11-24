@@ -57,53 +57,74 @@ pub fn status_item(main: &Entity<MainView>, cx: &App) -> Stateful<Div> {
         .hover(|el| el.bg(palette::row_hover()))
         .text_color(if level == Level::Ok { cx.theme().muted_foreground } else { color(level, cx) })
         .child(dot(level, cx))
-        .child(text)
+        .child(super::steady(text, "GPU 000 %"))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .on_click(move |_, window, cx| open(main.clone(), window, cx))
 }
 
-/// Panel con el estado de cada etapa y los avisos. Se reconstruye en cada
-/// repintado, así que sigue los datos en vivo mientras está abierto.
+/// Cuerpo del panel. Va cacheado (la capa de diálogos se rehace con cada
+/// frame del preview) y se rehace con las estadísticas, una vez por segundo.
+struct GpuPanel {
+    main: Entity<MainView>,
+    _subs: [Subscription; 2],
+}
+
+impl Render for GpuPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        panel_body(&self.main, cx)
+    }
+}
+
+/// Panel con el estado de cada etapa y los avisos; sigue los datos en vivo
+/// mientras está abierto.
 pub fn open(main: Entity<MainView>, window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
         return;
     }
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let m = main.read(cx);
-        let s = m.stats.clone();
-        let configured = m.config.output.encoder;
-        let found = findings(&s, configured);
-        let level = gpu::level(&found);
-        let theme = cx.theme();
-        let summary = match level {
-            Level::Ok => "Todo se procesa en la GPU".to_string(),
-            _ if found.len() == 1 => "Hay 1 aviso".to_string(),
-            _ => format!("Hay {} avisos", found.len()),
-        };
-        dialog.title("GPU").w(px(560.)).child(
-            v_flex()
-                .gap_4()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .text_sm()
-                        .child(dot(level, cx).size(px(9.)))
-                        .child(div().text_color(color(level, cx)).child(summary)),
-                )
-                .child(stages(&s, configured, cx))
-                .when(!found.is_empty(), |el| {
-                    el.child(v_flex().gap_2().children(
-                        found.into_iter().enumerate().map(|(ix, f)| finding_card(ix, f, &main, cx)),
-                    ))
-                })
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Captura, composición, preview y codificación comparten buffers de GPU (IOSurface): el vídeo no pasa por la CPU mientras todo esté en verde."),
-                ),
-        )
+    let ticker = main.read(cx).ticker.clone();
+    let panel = cx.new(|cx| GpuPanel {
+        _subs: [cx.observe(&main, |_, _, cx| cx.notify()), cx.observe(&ticker, |_, _, cx| cx.notify())],
+        main,
     });
+    let body = cx.new(|_| super::measured::Measured::new(panel));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog.title("GPU").w(px(560.)).child(super::measured::Measured::element(&body, cx))
+    });
+}
+
+fn panel_body(main: &Entity<MainView>, cx: &App) -> Div {
+    let m = main.read(cx);
+    let s = &m.stats;
+    let configured = m.config.output.encoder;
+    let found = findings(s, configured);
+    let level = gpu::level(&found);
+    let theme = cx.theme();
+    let summary = match level {
+        Level::Ok => "Todo se procesa en la GPU".to_string(),
+        _ if found.len() == 1 => "Hay 1 aviso".to_string(),
+        _ => format!("Hay {} avisos", found.len()),
+    };
+    v_flex()
+        .gap_4()
+        .child(
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .child(dot(level, cx).size(px(9.)))
+                .child(div().text_color(color(level, cx)).child(summary)),
+        )
+        .child(stages(s, configured, cx))
+        .when(!found.is_empty(), |el| {
+            el.child(v_flex().gap_2().children(
+                found.into_iter().enumerate().map(|(ix, f)| finding_card(ix, f, main, cx)),
+            ))
+        })
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Captura, composición, preview y codificación comparten buffers de GPU (IOSurface): el vídeo no pasa por la CPU mientras todo esté en verde."),
+        )
 }
 
 /// Filas «etapa · valor · estado».

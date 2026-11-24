@@ -182,13 +182,6 @@ impl Twitch {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub fn set_login(&mut self, login: Login, cx: &mut Context<Self>) {
-        self.user = None;
-        self.login = login;
-        cx.notify();
-    }
-
     fn begin_session(&mut self, client: Arc<api::Client>, user: api::User, fresh: bool, cx: &mut Context<Self>) {
         self.session += 1;
         self.client = Some(client);
@@ -436,23 +429,22 @@ impl Twitch {
 
     fn start_chat(&mut self, cx: &mut Context<Self>) {
         let (Some(client), Some(user)) = (self.client.clone(), self.user.clone()) else { return };
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = combined::events();
         self.irc = Some(chat::connect(client, user.login, tx));
         self.chat_status = ChatStatus::Connecting;
         let session = self.session;
         cx.spawn(async move |this, cx| {
+            let mut batch = Vec::with_capacity(combined::EVENT_BATCH);
             while let Ok(first) = rx.recv().await {
-                // En ráfagas, un solo repintado por lote.
-                let mut batch = vec![first];
-                while let Ok(event) = rx.try_recv() {
-                    batch.push(event);
-                }
+                batch.push(first);
+                batch.extend((1..combined::EVENT_BATCH).map_while(|_| rx.try_recv().ok()));
+                let full = batch.len() == combined::EVENT_BATCH;
                 let alive = this
                     .update(cx, |this, cx| {
                         if this.session != session {
                             return false;
                         }
-                        for event in batch {
+                        for event in batch.drain(..) {
                             this.on_chat_event(event, cx);
                         }
                         cx.notify();
@@ -461,6 +453,9 @@ impl Twitch {
                     .unwrap_or(false);
                 if !alive {
                     break;
+                }
+                if full {
+                    cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
                 }
             }
         })
@@ -539,7 +534,10 @@ impl Twitch {
         if self.chat_status != ChatStatus::Connected {
             return false;
         }
-        chat.send(if action { format!("/me {text}") } else { text.to_string() });
+        if !chat.send(if action { format!("/me {text}") } else { text.to_string() }) {
+            self.push(Line::Error("Twitch: no se pudo encolar el mensaje".into()), cx);
+            return false;
+        }
         let me = self.me.clone().unwrap_or_else(|| Me {
             display_name: user.display_name.clone(),
             color: None,
@@ -644,15 +642,22 @@ impl Twitch {
         let Some((_, url)) = self.badge_info.as_ref().and_then(|info| info.get(key)).cloned() else { return };
         self.badge_pending.insert(key.clone());
         let key = key.clone();
+        let session = self.session;
         cx.spawn(async move |this, cx| {
             let result = blocking(move || twitch::http::download(&url)).await;
-            this.update(cx, |this, cx| match result {
-                Ok(bytes) => {
-                    this.badge_images.insert(key, Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
-                    cx.notify();
+            this.update(cx, |this, cx| {
+                if this.session != session {
+                    return;
                 }
-                // Se queda «pendiente» para no reintentar en cada mensaje.
-                Err(e) => log::warn!("Insignia de Twitch: {e:#}"),
+                match result {
+                    Ok(bytes) => {
+                        this.badge_pending.remove(&key);
+                        this.badge_images.insert(key, Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                        cx.notify();
+                    }
+                    // Se queda «pendiente» para no reintentar en cada mensaje.
+                    Err(e) => log::warn!("Insignia de Twitch: {e:#}"),
+                }
             })
             .ok();
         })

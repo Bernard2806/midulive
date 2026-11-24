@@ -3,9 +3,7 @@
 //! está haciendo de verdad en la GPU o, sin avisar, en la CPU.
 
 use crate::config::EncoderKind;
-use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
-use std::ffi::{c_char, c_void};
 use std::time::{Duration, Instant};
 
 /// Estado del compositor Metal.
@@ -96,71 +94,10 @@ impl GpuSampler {
 
 // ---------- IOKit ----------
 
-type IoObject = u32;
-
-#[link(name = "IOKit", kind = "framework")]
-unsafe extern "C" {
-    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
-    fn IOServiceGetMatchingServices(main_port: u32, matching: *mut c_void, existing: *mut IoObject) -> i32;
-    fn IOIteratorNext(iterator: IoObject) -> IoObject;
-    fn IORegistryEntryCreateCFProperty(
-        entry: IoObject,
-        key: &CFString,
-        allocator: *const c_void,
-        options: u32,
-    ) -> *mut CFType;
-    fn IORegistryEntryGetRegistryEntryID(entry: IoObject, id: *mut u64) -> i32;
-    fn IOObjectRelease(object: IoObject) -> i32;
-}
-
 /// «Device Utilization %» de las estadísticas del acelerador (IOAccelerator).
 /// Con varias GPU se queda con la del compositor; si no la encuentra, la más usada.
 fn device_utilization(registry_id: Option<u64>) -> Option<f32> {
-    let key = CFString::from_static_str("PerformanceStatistics");
-    let util_key = CFString::from_static_str("Device Utilization %");
-    let mut matched = None;
-    let mut highest: Option<f32> = None;
-    // SAFETY: llamadas IOKit con objetos que se liberan al terminar; las
-    // propiedades se devuelven con +1 y pasan a CFRetained.
-    unsafe {
-        let matching = IOServiceMatching(c"IOAccelerator".as_ptr());
-        if matching.is_null() {
-            return None;
-        }
-        let mut iter: IoObject = 0;
-        // Consume `matching`.
-        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 {
-            return None;
-        }
-        loop {
-            let entry = IOIteratorNext(iter);
-            if entry == 0 {
-                break;
-            }
-            let raw = IORegistryEntryCreateCFProperty(entry, &key, std::ptr::null(), 0);
-            let util = std::ptr::NonNull::new(raw)
-                .map(|p| CFRetained::from_raw(p))
-                .and_then(|v| v.downcast::<CFDictionary>().ok())
-                .and_then(|d| {
-                    let d: CFRetained<CFDictionary<CFString, CFType>> = CFRetained::cast_unchecked(d);
-                    d.get(&util_key)?.downcast::<CFNumber>().ok()?.as_i64()
-                })
-                .map(|u| u.clamp(0, 100) as f32);
-            if let Some(util) = util {
-                let mut id = 0u64;
-                if registry_id.is_some()
-                    && IORegistryEntryGetRegistryEntryID(entry, &mut id) == 0
-                    && Some(id) == registry_id
-                {
-                    matched = Some(util);
-                }
-                highest = Some(highest.map_or(util, |h| h.max(util)));
-            }
-            IOObjectRelease(entry);
-        }
-        IOObjectRelease(iter);
-    }
-    matched.or(highest)
+    platform::iokit::accelerator_utilization(registry_id)
 }
 
 // ---------- Diagnóstico ----------

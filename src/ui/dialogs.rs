@@ -6,7 +6,7 @@ use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, Countdown, CountdownFont, CountdownFormat, CountdownState,
     CountdownWeight, Crop, Effects, Mask, SourceKind, now_ms,
 };
-use crate::engine::devices::{self, DisplayInfo};
+use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -19,6 +19,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, Wind
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -127,7 +128,7 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                 return;
             }
             // La enumeración puede tardar: se hace fuera del hilo de UI.
-            let load = cx.background_spawn(async move { Devices::load() });
+            let load = cx.background_spawn(async move { Devices::load(kind) });
             cx.spawn_in(window, async move |this, cx| {
                 let found = load.await;
                 this.update_in(cx, |m, window, cx| pick_device(m, kind, found, window, cx)).ok();
@@ -316,6 +317,8 @@ struct SourceEditor {
     /// Pantallas entre las que elegir (fuente de pantalla); `None` mientras se buscan.
     screens: Option<Vec<ScreenOption>>,
     _screens_task: Option<Task<()>>,
+    cameras: Option<Rc<[DeviceInfo]>>,
+    cameras_task: Option<Task<()>>,
     /// Repinta el editor mientras está abierto para que el tiempo restante avance.
     _ticker: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -404,6 +407,12 @@ impl SourceEditor {
     fn new(m: &MainView, id: u64, main: WeakEntity<MainView>, window: &mut Window, cx: &mut Context<Self>) -> Option<Self> {
         let source = m.source(id)?.clone();
         let mut subs = Vec::new();
+        // Va cacheado (ver `measured`): se rehace al cambiar la app y una vez por
+        // segundo, por el tamaño nativo de la fuente que informa el motor.
+        if let Some(main) = main.upgrade() {
+            subs.push(cx.observe(&main, |_, _, cx| cx.notify()));
+        }
+        subs.push(cx.observe(&m.ticker, |_, _, cx| cx.notify()));
         let mut bg_opacity = match &source.kind {
             SourceKind::Countdown(c) => Some(c.style.bg_opacity),
             _ => None,
@@ -542,6 +551,8 @@ impl SourceEditor {
             effects,
             screens: None,
             _screens_task: screens_task,
+            cameras: None,
+            cameras_task: matches!(source.kind, SourceKind::Camera { .. }).then(|| Self::load_cameras(cx)),
             _ticker: ticker,
             _subs: subs,
         })
@@ -911,6 +922,73 @@ impl SourceEditor {
         cx.notify();
     }
 
+    fn load_cameras(cx: &mut Context<Self>) -> Task<()> {
+        let load = cx.background_spawn(async { devices::list_cameras() });
+        cx.spawn(async move |this, cx| {
+            let cameras = load.await;
+            this.update(cx, |this, cx| {
+                this.cameras = Some(cameras.into());
+                cx.notify();
+            }).ok();
+        })
+    }
+
+    fn set_camera(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| {
+            if let Some(SourceKind::Camera { device_id }) = m.source_mut(self.source_id).map(|s| &mut s.kind)
+                && device_id != id
+            {
+                id.clone_into(device_id);
+                m.scene_changed(cx);
+            }
+        }).ok();
+        cx.notify();
+    }
+
+    fn camera_row(&self, device_id: &str, cx: &Context<Self>) -> Div {
+        const DEFAULT: &str = "Predeterminado del sistema";
+        let cameras = self.cameras.as_deref().unwrap_or_default();
+        let label = if self.cameras.is_none() {
+            "Buscando dispositivos…"
+        } else if device_id.is_empty() {
+            DEFAULT
+        } else {
+            cameras.iter().find(|d| d.id == device_id).map(|d| d.name.as_str()).unwrap_or("Dispositivo desconectado")
+        };
+        let devices = self.cameras.clone();
+        let current = device_id.to_owned();
+        let editor = cx.entity().downgrade();
+        let picker = Button::new("camera-picker")
+            .outline()
+            .small()
+            .label(label.to_owned())
+            .dropdown_caret(true)
+            .disabled(self.cameras.is_none())
+            .dropdown_menu(move |mut menu, _, _| {
+                let cameras = devices.as_deref().unwrap_or_default();
+                let options = std::iter::once(("", DEFAULT)).chain(cameras.iter().map(|d| (d.id.as_str(), d.name.as_str())));
+                for (id, name) in options {
+                    let (editor, id) = (editor.clone(), id.to_owned());
+                    menu = menu.item(PopupMenuItem::new(name.to_owned()).checked(id == current).on_click(move |_, _, cx| {
+                        editor.update(cx, |this, cx| this.set_camera(&id, cx)).ok();
+                    }));
+                }
+                let editor = editor.clone();
+                menu.separator().item(PopupMenuItem::new("Actualizar dispositivos").on_click(move |_, _, cx| {
+                    editor.update(cx, |this, cx| {
+                        this.cameras = None;
+                        this.cameras_task = Some(Self::load_cameras(cx));
+                        cx.notify();
+                    }).ok();
+                }))
+            });
+        row("Dispositivo de vídeo", v_flex().gap_1()
+            .child(h_flex().debug_selector(|| "camera-picker".into()).child(picker))
+            .when(self.cameras.is_some() && cameras.is_empty(), |el| {
+                el.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No se detectan cámaras ni capturadoras."))
+            }), cx)
+    }
+
     /// Selector de pantalla y cursor de una captura de pantalla.
     fn screen_row(&self, display_id: u32, cursor: bool, cx: &Context<Self>) -> Div {
         let app: &App = cx;
@@ -1225,15 +1303,14 @@ fn row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
 impl Render for SourceEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let opacity = self.opacity.read(cx).value().start();
+        let id = self.source_id;
+        // Una sola copia de la fuente por render (la ventana puede rehacer este
+        // diálogo con cada frame del preview).
+        let main = self.main.upgrade();
+        let current = main.as_ref().and_then(|main| main.read(cx).source(id));
         // Tamaño original y recorte actual, para orientar al usuario.
-        let (native, crop) = self
-            .main
-            .upgrade()
-            .map(|main| {
-                let m = main.read(cx);
-                (m.engine.native_size(self.source_id), m.source(self.source_id).map(|s| s.crop).unwrap_or_default())
-            })
-            .unwrap_or_default();
+        let native = main.as_ref().and_then(|main| main.read(cx).engine.native_size(id));
+        let crop = current.as_ref().map(|s| s.crop).unwrap_or_default();
         let cropped = !crop.is_empty();
         let crop_hint = match native {
             Some(n) => {
@@ -1242,39 +1319,33 @@ impl Render for SourceEditor {
             }
             None => "Esperando la primera imagen de la fuente…".to_string(),
         };
-        let id = self.source_id;
+        let kind = current.as_ref().map(|s| &s.kind);
         // La cuenta atrás tiene su propia sección (incluye tamaño y color de letra).
-        let countdown = self.countdown.as_ref().and(self.main.upgrade()).and_then(|main| {
-            match &main.read(cx).source(id)?.kind {
-                SourceKind::Countdown(c) => Some(c.clone()),
-                _ => None,
-            }
-        });
-        let is_countdown = countdown.is_some();
-        let video = self.main.upgrade().and_then(|main| match &main.read(cx).source(id)?.kind {
-            SourceKind::Video { looping, muted, .. } => Some((*looping, *muted)),
+        let countdown = match kind {
+            Some(SourceKind::Countdown(c)) if self.countdown.is_some() => Some(c),
             _ => None,
-        });
-        let countdown_rows = countdown.map(|c| self.countdown_rows(&c, cx)).unwrap_or_default();
-        let current = self.main.upgrade().and_then(|main| main.read(cx).source(id));
-        let browser_rows = match current.as_ref().map(|s| &s.kind) {
+        };
+        let is_countdown = countdown.is_some();
+        let video = match kind {
+            Some(SourceKind::Video { looping, muted, .. }) => Some((*looping, *muted)),
+            _ => None,
+        };
+        let countdown_rows = countdown.map(|c| self.countdown_rows(c, cx)).unwrap_or_default();
+        let browser_rows = match kind {
             Some(SourceKind::Browser(b)) => self.browser_rows(b, cx),
             _ => Vec::new(),
         };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
-        let screen_row = self
-            .main
-            .upgrade()
-            .and_then(|main| match &main.read(cx).source(id)?.kind {
-                SourceKind::Display { display_id, show_cursor } => Some((*display_id, *show_cursor)),
-                _ => None,
-            })
-            .map(|(display_id, cursor)| self.screen_row(display_id, cursor, cx));
+        let device_row = match kind {
+            Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
+            Some(SourceKind::Display { display_id, show_cursor }) => Some(self.screen_row(*display_id, *show_cursor, cx)),
+            _ => None,
+        };
         let app: &App = cx;
         v_flex()
             .gap_3()
             .child(row("Nombre", Input::new(&self.name), app))
-            .children(screen_row)
+            .children(device_row)
             .children(countdown_rows)
             .when_some(self.text.as_ref(), |el, text| el.child(row("Texto", Input::new(text), app)))
             .when(!is_countdown, |el| {
@@ -1403,11 +1474,13 @@ pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Cont
         editor = SourceEditor::new(m, id, main, window, cx);
         editor.take().expect("source exists")
     });
-    window.open_dialog(cx, move |dialog, _, _| {
+    // Cacheado: la capa de diálogos se rehace con cada frame del preview.
+    let body = cx.new(|_| super::measured::Measured::new(entity));
+    window.open_dialog(cx, move |dialog, _, cx| {
         dialog
             .title(title.clone())
             .w(px(520.))
-            .child(entity.clone())
+            .child(super::measured::Measured::element(&body, cx))
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label("Hecho"))))
     });
 }

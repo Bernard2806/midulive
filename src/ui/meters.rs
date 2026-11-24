@@ -14,6 +14,7 @@
 //! panel inferior y no todas las vistas que observan el estado de la app.
 
 use super::palette;
+use arrayvec::ArrayVec;
 use crate::engine::Engine;
 use gpui_kit::*;
 use std::time::{Duration, Instant};
@@ -34,6 +35,14 @@ const SMOOTH_SECS: f32 = 0.03;
 const SNAP_DB: f32 = 0.05;
 /// Cambio mínimo que merece repintar (≈ 0,2 % del ancho de la barra).
 const REDRAW_DB: f32 = 0.12;
+/// Mientras llegan frames del preview, los vúmetros se actualizan en el mismo
+/// repintado que cada frame y el temporizador sólo cubre los huecos: espera
+/// este margen de más para no adelantarse al siguiente frame. Si no, en una
+/// pantalla de 120 Hz cada frame del preview y cada lectura de los vúmetros
+/// serían repintados distintos de toda la ventana.
+const PREVIEW_SLACK: Duration = Duration::from_millis(4);
+/// Un frame del preview más antiguo que esto ya no marca el ritmo.
+const PREVIEW_RECENT: Duration = Duration::from_millis(100);
 
 /// Pico lineal (0…1+) → dB FS, con suelo en `FLOOR_DB`.
 pub fn to_db(peak: f32) -> f32 {
@@ -82,9 +91,9 @@ fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
 
 /// Tramos de una barra que llega hasta `db`: (ancho relativo a la barra, color
 /// inicial, color final). Juntos pintan la escala de color cortada en el nivel.
-pub fn segments(db: f32) -> Vec<(f32, Hsla, Hsla)> {
+pub fn segments(db: f32) -> ArrayVec<(f32, Hsla, Hsla), 4> {
     let stops = color_stops();
-    let mut out = Vec::with_capacity(stops.len() - 1);
+    let mut out = ArrayVec::new();
     for pair in stops.windows(2) {
         let ((a, from), (b, to)) = (pair[0], pair[1]);
         if db <= a {
@@ -95,6 +104,13 @@ pub fn segments(db: f32) -> Vec<(f32, Hsla, Hsla)> {
         out.push((fraction(end) - fraction(a), from, to));
     }
     out
+}
+
+/// Siguiente lectura del temporizador tras la de `last`: con frames del preview
+/// recientes, un poco más tarde, para que la lectura vaya con el siguiente frame.
+fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, now: Instant) -> Instant {
+    let pacing = last_preview.is_some_and(|t| now.saturating_duration_since(t) < PREVIEW_RECENT);
+    last + interval + if pacing { PREVIEW_SLACK } else { Duration::ZERO }
 }
 
 pub struct Meters {
@@ -108,6 +124,8 @@ pub struct Meters {
     /// Niveles del último repintado.
     drawn: [f32; 6],
     last: Instant,
+    /// Último frame del preview (marca el ritmo mientras llegan).
+    last_preview: Option<Instant>,
 }
 
 impl Meters {
@@ -116,8 +134,18 @@ impl Meters {
         cx.spawn(async move |this, cx| {
             loop {
                 let interval = if visible.preview_visible() { INTERVAL } else { HIDDEN_INTERVAL };
-                cx.background_executor().timer(interval).await;
-                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                let Ok(due) = this.read_with(cx, |this, _| this.due(interval, Instant::now())) else { break };
+                let wait = due.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
+                }
+                // Un frame del preview puede haberlos actualizado mientras tanto.
+                let ticked = this.update(cx, |this, cx| {
+                    if Instant::now() >= this.due(interval, Instant::now()) {
+                        this.tick(cx);
+                    }
+                });
+                if ticked.is_err() {
                     break;
                 }
             }
@@ -131,6 +159,24 @@ impl Meters {
             held: [FLOOR_DB; 6],
             drawn: [FLOOR_DB; 6],
             last: Instant::now(),
+            last_preview: None,
+        }
+    }
+
+    /// Cuándo toca la siguiente lectura del temporizador.
+    fn due(&self, interval: Duration, now: Instant) -> Instant {
+        next_due(self.last, self.last_preview, interval, now)
+    }
+
+    /// Llega un frame del preview: se leen los picos ya para que el mismo
+    /// repintado pinte ambos (salvo que la última lectura sea muy reciente).
+    // Los tests headless no reciben frames del compositor (ver `PreviewView::new`).
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn preview_frame(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.last_preview = Some(now);
+        if now.saturating_duration_since(self.last) >= INTERVAL / 2 {
+            self.tick(cx);
         }
     }
 
@@ -162,6 +208,20 @@ impl Meters {
 #[cfg(test)]
 mod tests {
     use super::{FLOOR_DB, RELEASE_DB_PER_SEC, follow, fraction, hold, mix, palette, segments, to_db};
+    use super::{INTERVAL, PREVIEW_RECENT, PREVIEW_SLACK, next_due};
+    use std::time::Instant;
+
+    /// Con frames del preview recientes, el temporizador espera un poco más para
+    /// que la lectura vaya en el repintado del siguiente frame; sin ellos, su ritmo normal.
+    #[test]
+    fn timer_yields_to_preview_frames_while_they_arrive() {
+        let start = Instant::now();
+        assert_eq!(next_due(start, None, INTERVAL, start), start + INTERVAL);
+        assert_eq!(next_due(start, Some(start), INTERVAL, start), start + INTERVAL + PREVIEW_SLACK);
+        assert_eq!(next_due(start, Some(start), INTERVAL, start + PREVIEW_RECENT), start + INTERVAL);
+        // A 60 fps el siguiente frame (16,7 ms) llega antes que el temporizador.
+        assert!(next_due(start, Some(start), INTERVAL, start) > start + std::time::Duration::from_micros(16_667));
+    }
 
     const DT: f32 = 1. / 60.;
 

@@ -4,7 +4,7 @@ use super::{frame, open, open_shell, test_config};
 use crate::config::{BrowserSource, Canvas, Mask, Platform, SourceKind, TransitionKind};
 use crate::engine::FrameHealth;
 use crate::ui::main_view::{format_count, preflight_problems};
-use crate::ui::{dialogs, settings};
+use crate::ui::dialogs;
 use gpui_kit::{AppContext as _, TestAppContext};
 use gpui_kit::component::WindowExt as _;
 
@@ -55,54 +55,76 @@ fn vertical_canvas_has_its_own_positions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn renders_with_vertical_canvas_and_new_settings(cx: &mut TestAppContext) {
+fn media_source_editors_render(cx: &mut TestAppContext) {
     let mut config = test_config();
-    config.vertical.enabled = true;
-    config.normalize();
+    let sources = [
+        SourceKind::Browser(BrowserSource { url: "about:blank".into(), ..BrowserSource::default() }),
+        SourceKind::Camera { device_id: "no-existe".into() },
+        SourceKind::Video { path: "/no/existe.mp4".into(), looping: true, muted: false },
+    ].map(|kind| {
+        let name = kind.type_label();
+        let mut source = config.new_source(name, kind);
+        source.visible = false; // El editor funciona sin arrancar la captura ni el reproductor.
+        source.effects.mask = Mask::Rounded;
+        source.effects.remove_background = true;
+        source.effects.shadow = true;
+        let id = source.id;
+        config.scenes[0].sources.push(source);
+        (id, name)
+    });
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
-    cx.update_window(handle, |_, _, cx| main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx))).unwrap();
-    for tab in [0, 1, 2] {
-        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx)))
-            .unwrap();
+    for (id, name) in sources {
         cx.update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| dialogs::edit_source(m, id, window, cx));
             frame(window, cx);
-            assert!(window.has_active_dialog(cx), "ajustes, pestaña {tab}");
+            assert!(window.has_active_dialog(cx), "editor de {name}");
             window.close_dialog(cx);
         })
         .unwrap();
     }
-    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
 #[gpui_kit::test]
-fn browser_and_effects_editors_render(cx: &mut TestAppContext) {
-    let (handle, main) = open(cx);
-    for kind in [
-        SourceKind::Browser(BrowserSource { url: "about:blank".into(), ..BrowserSource::default() }),
-        SourceKind::Camera { device_id: "no-existe".into() },
-    ] {
-        cx.update_window(handle, |_, window, cx| {
-            main.update(cx, |m, cx| {
-                let id = m.add_source("Fuente".into(), kind.clone(), cx);
-                if let Some(source) = m.source_mut(id) {
-                    source.effects.mask = Mask::Rounded;
-                    source.effects.remove_background = true;
-                    source.effects.shadow = true;
-                }
-                dialogs::edit_source(m, id, window, cx);
-            });
-        })
-        .unwrap();
-        cx.update_window(handle, |_, window, cx| {
-            frame(window, cx);
-            assert!(window.has_active_dialog(cx), "el editor debe abrirse: {kind:?}");
-            window.close_dialog(cx);
-        })
-        .unwrap();
+#[cfg_attr(not(debug_assertions), ignore = "usa el selector del dispositivo")]
+fn camera_properties_can_replace_a_disconnected_capture_device(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    let mut source = config.new_source("Video Capture Device", SourceKind::Camera { device_id: "anterior".into() });
+    source.visible = false;
+    let id = source.id;
+    let mut expected = source.clone();
+    config.scenes[0].sources.push(source);
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| dialogs::edit_source(m, id, window, cx));
+    }).unwrap();
+    cx.run_until_parked();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| frame(window, cx));
+    let picker = cx.debug_bounds("camera-picker").expect("selector en propiedades");
+    cx.simulate_click(gpui_kit::point(picker.left() + gpui_kit::px(15.), picker.center().y), gpui_kit::Modifiers::none());
+    cx.simulate_keystrokes("down enter");
+    expected.kind = SourceKind::Camera { device_id: String::new() };
+    main.read_with(&cx, |m, _| assert_eq!(m.source(id).unwrap(), expected));
+    let cameras = crate::engine::devices::list_cameras();
+    if !cameras.is_empty() {
+        cx.update(|window, cx| frame(window, cx));
+        let picker = cx.debug_bounds("camera-picker").unwrap();
+        cx.simulate_click(gpui_kit::point(picker.left() + gpui_kit::px(15.), picker.center().y), gpui_kit::Modifiers::none());
+        cx.simulate_keystrokes("down down enter");
+        let kind = main.read_with(&cx, |m, _| m.source(id).unwrap().kind);
+        assert!(matches!(&kind, SourceKind::Camera { device_id } if cameras.iter().any(|d| d.id == *device_id)));
+        expected.kind = kind;
     }
-    main.update(cx, |m, _| m.engine.shutdown());
+    main.update(&mut cx, |m, _| {
+        assert_eq!(m.source(id).unwrap(), expected);
+        assert!(m.can_undo());
+        m.save_now();
+        assert_eq!(crate::config::Config::load().active_scene().sources.iter().find(|s| s.id == id), Some(&expected));
+        m.engine.shutdown();
+    });
 }
 
 #[gpui_kit::test]
@@ -193,17 +215,6 @@ fn youtube_vertical_signal_toggles_with_one_switch(cx: &mut TestAppContext) {
             })
         })
         .unwrap();
-    // Ajustes y panel de destinos con la señal extra (nombre propio y botón de borrar).
-    for tab in [0, 1, 2] {
-        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx)))
-            .unwrap();
-        cx.update_window(handle, |_, window, cx| {
-            frame(window, cx);
-            window.close_dialog(cx);
-        })
-        .unwrap();
-    }
-    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
     assert!(main.read_with(cx, |m, _| m.config.destinations.iter().any(|d| d.id == id && d.name == "YouTube vertical")));
     main.update(cx, |m, _| m.engine.shutdown());
 }

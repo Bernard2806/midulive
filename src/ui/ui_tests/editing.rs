@@ -66,6 +66,7 @@ fn copy_and_paste_sources_and_scenes(cx: &mut TestAppContext) {
             assert_eq!(copy.name, "Color (copia)");
             assert_eq!((copy.x, copy.y), (24., 24.), "desplazada para que se vea");
             assert_eq!(m.selected, Some(copy.id));
+            let original_ids = [id, copy.id];
 
             m.copy_scene(first, window, cx);
             m.paste(cx);
@@ -74,7 +75,8 @@ fn copy_and_paste_sources_and_scenes(cx: &mut TestAppContext) {
             let pasted = m.config.active_scene();
             assert_eq!(pasted.name, "Escena (copia)");
             assert_eq!(pasted.sources.len(), 2);
-            assert!(pasted.sources.iter().all(|s| s.id != id), "ids nuevos");
+            assert!(pasted.sources.iter().all(|s| !original_ids.contains(&s.id)), "ids nuevos");
+            assert_ne!(pasted.sources[0].id, pasted.sources[1].id);
 
             // Pegar también se deshace.
             m.undo(cx);

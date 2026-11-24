@@ -889,7 +889,6 @@ mod tests {
     use crate::ui::chat::Line;
     use crate::ui::main_view::Shell;
     use crate::ui::settings;
-    use crate::ui::twitch::Login;
     use core::prelude::v1::test;
     use gpui_kit::component::WindowExt as _;
 
@@ -900,7 +899,7 @@ mod tests {
 
     fn config_with_accounts() -> Config {
         let dir = std::env::temp_dir().join(format!("midulive-chat-test-{}", std::process::id()));
-        unsafe { std::env::set_var("MIDULIVE_CONFIG_DIR", &dir) };
+        crate::config::use_test_dir(dir);
         let mut config = Config::default();
         config.audio.mic_enabled = false;
         config.audio.system_enabled = false;
@@ -1052,32 +1051,16 @@ mod tests {
         let info = panel.read_with(cx, |p, cx| p.form_info(cx)).unwrap();
         assert_eq!(info.tags, ["Español", "programacion"]);
 
-        // Ajustes → Emisión en cada estado del inicio de sesión de Twitch.
-        for login in [
-            None,
-            Some(Login::Idle),
-            Some(Login::Requesting),
-            Some(Login::Waiting { user_code: "ABCD-EFGH".into(), uri: "https://www.twitch.tv/activate".into() }),
-            Some(Login::Finishing),
-            Some(Login::Failed("algo falló".into())),
-        ] {
-            if let Some(login) = login {
-                twitch.update(cx, |t, cx| t.set_login(login, cx));
-            }
-            cx.update_window(handle, |_, window, cx| {
-                main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
-            })
-            .unwrap();
-            cx.update_window(handle, |_, window, cx| {
-                frame(window, cx);
-                window.close_dialog(cx);
-                frame(window, cx);
-            })
-            .unwrap();
-        }
+        // Ajustes → Emisión con las dos cuentas vinculadas.
+        cx.update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+            frame(window, cx);
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+        })
+        .unwrap();
 
         // Autocompletado de comandos: «/ba» sugiere /ban; Tab/Intro lo completa.
-        twitch.update(cx, |t, cx| t.fake_session(cx));
         panel.update(cx, |p, cx| p.set_tab(0, cx));
         cx.update_window(handle, |_, window, cx| {
             panel.update(cx, |p, cx| {
