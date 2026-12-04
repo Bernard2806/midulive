@@ -54,7 +54,7 @@ fn capture_presentation(sample: &CMSampleBuffer, clock: Option<&CMClock>) -> Ins
     let now = Instant::now();
     let duration = seconds(sample.duration_time());
     let duration = if (0.0..1.0).contains(&duration) { Duration::from_secs_f64(duration) } else { Duration::ZERO };
-    let arrival = now - duration;
+    let arrival = now.checked_sub(duration).unwrap_or(now);
     let Some(clock) = clock else { return arrival + CAPTURE_PLAYOUT };
     let age = host_age_secs(sample.pts(), clock);
     if !(-0.1..5.0).contains(&age) {
@@ -65,7 +65,7 @@ fn capture_presentation(sample: &CMSampleBuffer, clock: Option<&CMClock>) -> Ins
 
 fn capture_deadline(received: Instant, age_secs: f64, earliest: Instant) -> Instant {
     let delta = Duration::from_secs_f64(age_secs.abs());
-    let captured = if age_secs >= 0.0 { received - delta } else { received + delta };
+    let captured = if age_secs >= 0.0 { received.checked_sub(delta).unwrap_or(received) } else { received + delta };
     // Un dispositivo que entrega bloques muy tarde debe seguir siendo audible.
     (captured + CAPTURE_PLAYOUT).max(earliest)
 }
@@ -74,19 +74,27 @@ fn capture_deadline(received: Instant, age_secs: f64, earliest: Instant) -> Inst
 struct Sink {
     slot: Option<Arc<FrameSlot>>,
     audio: Option<Arc<AudioInput>>,
-    /// Cuándo llegó la última muestra (`sys::now_ns`): una captura que deja de
-    /// entregar se reabre.
-    seen: Arc<AtomicU64>,
+    /// Cuándo llegó la última muestra (`sys::now_ns`) en capturas AVFoundation.
+    seen: Option<Arc<AtomicU64>>,
     /// La captura se ha cerrado: lo que entregue mientras se detiene ya no
     /// cuenta (si no, se mezclaría con la que la sustituye).
     cancelled: Arc<AtomicBool>,
     /// Fallo simulado: desde este instante el dispositivo «deja de entregar».
     stall_at: Option<Instant>,
+    /// Última llamada de ScreenCaptureKit (`sys::now_ns`), traiga imagen o no:
+    /// con la pantalla quieta sigue llamando a cada intervalo sin imagen.
+    alive: Option<Arc<AtomicU64>>,
 }
 
 impl Sink {
     fn stalled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed) || self.stall_at.is_some_and(|at| Instant::now() >= at)
+    }
+
+    fn mark_alive(&self) {
+        if let Some(alive) = &self.alive {
+            alive.store(super::sys::now_ns(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -96,13 +104,16 @@ impl SampleHandler for Sink {
         if self.stalled() {
             return;
         }
+        self.mark_alive();
         // Los frames "idle" de ScreenCaptureKit no traen imagen: se ignoran.
         let image = sample.image();
         if debug_capture() {
             eprintln!("[captura] muestra de vídeo, con imagen: {}", image.is_some());
         }
         if let Some(image) = image {
-            self.seen.store(super::sys::now_ns(), Ordering::Relaxed);
+            if let Some(seen) = &self.seen {
+                seen.store(super::sys::now_ns(), Ordering::Relaxed);
+            }
             slot.schedule(capture_presentation(sample, clock), image);
         }
     }
@@ -111,8 +122,11 @@ impl SampleHandler for Sink {
         if self.stalled() {
             return;
         }
+        self.mark_alive();
         if let Some(input) = &self.audio {
-            self.seen.store(super::sys::now_ns(), Ordering::Relaxed);
+            if let Some(seen) = &self.seen {
+                seen.store(super::sys::now_ns(), Ordering::Relaxed);
+            }
             if debug_capture() {
                 eprintln!("[captura] muestra de audio");
             }
@@ -262,14 +276,16 @@ pub fn list_shareable() -> ShareableContent {
 /// `CGDirectDisplayID`. AppKit sólo se consulta en el hilo principal; fuera de él, vacío.
 pub fn display_names() -> HashMap<u32, String> {
     let Some(mtm) = MainThreadMarker::new() else { return HashMap::new() };
-    let key = NSString::from_str("NSScreenNumber");
-    NSScreen::screens(mtm)
-        .iter()
-        .filter_map(|screen| {
-            let number = screen.deviceDescription().objectForKey(&key)?.downcast::<NSNumber>().ok()?;
-            Some((number.unsignedIntValue(), screen.localizedName().to_string()))
-        })
-        .collect()
+    objc2::rc::autoreleasepool(|_| {
+        let key = NSString::from_str("NSScreenNumber");
+        NSScreen::screens(mtm)
+            .iter()
+            .filter_map(|screen| {
+                let number = screen.deviceDescription().objectForKey(&key)?.downcast::<NSNumber>().ok()?;
+                Some((number.unsignedIntValue(), screen.localizedName().to_string()))
+            })
+            .collect()
+    })
 }
 
 /// Pantalla principal (la de la barra de menús).
@@ -331,14 +347,16 @@ fn build_stream(
     slot: Option<Arc<FrameSlot>>,
     audio: Option<Arc<AudioInput>>,
     canvas: (f64, f64),
-    interval: CMTime,
-    exact_display: bool,
+    (interval, max_fps): (CMTime, u32),
     cancelled: Arc<AtomicBool>,
+    alive: Arc<AtomicU64>,
+    stall_at: Option<Instant>,
 ) -> Option<ScreenStream> {
     let audio_only = matches!(target, ScreenTarget::SystemAudio);
     let options = StreamOptions {
         canvas,
         interval,
+        max_fps,
         // BGRA 4:4:4 evita un doble submuestreo 4:2:0 (pantalla → NV12 → compositor → NV12)
         // que difumina el texto y los bordes de color de las ventanas.
         pixel_format: if audio_only {
@@ -347,10 +365,12 @@ fn build_stream(
             kCVPixelFormatType_32BGRA
         },
         audio_rate: audio.is_some().then_some(SAMPLE_RATE),
-        exact_display,
+        // Nunca otra pantalla en lugar de la elegida: podría enseñar en directo
+        // lo que no se quiere enseñar. Si no está, se espera a que vuelva.
+        exact_display: true,
     };
-    let seen = Arc::new(AtomicU64::new(0));
-    let sink = Arc::new(Sink { slot: if audio_only { None } else { slot }, audio, seen, cancelled, stall_at: None });
+    let slot = if audio_only { None } else { slot };
+    let sink = Arc::new(Sink { slot, audio, seen: None, cancelled, stall_at, alive: Some(alive) });
     ScreenStream::build(content, &target.stream_target(), options, sink)
 }
 
@@ -362,6 +382,10 @@ fn frame_interval(fps: u32, active: bool) -> CMTime {
     let (value, timescale) = if active { (1, fps.max(1) as i32) } else { (1, 1) };
     CMTime { value, timescale, flags: CMTimeFlags::Valid, epoch: 0 }
 }
+
+/// Sin ninguna llamada de ScreenCaptureKit (ni siquiera sin imagen) durante
+/// este tiempo, mientras se usan sus frames, la captura está colgada.
+const SCREEN_SILENCE: Duration = Duration::from_secs(3);
 
 pub struct ScreenCapture {
     running: Arc<Mutex<Option<ScreenStream>>>,
@@ -391,11 +415,7 @@ impl ScreenCapture {
             .spawn(move || {
                 let mut warned = false;
                 let mut asked = false;
-                // Al reabrir, sólo la pantalla que se estaba capturando (nunca otra
-                // en su lugar). Puede no ser la configurada: si esa no existe, la
-                // primera vez se usa la primera pantalla.
                 let mut reopening = false;
-                let mut reopen_target = target.clone();
                 // Reaperturas seguidas sin que la captura aguante: cada vez se espera más.
                 let mut failed_reopens = 0u32;
                 while !cancelled2.load(Ordering::Relaxed) {
@@ -410,22 +430,23 @@ impl ScreenCapture {
                         continue;
                     }
                     let (tx, rx) = crossbeam_channel::bounded(1);
-                    let wanted = if reopening { reopen_target.clone() } else { target.clone() };
-                    let (target2, slot2, audio2, cancelled3) = (wanted, slot.clone(), audio.clone(), cancelled2.clone());
+                    let (target2, slot2, audio2, cancelled3) = (target.clone(), slot.clone(), audio.clone(), cancelled2.clone());
                     let mut was_active = active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed));
                     let interval = frame_interval(fps, was_active);
-                    let exact = reopening;
+                    let alive = Arc::new(AtomicU64::new(0));
+                    let alive2 = alive.clone();
+                    static SCREEN_STALL: AtomicBool = AtomicBool::new(false);
+                    let stall_at = active.is_some().then(|| take_fault("screen-stall", &SCREEN_STALL)).flatten()
+                        .map(|after| Instant::now() + after);
                     platform::capture::fetch_shareable(move |content| {
                         let stream = content.and_then(|content| {
-                            build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), interval, exact, cancelled3.clone())
+                            build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), (interval, fps), cancelled3.clone(), alive2.clone(), stall_at)
                         });
                         let _ = tx.try_send(stream);
                     });
                     if let Ok(Some(stream)) = rx.recv_timeout(Duration::from_secs(5)) {
-                        if let (ScreenTarget::Display { cursor, .. }, Some(id)) = (&target, stream.display_id()) {
-                            reopen_target = ScreenTarget::Display { id, cursor: *cursor };
-                        }
                         stream.start();
+                        alive.store(super::sys::now_ns(), Ordering::Relaxed);
                         {
                             let mut guard = running2.lock();
                             if cancelled2.load(Ordering::Relaxed) {
@@ -467,12 +488,30 @@ impl ScreenCapture {
                                 }
                                 break;
                             }
+                            // Colgada sin avisar (p. ej. `replayd` atascado): la imagen se
+                            // quedaría congelada en el directo. Sólo mientras se usan los
+                            // frames; parada a propósito por el usuario, no cuenta.
+                            let silent_ns = super::sys::now_ns().saturating_sub(alive.load(Ordering::Relaxed));
+                            if was_active && !user_stopped && silent_ns > SCREEN_SILENCE.as_nanos() as u64 {
+                                if failed_reopens == 0 || failed_reopens.is_power_of_two() {
+                                    log::warn!(
+                                        "La captura de {target:?} no entrega nada desde hace {:.1} s; se vuelve a abrir",
+                                        silent_ns as f64 / 1e9,
+                                    );
+                                }
+                                if let Some(stream) = running2.lock().take() {
+                                    stream.stop();
+                                }
+                                break;
+                            }
                             let Some(active) = &active else { continue };
                             let now_active = active.load(Ordering::Relaxed);
                             if now_active == was_active {
                                 continue;
                             }
                             was_active = now_active;
+                            // Al acelerar, la cuenta empieza con el intervalo nuevo.
+                            alive.fetch_max(super::sys::now_ns(), Ordering::Relaxed);
                             if let Some(running) = running2.lock().as_ref() {
                                 running.set_frame_interval(frame_interval(fps, now_active));
                             }
@@ -537,18 +576,19 @@ pub struct AvCapture {
 
 impl AvCapture {
     /// `active`: si alguien usa los frames (ver `CAMERA_IDLE_STOP`).
-    pub fn camera(device_id: &str, slot: Arc<FrameSlot>, canvas_height: u32, active: Arc<AtomicBool>) -> Self {
+    /// `canvas`: alto y fps del lienzo (ver `platform::capture::CaptureSession::build`).
+    pub fn camera(device_id: &str, slot: Arc<FrameSlot>, canvas: (u32, u32), active: Arc<AtomicBool>) -> Self {
         let device = Some(device_id.to_string()).filter(|s| !s.is_empty());
-        Self::start(true, canvas_height <= 720, device, Some(slot), None, Some(active))
+        Self::start(true, Some(canvas), device, Some(slot), None, Some(active))
     }
 
     pub fn microphone(device_id: Option<&str>, input: Arc<AudioInput>) -> Self {
-        Self::start(false, false, device_id.map(str::to_string), None, Some(input), None)
+        Self::start(false, None, device_id.map(str::to_string), None, Some(input), None)
     }
 
     fn start(
         video: bool,
-        low_res: bool,
+        canvas: Option<(u32, u32)>,
         device_id: Option<String>,
         slot: Option<Arc<FrameSlot>>,
         audio: Option<Arc<AudioInput>>,
@@ -572,7 +612,7 @@ impl AvCapture {
             let (seen, settled, paused) = (seen2.clone(), settled2.clone(), paused2.clone());
             let (device_id, slot, audio, active) = (device_id.clone(), slot.clone(), audio.clone(), active.clone());
             // startRunning bloquea: fuera del hilo que llama.
-            std::thread::spawn(move || {
+            platform::process::spawn_detached("midulive-av-capture", move || {
                 if cancelled.load(Ordering::Relaxed) {
                     return;
                 }
@@ -582,11 +622,11 @@ impl AvCapture {
                 static MIC_STALL: AtomicBool = AtomicBool::new(false);
                 let stall = if video { take_fault("camera-stall", &CAMERA_STALL) } else { take_fault("mic-stall", &MIC_STALL) };
                 let stall_at = stall.map(|after| Instant::now() + after);
-                let sink = Arc::new(Sink { slot, audio, seen: seen.clone(), cancelled: cancelled.clone(), stall_at });
+                let sink = Arc::new(Sink { slot, audio, seen: Some(seen.clone()), cancelled: cancelled.clone(), stall_at, alive: None });
                 let session = objc2::rc::autoreleasepool(|_| {
                     CaptureSession::build(
                         video,
-                        low_res,
+                        canvas,
                         device_id.as_deref(),
                         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                         SAMPLE_RATE,
@@ -703,7 +743,7 @@ impl Drop for AvCapture {
             // stopRunning bloquea; se hace en segundo plano (tras una posible
             // reanudación en curso, para que no quede encendida).
             let switching = self.switching.clone();
-            std::thread::spawn(move || {
+            platform::process::spawn_detached("midulive-av-stop", move || {
                 let _switching = switching.lock();
                 running.stop();
             });

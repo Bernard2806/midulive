@@ -5,8 +5,9 @@
 
 use super::flv::{MediaPacket, PacketKind};
 use super::rtmp::RtmpClient;
+use super::video_encoder::{KeyframeNeed, KeyframeRequester};
 use crate::config::Destination;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, unbounded};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -14,6 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub(super) const QUEUE_CAPACITY: usize = 320;
+/// Paquetes de audio que pueden esperar además del vídeo (unos 85 s).
+const AUDIO_BACKLOG_MAX: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DestState {
@@ -60,7 +63,7 @@ impl Delivery {
 
     fn keyframes_due(&mut self, now: Instant) -> Vec<u8> {
         self.recovery.iter_mut().filter_map(|(&track, last)| {
-            if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
                 return None;
             }
             *last = Some(now);
@@ -135,6 +138,8 @@ struct Output {
     rx: Receiver<Msg>,
     status: Arc<DestStatus>,
     stop: Arc<AtomicBool>,
+    /// Paquetes de vídeo que admite la cola (el audio no tiene límite: ver `push`).
+    capacity: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -142,7 +147,8 @@ pub struct BroadcastOptions {
     /// Anuncia HEVC al conectar (`fourCcList`).
     pub hevc: bool,
     pub auto_reconnect: bool,
-    pub max_reconnect_attempts: u32,
+    /// Reintentos antes de abandonar (`None`: mientras dure la emisión).
+    pub max_reconnect_attempts: Option<u32>,
     /// Pistas de vídeo de la conexión (Enhanced RTMP multipista: varias).
     pub video_tracks: usize,
 }
@@ -156,19 +162,46 @@ impl BroadcastOptions {
 }
 
 /// Conserva también los hilos de destinos o grabaciones recién detenidos.
+/// Cada uno, con si hay que esperarlo hasta el final (una grabación cerrando
+/// su MP4) o sólo `NETWORK_CLOSE_WAIT` (un destino cerrando su conexión).
 #[derive(Clone, Default)]
-pub struct OutputWorkers(Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>);
+pub struct OutputWorkers(Arc<Mutex<Vec<(std::thread::JoinHandle<()>, bool)>>>);
+
+/// Un destino detenido cierra en orden en unos 5 s como mucho (ver
+/// `RtmpClient::close`); uno que aún resolvía el servidor o conectaba puede
+/// tardar mucho más y no debe retener el cierre de la app.
+const NETWORK_CLOSE_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(6) };
 
 impl OutputWorkers {
+    /// Un hilo que hay que esperar hasta que termine.
     pub fn track(&self, worker: std::thread::JoinHandle<()>) {
+        self.push(worker, true);
+    }
+
+    fn track_network(&self, worker: std::thread::JoinHandle<()>) {
+        self.push(worker, false);
+    }
+
+    fn push(&self, worker: std::thread::JoinHandle<()>, must_finish: bool) {
         let mut workers = self.0.lock();
-        workers.retain(|w| !w.is_finished());
-        workers.push(worker);
+        workers.retain(|(w, _)| !w.is_finished());
+        workers.push((worker, must_finish));
     }
 
     /// Se llama después de detener todas las salidas, sin cerrojos de la sesión.
     pub fn wait(&self) {
-        for worker in self.0.lock().drain(..) {
+        let workers: Vec<_> = self.0.lock().drain(..).collect();
+        let deadline = Instant::now() + NETWORK_CLOSE_WAIT;
+        for (worker, must_finish) in workers {
+            if !must_finish {
+                while !worker.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if !worker.is_finished() {
+                    log::warn!("Un destino sigue cerrando su conexión; no se le espera más");
+                    continue;
+                }
+            }
             if worker.join().is_err() {
                 log::warn!("Un hilo de salida terminó inesperadamente");
             }
@@ -181,7 +214,7 @@ pub struct Broadcaster {
     outputs: Vec<Output>,
     headers: Arc<Mutex<Headers>>,
     options: BroadcastOptions,
-    request_keyframe: Arc<dyn Fn(Option<u8>) + Send + Sync>,
+    request_keyframe: KeyframeRequester,
 }
 
 impl Broadcaster {
@@ -190,7 +223,7 @@ impl Broadcaster {
         destinations: &[Destination],
         options: BroadcastOptions,
         headers: Headers,
-        request_keyframe: Arc<dyn Fn(Option<u8>) + Send + Sync>,
+        request_keyframe: KeyframeRequester,
     ) -> Self {
         let mut broadcaster =
             Self { workers, outputs: Vec::new(), headers: Arc::new(Mutex::new(headers)), options, request_keyframe };
@@ -207,7 +240,7 @@ impl Broadcaster {
             return;
         }
         let capacity = self.options.queue_capacity();
-        let (tx, rx) = bounded(capacity);
+        let (tx, rx) = unbounded();
         let status = Arc::new(DestStatus::new(dest));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = Worker {
@@ -223,16 +256,24 @@ impl Broadcaster {
             headers: self.headers.clone(),
             request_keyframe: self.request_keyframe.clone(),
         };
-        let handle = std::thread::Builder::new()
-            .name(format!("midulive-rtmp-{}", dest.name))
+        // Un nombre con un byte nulo haría un pánico al crear el hilo.
+        let name = format!("midulive-rtmp-{}", dest.name).replace('\0', "");
+        let spawned = std::thread::Builder::new()
+            .name(name)
             .spawn(move || {
                 // El envío en directo no debe quedarse detrás de trabajo de fondo.
                 platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
                 worker.run()
-            })
-            .expect("spawn rtmp thread");
-        self.workers.track(handle);
-        self.outputs.push(Output { tx, rx, status, stop });
+            });
+        match spawned {
+            Ok(handle) => self.workers.track_network(handle),
+            // Sin hilos libres (el sistema al límite): el destino figura como fallido.
+            Err(e) => {
+                log::error!("[{}] no se pudo crear su hilo de envío: {e}", dest.name);
+                status.set(DestState::Failed(format!("No se pudo iniciar el envío: {e}")));
+            }
+        }
+        self.outputs.push(Output { tx, rx, status, stop, capacity });
     }
 
     /// Deja de enviar a un destino (el cierre de red sigue en segundo plano).
@@ -258,7 +299,7 @@ impl Broadcaster {
             let delivery = out.status.delivery.lock();
             (delivery.state == DestState::Live).then(|| QueueSample {
                 id: out.status.id,
-                fill: out.tx.len() as f32 / out.tx.capacity().unwrap_or(QUEUE_CAPACITY).max(1) as f32,
+                fill: out.tx.len() as f32 / out.capacity.max(1) as f32,
                 overflows: delivery.overflows,
                 video_bytes: out.status.video_bytes_sent.load(Ordering::Relaxed),
             })
@@ -297,6 +338,8 @@ impl Broadcaster {
 
     /// Reparte un paquete a todos los destinos. Nunca bloquea.
     pub fn push(&self, pkt: &MediaPacket) {
+        /// Huecos reservados para los keyframes cuando la red se atasca.
+        const VIDEO_DROP_HEADROOM: usize = 16;
         if pkt.header {
             self.headers.lock().update(pkt);
         }
@@ -314,6 +357,28 @@ impl Broadcaster {
                 if pkt.track == 0 {
                     out.status.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
+                continue;
+            }
+            // El límite es sólo para el vídeo, como en OBS: en un atasco se
+            // congela la imagen, pero el audio sigue entrando y llega entero
+            // cuando la red se recupera (un corte de sonido se nota más). Está
+            // acotado: un envío atascado se corta a los 15 s y, al reconectar,
+            // la cola se vacía.
+            let (cap, len) = (out.capacity, out.tx.len());
+            let delta_full = !pkt.keyframe && cap > VIDEO_DROP_HEADROOM * 2 && len >= cap - VIDEO_DROP_HEADROOM;
+            // Cota de seguridad: un enlace más lento que el propio audio, sin llegar
+            // a atascarse, lo acumularía durante horas.
+            let audio_full = pkt.kind == PacketKind::Audio && len >= cap + AUDIO_BACKLOG_MAX;
+            if audio_full {
+                delivery.overflows += 1;
+                continue;
+            }
+            if is_video_frame && (delta_full || len >= cap) {
+                delivery.overflows += 1;
+                if pkt.track == 0 {
+                    out.status.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                }
+                delivery.recovery.entry(pkt.track).or_insert(None);
                 continue;
             }
             match delivery.enqueue(&out.tx, pkt) {
@@ -355,7 +420,7 @@ impl Broadcaster {
             requested |= out.tx.try_send(Msg::Resync(cutoff_ms)).is_ok();
         }
         drop(headers);
-        if requested { (self.request_keyframe)(None); }
+        if requested { (self.request_keyframe)(None, KeyframeNeed::Now); }
         requested
     }
 
@@ -380,12 +445,12 @@ struct Worker {
     key: String,
     hevc: bool,
     auto_reconnect: bool,
-    max_attempts: u32,
+    max_attempts: Option<u32>,
     capacity: usize,
     rx: Receiver<Msg>,
     status: Arc<DestStatus>,
     headers: Arc<Mutex<Headers>>,
-    request_keyframe: Arc<dyn Fn(Option<u8>) + Send + Sync>,
+    request_keyframe: KeyframeRequester,
 }
 
 enum Exit {
@@ -455,8 +520,11 @@ impl PublicationClock {
         }
         // Sólo empezar otra conexión RTMP vuelve a poner el reloj a cero.
         let base = *self.base_ms.get_or_insert(pkt.ts_ms);
-        pkt.ts_ms = pkt.ts_ms.wrapping_sub(base);
-        self.last_media_ms = pkt.ts_ms;
+        let rel = pkt.ts_ms.wrapping_sub(base);
+        if (rel.wrapping_sub(self.last_media_ms) as i32) > 0 {
+            self.last_media_ms = rel;
+        }
+        pkt.ts_ms = rel;
         true
     }
 }
@@ -480,7 +548,10 @@ impl Worker {
                 // `{:#}` incluye la causa (p. ej. clave incorrecta, DNS, TLS).
                 Err(error) => format!("{error:#}"),
             };
-            log::warn!("[{}] {error}", self.status.name);
+            // Una caída larga reintenta cada 10 s: el registro no anota todos.
+            if attempt < 12 || attempt.is_multiple_of(30) {
+                log::warn!("[{}] {error} (intento {})", self.status.name, attempt + 1);
+            }
             if !self.wait_before_retry(&mut attempt, error) {
                 break;
             }
@@ -495,7 +566,7 @@ impl Worker {
     fn wait_before_retry(&self, attempt: &mut u32, error: String) -> bool {
         *attempt += 1;
         self.status.kbps.store(0, Ordering::Relaxed);
-        let give_up = !self.auto_reconnect || *attempt > self.max_attempts;
+        let give_up = !self.auto_reconnect || self.max_attempts.is_some_and(|max| *attempt > max);
         if give_up {
             self.status.set(DestState::Failed(error));
             // push() ya no encola. Libera los paquetes de la conexión anterior
@@ -548,7 +619,7 @@ impl Worker {
             return Exit::Error(friendly_io_error(&e));
         }
         log::info!("[{}] conectado", self.status.name);
-        (self.request_keyframe)(None);
+        (self.request_keyframe)(None, KeyframeNeed::Now);
         let mut clock = PublicationClock::new();
         let mut recovery_check = Instant::now();
         let mut window_start = Instant::now();
@@ -588,7 +659,7 @@ impl Worker {
                                 break;
                             }
                         } else if clock.needs_new_keyframe(&pkt) {
-                            (self.request_keyframe)(Some(pkt.track));
+                            (self.request_keyframe)(Some(pkt.track), KeyframeNeed::Now);
                         }
                     }
                     match client.flush_pending() {
@@ -611,13 +682,14 @@ impl Worker {
                 if self.rx.len() <= self.capacity / 4 {
                     let tracks = self.status.delivery.lock().keyframes_due(now);
                     for track in tracks {
-                        (self.request_keyframe)(Some(track));
+                        (self.request_keyframe)(Some(track), KeyframeNeed::Recovery);
                     }
                 }
             }
-            let elapsed = now.duration_since(window_start);
+            let elapsed = now.saturating_duration_since(window_start);
             if elapsed >= Duration::from_secs(1) {
-                let kbps = (window_bytes as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64()) as u32;
+                let secs = elapsed.as_secs_f64();
+                let kbps = if secs > 0.0 { (window_bytes as f64 * 8.0 / 1000.0 / secs) as u32 } else { 0 };
                 self.status.kbps.store(kbps, Ordering::Relaxed);
                 window_start = Instant::now();
                 window_bytes = 0;
@@ -650,6 +722,7 @@ fn friendly_io_error(e: &std::io::Error) -> String {
 mod tests {
     use super::*;
     use crate::config::Platform;
+    use crossbeam_channel::bounded;
 
     #[test]
     fn stop_drains_accepted_frames_on_a_healthy_destination() {
@@ -662,8 +735,8 @@ mod tests {
         let timeout = Duration::from_secs(3);
         let workers = OutputWorkers::default();
         let broadcaster = Broadcaster::start(
-            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: 0, video_tracks: 1 },
-            Headers::default(), Arc::new(move |_| {
+            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            Headers::default(), Arc::new(move |_, _| {
                 ready.send(()).unwrap();
                 resume.recv_timeout(timeout).unwrap();
             }),
@@ -677,6 +750,31 @@ mod tests {
         workers.wait();
         let times: Vec<_> = received.iter().filter(|m| m.type_id == 9).map(|m| m.timestamp).collect();
         assert_eq!(times, (0..32).map(|frame| frame * 17).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn closing_does_not_wait_for_a_destination_stuck_connecting() {
+        // Acepta la conexión pero nunca responde al handshake (10 s de plazo).
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().take(1).collect();
+            std::thread::sleep(Duration::from_secs(15));
+            drop(held);
+        });
+        let mut dest = Destination::new(Platform::Custom);
+        dest.server = format!("rtmp://127.0.0.1:{port}/live");
+        dest.key = "local".into();
+        let workers = OutputWorkers::default();
+        let broadcaster = Broadcaster::start(
+            workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            Headers::default(), Arc::new(|_, _| {}),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        broadcaster.stop();
+        let started = Instant::now();
+        workers.wait();
+        assert!(started.elapsed() < NETWORK_CLOSE_WAIT + Duration::from_secs(1), "{:?}", started.elapsed());
     }
 
     #[test]
@@ -703,13 +801,13 @@ mod tests {
         let mut broadcaster = Broadcaster::start(
             OutputWorkers::default(),
             &[],
-            BroadcastOptions { hevc: false, auto_reconnect: true, max_reconnect_attempts: 1, video_tracks: 1 },
+            BroadcastOptions { hevc: false, auto_reconnect: true, max_reconnect_attempts: Some(1), video_tracks: 1 },
             Headers::default(),
-            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
         );
         let status = Arc::new(DestStatus::new(&Destination::new(Platform::Twitch)));
         let (tx, rx) = bounded(1);
-        broadcaster.outputs.push(Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)) });
+        broadcaster.outputs.push(Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 1 });
         (broadcaster, status, rx)
     }
 
@@ -789,6 +887,30 @@ mod tests {
         assert!(rx.is_empty());
         assert_eq!(status.total_frames.load(Ordering::Relaxed), 8);
         assert_eq!(status.dropped_frames.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_stall_drops_video_but_never_audio() {
+        use crate::engine::flv::{audio_frame, video_frame};
+        let (mut broadcaster, status, _) = output_with_one_slot();
+        let (tx, rx) = unbounded();
+        broadcaster.outputs[0] = Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 64 };
+        status.set(DestState::Live);
+        // Nadie lee (red atascada): el vídeo para al llenarse su parte de la cola.
+        broadcaster.push(&video_frame(&[], true, 0, 0, false));
+        for i in 1..200 {
+            broadcaster.push(&video_frame(&[], false, i * 33, 0, false));
+        }
+        let video_queued = rx.len();
+        assert_eq!(video_queued, 64 - 16);
+        for i in 0..500 {
+            broadcaster.push(&audio_frame(&[], i * 21));
+        }
+        assert_eq!(rx.len(), video_queued + 500, "todo el audio en cola");
+        // Ni siquiera un keyframe entra con la cola por encima de su límite de vídeo.
+        broadcaster.push(&video_frame(&[], true, 9000, 0, false));
+        assert_eq!(rx.len(), video_queued + 500);
+        assert!(status.delivery.lock().recovery.contains_key(&0));
     }
 
     #[test]

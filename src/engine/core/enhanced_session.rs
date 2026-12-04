@@ -10,7 +10,7 @@ use crate::engine::enhanced::{self, CanvasInfo, EnhancedState, Interleaver, Plan
 use crate::engine::flv::{self, StreamInfo};
 use crate::engine::gpu::EncoderStatus;
 use crate::engine::output::{BroadcastOptions, Broadcaster, DestState};
-use crate::engine::video_encoder::{VideoEncoder, VideoEncoderConfig};
+use crate::engine::video_encoder::{KeyframeClock, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::engine::{DestStats, Stats};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -59,6 +59,12 @@ pub(super) struct Shared {
 /// Codificadores que alimenta cada lienzo, con cada cuántos frames, y el
 /// tamaño al que se compone.
 pub(super) type CanvasEncoders = [Option<(Vec<(Arc<VideoEncoder>, u32)>, (u32, u32))>; 2];
+
+impl Enhanced {
+    pub(super) fn uses_vertical(&self) -> bool {
+        self.canvases[1].is_some()
+    }
+}
 
 impl Session {
     /// No queda nada que codificar.
@@ -164,11 +170,15 @@ impl Engine {
         let id = dest.id;
         let (engine, dest, config) = (self.clone(), dest.clone(), config.clone());
         let spawned = std::thread::Builder::new().name("midulive-twitch-enhanced".into()).spawn(move || {
-            let fps = engine.inner.video.lock().fps.max(1);
+            let fps = config.video.fps.max(1);
+            let offered = canvases(&dest, &config, fps);
             #[cfg(test)]
-            let plan = engine.inner.enhanced.plan_for_tests.lock().clone().context("sin configuración de prueba");
+            let plan = {
+                let _ = (&offered, enhanced::CONFIG_URL, enhanced::request as fn(&str, &[CanvasInfo]) -> Result<Plan>);
+                engine.inner.enhanced.plan_for_tests.lock().clone().context("sin configuración de prueba")
+            };
             #[cfg(not(test))]
-            let plan = enhanced::request(dest.key.trim(), &canvases(&dest, &config, fps));
+            let plan = enhanced::request(dest.key.trim(), &offered);
             engine.install_enhanced(&dest, &config, plan, generation);
         });
         if let Err(e) = spawned {
@@ -179,30 +189,27 @@ impl Engine {
 
     fn install_enhanced(&self, dest: &Destination, config: &Config, plan: Result<Plan>, generation: u64) {
         let _install = self.inner.enhanced.installing.lock();
-        let error = {
-            let mut guard = self.inner.session.lock();
-            // Se detuvo la emisión o se quitó el destino mientras tanto.
-            if !self.inner.enhanced.take_pending(dest.id, generation) {
+        // Se detuvo la emisión o se quitó el destino mientras tanto.
+        if !self.inner.enhanced.take_pending(dest.id, generation) {
+            return;
+        }
+        let built = plan.and_then(|plan| {
+            self.build_enhanced(dest, config, &plan)?;
+            Ok(plan)
+        });
+        let error = match built {
+            Ok(plan) => {
+                log::info!("Twitch Enhanced Broadcasting: {}", plan.summary());
+                *self.inner.enhanced.state.lock() =
+                    Some(EnhancedState::Active { summary: plan.summary(), warning: plan.warning });
+                if self.inner.enhanced.generation.load(Ordering::Acquire) != generation {
+                    self.remove_destination(dest.id);
+                }
                 return;
             }
-            let built = plan.and_then(|plan| {
-                self.build_enhanced(&mut guard, dest, config, &plan)?;
-                Ok(plan)
-            });
-            match built {
-                Ok(plan) => {
-                    log::info!("Twitch Enhanced Broadcasting: {}", plan.summary());
-                    *self.inner.enhanced.state.lock() =
-                        Some(EnhancedState::Active { summary: plan.summary(), warning: plan.warning });
-                    return;
-                }
-                Err(error) => {
-                    if guard.as_ref().is_some_and(Session::is_empty) {
-                        self.inner.mixer.stop_encoding();
-                        *guard = None;
-                    }
-                    error
-                }
+            Err(error) => {
+                self.end_idle_pipelines();
+                error
             }
         };
         // Sin Enhanced Broadcasting, Twitch emite como cualquier otro destino:
@@ -218,13 +225,8 @@ impl Engine {
         } else {
             let plan = fallback_plan(dest, config);
             log::info!("{}: codificador propio de {} kbps (el lienzo supera su máximo o va en HEVC)", dest.name, plan.total_kbps());
-            let mut guard = self.inner.session.lock();
-            self.build_enhanced(&mut guard, dest, config, &plan).or_else(|e| {
-                if guard.as_ref().is_some_and(Session::is_empty) {
-                    self.inner.mixer.stop_encoding();
-                    *guard = None;
-                }
-                drop(guard);
+            self.build_enhanced(dest, config, &plan).or_else(|e| {
+                self.end_idle_pipelines();
                 log::warn!("{}: {e:#}; se usa el codificador del lienzo", dest.name);
                 self.add_regular_destination(dest, config)
             })
@@ -240,15 +242,15 @@ impl Engine {
 
     fn build_enhanced(
         &self,
-        guard: &mut Option<Session>,
         dest: &Destination,
         config: &Config,
         plan: &Plan,
     ) -> Result<()> {
-        let session = self.ensure_session(guard, config)?;
-        let fps = self.inner.video.lock().fps.max(1);
+        let _init = self.inner.pipeline_init.lock();
+        let fps = config.video.fps.max(1);
         let out = &config.output;
         let first = plan.tracks.first().context("Twitch no ha devuelto calidades")?;
+        let first_div = first.divisor.max(1);
         let hub = Arc::new(Hub {
             interleaver: Some(Mutex::new(Interleaver::new(plan.tracks.len()))),
             ..Hub::default()
@@ -256,18 +258,23 @@ impl Engine {
         hub.push(&flv::metadata_packet(&StreamInfo {
             width: first.width,
             height: first.height,
-            fps: fps / first.divisor,
+            fps: (fps / first_div).max(1),
             video_kbps: first.kbps,
             audio_kbps: out.audio_bitrate_kbps,
             hevc: first.kind.is_hevc(),
         }));
         let mut tracks = Vec::with_capacity(plan.tracks.len());
         let mut sizes: [Option<(u32, u32)>; 2] = [None, None];
+        // Todas las calidades ponen sus keyframes en los mismos frames.
+        let keyframes = KeyframeClock::new();
+        // Los codificadores se abren y precalientan fuera de `session.lock()`
+        // para no bloquear `Engine::stats()` en la interfaz.
         for (track, t) in plan.tracks.iter().enumerate() {
+            let divisor = t.divisor.max(1);
             let cfg = VideoEncoderConfig {
                 width: t.width,
                 height: t.height,
-                fps: fps / t.divisor,
+                fps: (fps / divisor).max(1),
                 bitrate_kbps: t.kbps,
                 keyframe_sec: t.keyint_sec,
                 kind: t.kind,
@@ -277,11 +284,12 @@ impl Engine {
                 quality: None,
             };
             let sink_hub = hub.clone();
-            let encoder = VideoEncoder::new_track(
+            let encoder = VideoEncoder::new_in_group(
                 &cfg,
                 track as u8,
                 config.canvas_size(t.canvas),
                 Box::new(move |pkt| sink_hub.push(&pkt)),
+                keyframes.clone(),
             )
             .with_context(|| format!("No se pudo crear el codificador de {}×{}", t.width, t.height))?;
             sizes[ix(t.canvas)] = Some(match t.canvas {
@@ -295,8 +303,16 @@ impl Engine {
                 width: t.width,
                 height: t.height,
                 kbps: t.kbps,
-                divisor: t.divisor,
+                divisor,
             });
+        }
+        let mut vertical_changed = false;
+        if let Some(vsize) = sizes[ix(Canvas::Vertical)] {
+            let mut v = self.inner.vertical.lock();
+            if *v != Some(vsize) {
+                *v = Some(vsize);
+                vertical_changed = true;
+            }
         }
         let target = Destination { server: plan.server.clone(), key: plan.key.clone(), ..dest.clone() };
         let options = BroadcastOptions {
@@ -305,20 +321,27 @@ impl Engine {
             auto_reconnect: out.auto_reconnect,
             // Unos 35 s de reintentos; después se pide otra configuración a
             // Twitch (su autorización puede haber caducado) y se empieza de nuevo.
-            max_reconnect_attempts: out.max_reconnect_attempts.min(6),
+            max_reconnect_attempts: Some(out.max_reconnect_attempts.min(6)),
             video_tracks: tracks.len(),
         };
+        let mut guard = self.inner.session.lock();
+        let session = self.ensure_session(&mut guard, config)?;
+        session.audio.add(&hub);
         let headers = hub.headers.lock().clone();
         let broadcaster = Broadcaster::start(
             self.inner.output_workers.clone(), &[target], options, headers, keyframe_requester(&tracks),
         );
         *hub.broadcaster.write() = Some(broadcaster);
-        session.audio.add(&hub);
+        hub.sync_headers();
         let governor = out.dynamic_bitrate.then(|| Mutex::new(Governor::new(plan.total_kbps(), tracks.len())));
         session.enhanced = Some(Enhanced {
             dest_id: dest.id, dest: dest.clone(), config: config.clone(), tracks, hub, canvases: sizes, governor,
         });
         self.inner.publish_encoders(Some(session));
+        drop(guard);
+        if vertical_changed {
+            self.inner.sync_captures();
+        }
         self.inner.scene_version.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -346,6 +369,9 @@ impl Engine {
             }
             let revived = (e.dest.clone(), e.config.clone());
             session.stop_enhanced();
+            // Si no, el compositor seguiría codificando con las calidades
+            // retiradas (su salida ya no va a ninguna parte).
+            self.inner.publish_encoders(Some(session));
             revived
         };
         log::warn!("{}: la conexión no se recuperó; se vuelve a pedir la configuración a Twitch", dest.name);
@@ -354,6 +380,7 @@ impl Engine {
 
     /// Quita Twitch con Enhanced Broadcasting si es `id`. `true` si lo era.
     pub(super) fn remove_enhanced(&self, id: u64) -> bool {
+        let _install = self.inner.enhanced.installing.lock();
         if self.inner.enhanced.cancel(id) {
             return true;
         }
@@ -363,6 +390,7 @@ impl Engine {
             return false;
         }
         session.stop_enhanced();
+        self.inner.publish_encoders(Some(session));
         *self.inner.enhanced.state.lock() = None;
         true
     }
@@ -457,13 +485,13 @@ pub(super) fn adapt_enhanced(session: &Session, now: Instant) {
 }
 
 /// Al conectar se piden todas las pistas; al recuperar una pérdida, sólo la afectada.
-fn keyframe_requester(tracks: &[Track]) -> Arc<dyn Fn(Option<u8>) + Send + Sync> {
+/// Cualquier petición va a todas las calidades: Twitch cambia de calidad en
+/// los keyframes y deben caer en el mismo frame en todas (ver `FrameTick`).
+fn keyframe_requester(tracks: &[Track]) -> KeyframeRequester {
     let encoders: Vec<_> = tracks.iter().map(|t| Arc::downgrade(&t.encoder)).collect();
-    Arc::new(move |track| {
-        for (i, encoder) in encoders.iter().enumerate() {
-            if track.is_none_or(|id| i == id as usize) && let Some(encoder) = encoder.upgrade() {
-                encoder.request_keyframe();
-            }
+    Arc::new(move |_track, need| {
+        for encoder in encoders.iter().filter_map(std::sync::Weak::upgrade) {
+            encoder.request(need);
         }
     })
 }
@@ -628,7 +656,8 @@ pub(super) mod tests {
             key: "live_test?clientConfigId=abc".into(),
             tracks: vec![
                 track(1920, 1080, EncoderKind::H264Hardware, 6000),
-                track(640, 360, EncoderKind::H264Hardware, 800),
+                // A la mitad de fps: sus keyframes deben coincidir con los de las demás.
+                TrackPlan { divisor: 2, ..track(640, 360, EncoderKind::H264Hardware, 800) },
                 track(1080, 1920, EncoderKind::HevcHardware, 3000),
             ],
             warning: None,
@@ -725,6 +754,23 @@ pub(super) mod tests {
                 break;
             }
         }
+        assert!(keys.iter().all(|k| *k == keys[0]), "el keyframe pedido cae en el mismo frame en todas: {keys:?}");
+
+        // Los GOP siguientes (1 s) también empiezan en el mismo frame en todas las calidades.
+        let mut gops: [Vec<u32>; 3] = Default::default();
+        let deadline = Instant::now() + Duration::from_millis(2600);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Ok(msg) = rx.recv_timeout(remaining) else { break };
+            if msg.type_id == 9 {
+                let (track, header, key, _) = parse_video(&msg.payload);
+                if key && !header && Some(msg.timestamp) > keys[0] {
+                    gops[track as usize].push(msg.timestamp);
+                }
+            }
+        }
+        let common = gops.iter().map(Vec::len).min().unwrap();
+        assert!(common >= 2, "{gops:?}");
+        assert!(gops.iter().all(|g| g[..common] == gops[0][..common]), "{gops:?}");
 
         let stats = engine.stats();
         let twitch: Vec<_> = stats.dests.iter().filter(|d| d.id == dest.id).collect();
@@ -743,6 +789,7 @@ pub(super) mod tests {
     #[test]
     fn stalled_receiver_recovers_the_affected_track() {
         use crate::engine::output::{Headers, OutputWorkers};
+        use crate::engine::video_encoder::KeyframeNeed;
 
         let (resume, pause) = mpsc::channel();
         let (port, received) = fake_server_with_pause(Some(pause));
@@ -753,11 +800,11 @@ pub(super) mod tests {
         let workers = OutputWorkers::default();
         let broadcaster = Broadcaster::start(
             workers.clone(), &[dest],
-            BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: 0, video_tracks: 1 },
-            Headers::default(), Arc::new(move |track| { let _ = request.send(track); }),
+            BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+            Headers::default(), Arc::new(move |track, need| { let _ = request.send((track, need)); }),
         );
         let timeout = Duration::from_secs(5);
-        assert_eq!(requested.recv_timeout(timeout).unwrap(), None);
+        assert_eq!(requested.recv_timeout(timeout).unwrap(), (None, KeyframeNeed::Now));
         let packet = |keyframe, timestamp| {
             flv::video_frame_track(64 * 1024, keyframe, timestamp, 0, false, 1, |dst| {
                 dst.resize(dst.len() + 64 * 1024, 1);
@@ -769,7 +816,7 @@ pub(super) mod tests {
         for _ in 0..8192 { broadcaster.push(&delta); }
         assert!(broadcaster.queue_samples()[0].overflows > 0);
         resume.send(()).unwrap();
-        assert_eq!(requested.recv_timeout(timeout).unwrap(), Some(1));
+        assert_eq!(requested.recv_timeout(timeout).unwrap(), (Some(1), KeyframeNeed::Recovery));
         broadcaster.push(&packet(true, 200));
         broadcaster.push(&packet(false, 201));
         let deadline = Instant::now() + timeout;

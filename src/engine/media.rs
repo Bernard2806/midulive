@@ -19,6 +19,8 @@ const AUDIO_LEAD: Duration = Duration::from_millis(110);
 const AUDIO_REFILL: Duration = Duration::from_millis(80);
 /// Espera máxima entre vueltas del bucle (para atender a la cancelación).
 const MAX_WAIT: Duration = Duration::from_millis(20);
+/// Más que esto (unos 115 días) sólo lo declara un archivo dañado.
+const MAX_DURATION_SECS: f64 = 1.0e7;
 const CHANNELS: usize = 2;
 
 /// Ajustes que cambian sin reiniciar la reproducción.
@@ -79,13 +81,34 @@ enum PassEnd {
 }
 
 fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &AtomicBool, active: &AtomicBool, fps: u32) {
-    if path.is_empty() || !std::path::Path::new(path).is_file() {
-        log::warn!("Vídeo no encontrado: {path}");
+    if path.is_empty() {
         return;
+    }
+    // Un disco externo que aún no se ha montado (o iCloud descargando el
+    // archivo) no deja la fuente vacía para siempre: se espera a que aparezca.
+    let mut warned = false;
+    while !std::path::Path::new(path).is_file() {
+        if !warned {
+            warned = true;
+            log::warn!("Vídeo no encontrado: {path}; se esperará a que aparezca");
+        }
+        for _ in 0..20 {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     let asset = Asset::open(path);
     let duration = asset.duration_secs();
-    let duration = Duration::from_secs_f64(if duration.is_finite() && duration > 0.0 { duration } else { 0.0 });
+    // Una duración absurda (archivo dañado) desbordaría `origin + duration`: se
+    // trata como desconocida.
+    let known = duration.is_finite() && duration > 0.0 && duration < MAX_DURATION_SECS;
+    let duration = Duration::from_secs_f64(if known { duration } else { 0.0 });
+    // Con duración desconocida no se puede retomar a mitad: siempre con imagen,
+    // y la pasada no se corta aunque nadie use los frames.
+    let always = AtomicBool::new(true);
+    let active = if duration.is_zero() { &always } else { active };
     let has_audio = asset.has_audio();
     let mut origin = super::sys::video_ticks(Instant::now(), fps).2;
     let mut failures = 0;
@@ -98,8 +121,7 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
             std::thread::sleep((ahead - VIDEO_LEAD).min(MAX_WAIT));
             continue;
         }
-        // Con duración desconocida no se puede retomar a mitad: siempre con imagen.
-        let with_video = duration.is_zero() || active.load(Ordering::Relaxed);
+        let with_video = active.load(Ordering::Relaxed);
         let (start, audio_from) = resume.take().unwrap_or_default();
         let end = if !start.is_zero() && start >= duration {
             PassEnd::Finished { produced: true }
@@ -196,10 +218,11 @@ fn open(asset: &Asset, start: Duration, with_video: bool) -> Option<Pass> {
     }
 }
 
-/// Segundos de presentación de una muestra (0 si no lo trae).
+/// Segundos de presentación de una muestra (0 si no lo trae o está dañado).
 fn pts(sample: &CMSampleBuffer) -> Duration {
     let secs = seconds(sample.pts());
-    Duration::from_secs_f64(if secs.is_finite() && secs > 0.0 { secs } else { 0.0 })
+    let valid = secs.is_finite() && (0.0..MAX_DURATION_SECS).contains(&secs);
+    Duration::from_secs_f64(if valid { secs } else { 0.0 })
 }
 
 /// PCM float32 intercalado de una muestra de audio, en `data` (se reutiliza
@@ -248,8 +271,8 @@ fn run_pass(
                             audio_at = pts(&sample);
                             let keep_from = elapsed.saturating_sub(Duration::from_secs_f64(BLOCK_FRAMES as f64 * frame_secs))
                                 .max(audio_from);
-                            let length = sample.sample_count() as f64 * frame_secs;
-                            if audio_at + Duration::from_secs_f64(length) <= keep_from {
+                            let length = (sample.sample_count() as f64 * frame_secs).min(MAX_DURATION_SECS);
+                            if audio_at.saturating_add(Duration::from_secs_f64(length)) <= keep_from {
                                 continue;
                             }
                             pcm_into(&sample, &mut audio);
@@ -275,9 +298,9 @@ fn run_pass(
                 if take == 0 {
                     break;
                 }
-                control.audio.push_interleaved(&audio[audio_pos..audio_pos + take], CHANNELS, Some(origin + audio_at));
+                control.audio.push_interleaved(&audio[audio_pos..audio_pos + take], CHANNELS, origin.checked_add(audio_at));
                 audio_pos += take;
-                audio_at += Duration::from_secs_f64((take / CHANNELS) as f64 * frame_secs);
+                audio_at = audio_at.saturating_add(Duration::from_secs_f64((take / CHANNELS) as f64 * frame_secs));
                 produced = true;
             }
             // Si el lector se atasca, sirve primero el PCM y salta imágenes ya
@@ -293,8 +316,9 @@ fn run_pass(
                 next_frame = pass.next_video();
                 if next_frame.as_ref().is_none_or(|next| pts(next) > origin.elapsed())
                     && let Some(image) = sample.image()
+                    && let Some(when) = origin.checked_add(time)
                 {
-                    slot.schedule(origin + time, image);
+                    slot.schedule(when, image);
                     produced = true;
                 }
                 if Instant::now() >= video_budget {

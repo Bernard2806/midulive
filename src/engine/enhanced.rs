@@ -88,15 +88,18 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
 fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
     let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
-    let free = sysctl_u64("vm.page_free_count").unwrap_or(0) * sysctl_u64("hw.pagesize").unwrap_or(16384);
-    let info = objc2_foundation::NSProcessInfo::processInfo();
-    let version = info.operatingSystemVersion();
-    let release = match version.majorVersion {
-        14 => "Sonoma",
-        15 => "Sequoia",
-        26 => "Tahoe",
-        _ => "unknown",
-    };
+    let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
+    let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
+        let info = objc2_foundation::NSProcessInfo::processInfo();
+        let version = info.operatingSystemVersion();
+        let release = match version.majorVersion {
+            14 => "Sonoma",
+            15 => "Sequoia",
+            26 => "Tahoe",
+            _ => "unknown",
+        };
+        (info.operatingSystemVersionString().to_string(), release)
+    });
     json!({
         "service": "IVS",
         "schema_version": "2025-01-25",
@@ -116,7 +119,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
             "memory": { "total": total, "free": free },
             "gaming_features": null,
             "system": {
-                "version": info.operatingSystemVersionString().to_string(),
+                "version": os_version_string,
                 "name": "macOS",
                 "build": 0,
                 "release": release,
@@ -340,6 +343,7 @@ const MAX_WAIT: Duration = Duration::from_millis(250);
 /// Media Engine muy cargado): unos cientos de ms más de latencia en Twitch
 /// son mejor que una calidad congelada pidiendo keyframes que también llegan tarde.
 const MAX_WAIT_CAP: Duration = Duration::from_secs(1);
+const WAIT_DECAY_AFTER: Duration = Duration::from_secs(60);
 
 /// Ordena por tiempo los paquetes de varias pistas, que cada codificador
 /// entrega en su propio hilo (OBS también los intercala antes de enviarlos).
@@ -348,13 +352,20 @@ const MAX_WAIT_CAP: Duration = Duration::from_secs(1);
 pub struct Interleaver {
     queues: Vec<VecDeque<(Instant, MediaPacket)>>,
     last_media: Option<u32>,
-    /// Espera actual a una pista atrasada (crece si alguna llega tarde).
+    /// Espera actual a una pista atrasada (crece si alguna llega tarde y vuelve
+    /// poco a poco a `MAX_WAIT` cuando lleva un minuto estable).
     wait: Duration,
+    last_late: Option<Instant>,
 }
 
 impl Interleaver {
     pub fn new(tracks: usize) -> Self {
-        Self { queues: (0..=tracks.max(1)).map(|_| VecDeque::new()).collect(), last_media: None, wait: MAX_WAIT }
+        Self {
+            queues: (0..=tracks.max(1)).map(|_| VecDeque::new()).collect(),
+            last_media: None,
+            wait: MAX_WAIT,
+            last_late: None,
+        }
     }
 
     /// Añade un paquete y devuelve los que ya pueden salir, en orden.
@@ -369,12 +380,27 @@ impl Interleaver {
     /// (sin reservar una lista por paquete).
     pub fn push_with(&mut self, pkt: MediaPacket, now: Instant, mut late_video: impl FnMut(u8), mut emit: impl FnMut(MediaPacket)) {
         let audio = self.queues.len() - 1;
-        let track = if pkt.kind == super::flv::PacketKind::Audio { audio } else { pkt.track as usize };
-        debug_assert!(track < self.queues.len());
+        let track = if pkt.kind == super::flv::PacketKind::Audio {
+            audio
+        } else {
+            let t = pkt.track as usize;
+            if t >= audio {
+                return;
+            }
+            t
+        };
+        if self.wait > MAX_WAIT && self.last_late.is_some_and(|t| now.saturating_duration_since(t) >= WAIT_DECAY_AFTER) {
+            self.wait = (self.wait / 2).max(MAX_WAIT);
+            self.last_late = (self.wait > MAX_WAIT).then_some(now);
+        }
         self.queues[track].push_back((now, pkt));
         loop {
             let all = self.queues.iter().all(|q| !q.is_empty());
-            let stale = self.queues.iter().filter_map(|q| q.front()).any(|(t, _)| now.duration_since(*t) >= self.wait);
+            let stale = self
+                .queues
+                .iter()
+                .filter_map(|q| q.front())
+                .any(|(t, _)| now.saturating_duration_since(*t) >= self.wait);
             if !all && !stale {
                 break;
             }
@@ -382,18 +408,19 @@ impl Interleaver {
                 .queues
                 .iter()
                 .enumerate()
-                .filter_map(|(i, q)| q.front().map(|(_, p)| (p.ts_ms, i)))
-                .min_by(|(a, i), (b, j)| ((*a).wrapping_sub(*b) as i32).cmp(&0).then(i.cmp(j)))
-                .map(|(_, i)| i)
+                .filter_map(|(i, q)| q.front().map(|(_, p)| (p.ts_ms, !p.header, i)))
+                .min_by(|(a, ha, i), (b, hb, j)| ((*a).wrapping_sub(*b) as i32).cmp(&0).then(ha.cmp(hb)).then(i.cmp(j)))
+                .map(|(_, _, i)| i)
             else {
                 break;
             };
-            let pkt = self.queues[next].pop_front().expect("cola con paquete").1;
+            let Some((_, pkt)) = self.queues[next].pop_front() else { break };
             if !pkt.header {
                 if self.last_media.is_some_and(|last| (pkt.ts_ms.wrapping_sub(last) as i32) < 0) {
                     // Tras el tiempo máximo de espera, esta muestra pertenece al pasado.
                     if pkt.kind == super::flv::PacketKind::Video {
                         late_video(pkt.track);
+                        self.last_late = Some(now);
                         if self.wait < MAX_WAIT_CAP {
                             self.wait = (self.wait * 2).min(MAX_WAIT_CAP);
                             log::warn!("Twitch: la pista {} llega tarde; se espera hasta {} ms", pkt.track, self.wait.as_millis());

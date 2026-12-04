@@ -5,6 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_save_seq() -> u64 {
+    NEXT_SAVE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 pub fn new_id() -> u64 {
     let seed = NEXT_ID.load(Ordering::Relaxed);
@@ -493,6 +498,8 @@ pub struct OutputSettings {
     pub record_codec: RecordCodec,
     /// Reintentar la conexión automáticamente si un destino se cae.
     pub auto_reconnect: bool,
+    /// Reintentos de la conexión de Twitch Enhanced antes de pedir a Twitch
+    /// otra configuración. Los demás destinos reintentan mientras dure el directo.
     pub max_reconnect_attempts: u32,
     /// Baja el bitrate de vídeo mientras algún destino está saturado y lo
     /// recupera poco a poco cuando la red se normaliza.
@@ -534,6 +541,9 @@ pub struct AudioSettings {
     pub mic_device: Option<String>,
     pub mic_volume: f32,
     pub mic_muted: bool,
+    /// Filtro de graves y compresor en el micrófono (evitan los golpes de aire
+    /// y que la voz sature al acercarse o subir el tono).
+    pub voice_processing: bool,
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
@@ -546,6 +556,7 @@ impl Default for AudioSettings {
             mic_device: None,
             mic_volume: 1.0,
             mic_muted: false,
+            voice_processing: true,
             // Desactivado de serie: requiere el permiso de grabación de pantalla y
             // es mejor pedirlo cuando el usuario lo activa, no al primer arranque.
             system_enabled: false,
@@ -727,7 +738,7 @@ impl Default for Countdown {
 impl Countdown {
     pub fn remaining_ms(&self, now: u64) -> u64 {
         match self.state {
-            CountdownState::Stopped => self.duration_secs * 1000,
+            CountdownState::Stopped => self.duration_secs.saturating_mul(1000),
             CountdownState::Running { ends_at_ms } => ends_at_ms.saturating_sub(now),
             CountdownState::Paused { remaining_ms } => remaining_ms,
         }
@@ -751,9 +762,9 @@ impl Countdown {
         let remaining = match self.state {
             CountdownState::Running { .. } if self.is_running(now) => return,
             CountdownState::Paused { remaining_ms } if remaining_ms > 0 => remaining_ms,
-            _ => self.duration_secs * 1000,
+            _ => self.duration_secs.saturating_mul(1000),
         };
-        self.state = CountdownState::Running { ends_at_ms: now + remaining };
+        self.state = CountdownState::Running { ends_at_ms: now.saturating_add(remaining) };
     }
 
     pub fn pause(&mut self, now: u64) {
@@ -975,9 +986,16 @@ pub struct ChatOverlayStyle {
     pub size: f32,
 }
 
+impl ChatOverlayStyle {
+    const SIZE: f32 = 40.0;
+    /// Tamaño por defecto anterior. No se puede cambiar desde la interfaz, así
+    /// que una fuente guardada con él se pasa al actual.
+    const OLD_SIZE: f32 = 34.0;
+}
+
 impl Default for ChatOverlayStyle {
     fn default() -> Self {
-        Self { size: 34.0 }
+        Self { size: ChatOverlayStyle::SIZE }
     }
 }
 
@@ -1056,6 +1074,27 @@ pub struct Source {
 
 fn one() -> f32 {
     1.0
+}
+
+/// Caja por defecto del mensaje del chat en un lienzo de `cw`×`ch`. En
+/// horizontal, la mitad del ancho abajo a la izquierda (el mensaje crece hacia
+/// arriba desde el borde inferior); en vertical, centrada (y el compositor
+/// centra en ella la tarjeta).
+fn chat_rect(cw: f32, ch: f32) -> Rect {
+    if ch > cw {
+        let (w, h) = ((cw * 0.9).round(), (ch * 0.4).round());
+        (((cw - w) / 2.0).round(), ((ch - h) / 2.0).round(), w, h)
+    } else {
+        let (w, h) = ((cw * 0.5).round(), (ch * 0.42).round());
+        ((cw * 0.03).round(), (ch - h - ch * 0.06).round(), w, h)
+    }
+}
+
+/// La caja que se le daba antes en cualquier lienzo: un tercio del ancho, abajo
+/// a la izquierda.
+fn old_chat_rect(cw: f32, ch: f32) -> Rect {
+    let (w, h) = ((cw * 0.34).round(), (ch * 0.42).round());
+    ((cw * 0.03).round(), (ch - h - ch * 0.06).round(), w, h)
 }
 
 fn yes() -> bool {
@@ -1237,11 +1276,7 @@ impl Source {
                 let (w, h) = ((chars as f32 * style.size * 0.62).max(64.0) + pad, style.size * 1.25 + pad);
                 (((cw - w) / 2.0).round(), ((ch - h) / 2.0).round(), w.round(), h.round())
             }
-            // Abajo a la izquierda: el mensaje crece hacia arriba desde el borde inferior.
-            SourceKind::Chat(_) => {
-                let (w, h) = ((cw * 0.34).round(), (ch * 0.42).round());
-                ((cw * 0.03).round(), (ch - h - ch * 0.06).round(), w, h)
-            }
+            SourceKind::Chat(_) => chat_rect(cw, ch),
             _ => (0.0, 0.0, cw, ch),
         };
         Self {
@@ -1407,21 +1442,47 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let mut cfg: Config = std::fs::read(Self::path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let path = Self::path();
+        let mut cfg: Config = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    // Se arranca con la configuración por defecto, pero el primer
+                    // guardado sobrescribiría escenas, destinos y claves: se aparta
+                    // antes una copia del archivo que no se pudo leer.
+                    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                    let backup = path.with_extension(format!("json.unreadable-{stamp}"));
+                    match std::fs::copy(&path, &backup) {
+                        Ok(_) => log::error!("No se pudo leer {} ({e}); copia en {}", path.display(), backup.display()),
+                        Err(copy) => log::error!("No se pudo leer {} ({e}) ni copiarlo: {copy}", path.display()),
+                    }
+                    Config::default()
+                }
+            },
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::error!("No se pudo abrir {}: {e}", path.display());
+                }
+                Config::default()
+            }
+        };
         cfg.normalize();
         cfg
     }
 
-    /// Garantiza invariantes: al menos una escena y una escena activa válida.
+    /// Garantiza invariantes: al menos una escena, valores finitos y una escena activa válida.
     pub fn normalize(&mut self) {
+        fn finite_clamp(v: f32, default: f32, min: f32, max: f32) -> f32 {
+            if v.is_finite() { v.clamp(min, max) } else { default }
+        }
+        fn sanitize_crop(crop: &mut Crop) {
+            crop.left = finite_clamp(crop.left, 0.0, 0.0, 32768.0);
+            crop.top = finite_clamp(crop.top, 0.0, 0.0, 32768.0);
+            crop.right = finite_clamp(crop.right, 0.0, 0.0, 32768.0);
+            crop.bottom = finite_clamp(crop.bottom, 0.0, 0.0, 32768.0);
+        }
         if self.scenes.is_empty() {
             self.scenes.push(Scene::new("Escena"));
-        }
-        if !self.scenes.iter().any(|s| s.id == self.active_scene) {
-            self.active_scene = self.scenes[0].id;
         }
         self.video.fps = self.video.fps.clamp(1, 120);
         self.video.width = self.video.width.clamp(160, 7680) & !1;
@@ -1429,9 +1490,24 @@ impl Config {
         self.vertical.width = self.vertical.width.clamp(160, 4320) & !1;
         self.vertical.height = self.vertical.height.clamp(160, 7680) & !1;
         self.vertical.bitrate_kbps = self.vertical.bitrate_kbps.clamp(200, 100_000);
-        self.ensure_vertical_layouts();
-        // Evita colisiones de ids con los ya guardados.
-        let max_id = self
+        self.output.video_bitrate_kbps = self.output.video_bitrate_kbps.clamp(200, 150_000);
+        self.output.keyframe_interval_sec = self.output.keyframe_interval_sec.clamp(1, 30);
+        if !AUDIO_BITRATES.contains(&self.output.audio_bitrate_kbps) {
+            self.output.audio_bitrate_kbps = 160;
+        }
+        self.audio.mic_volume = finite_clamp(self.audio.mic_volume, 1.0, 0.0, 2.0);
+        self.audio.system_volume = finite_clamp(self.audio.system_volume, 1.0, 0.0, 2.0);
+        self.ui.dock_height = if self.ui.dock_height.is_finite() && self.ui.dock_height > 0.0 {
+            self.ui.dock_height.clamp(100.0, 2000.0)
+        } else {
+            0.0
+        };
+        for col in &mut self.ui.dock_columns {
+            *col = finite_clamp(*col, 220.0, 80.0, 2000.0);
+        }
+
+        // Asegura que NEXT_ID supera cualquier id cargado antes de reparar duplicados.
+        let initial_max = self
             .scenes
             .iter()
             .flat_map(|s| std::iter::once(s.id).chain(s.sources.iter().map(|x| x.id)))
@@ -1439,28 +1515,103 @@ impl Config {
             .max()
             .unwrap_or(0);
         new_id();
-        NEXT_ID.fetch_max(max_id + 1, Ordering::Relaxed);
+        NEXT_ID.fetch_max(initial_max.saturating_add(1), Ordering::Relaxed);
+
+        let mut seen_ids = std::collections::HashSet::new();
+        for dest in &mut self.destinations {
+            if dest.id == 0 || !seen_ids.insert(dest.id) {
+                dest.id = new_id();
+                seen_ids.insert(dest.id);
+            }
+        }
+        for scene in &mut self.scenes {
+            if scene.id == 0 || !seen_ids.insert(scene.id) {
+                scene.id = new_id();
+                seen_ids.insert(scene.id);
+            }
+            for source in &mut scene.sources {
+                if source.id == 0 || !seen_ids.insert(source.id) {
+                    source.id = new_id();
+                    seen_ids.insert(source.id);
+                }
+                source.x = finite_clamp(source.x, 0.0, -32768.0, 32768.0);
+                source.y = finite_clamp(source.y, 0.0, -32768.0, 32768.0);
+                source.w = finite_clamp(source.w, 64.0, 1.0, 32768.0);
+                source.h = finite_clamp(source.h, 64.0, 1.0, 32768.0);
+                source.opacity = finite_clamp(source.opacity, 1.0, 0.0, 1.0);
+                sanitize_crop(&mut source.crop);
+                if let Some(v) = &mut source.vertical {
+                    v.x = finite_clamp(v.x, 0.0, -32768.0, 32768.0);
+                    v.y = finite_clamp(v.y, 0.0, -32768.0, 32768.0);
+                    v.w = finite_clamp(v.w, 64.0, 1.0, 32768.0);
+                    v.h = finite_clamp(v.h, 64.0, 1.0, 32768.0);
+                    sanitize_crop(&mut v.crop);
+                }
+                source.effects.radius = finite_clamp(source.effects.radius, 32.0, 0.0, 8192.0);
+                source.effects.border_width = finite_clamp(source.effects.border_width, 0.0, 0.0, 512.0);
+                match &mut source.kind {
+                    SourceKind::Text { size, .. } => *size = finite_clamp(*size, 48.0, 4.0, 2000.0),
+                    SourceKind::Chat(style) => style.size = finite_clamp(style.size, ChatOverlayStyle::SIZE, 8.0, 500.0),
+                    SourceKind::Browser(b) => {
+                        b.width = b.width.clamp(1, 8192);
+                        b.height = b.height.clamp(1, 8192);
+                        b.fps = b.fps.clamp(1, 60);
+                    }
+                    SourceKind::Countdown(c) => {
+                        c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);
+                        c.style.size = finite_clamp(c.style.size, 120.0, 8.0, 2000.0);
+                        c.style.bg_opacity = finite_clamp(c.style.bg_opacity, 0.6, 0.0, 1.0);
+                        c.style.bg_radius = finite_clamp(c.style.bg_radius, 28.0, 0.0, 2000.0);
+                        c.style.bg_padding = finite_clamp(c.style.bg_padding, 36.0, 0.0, 1000.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !self.scenes.iter().any(|s| s.id == self.active_scene) {
+            self.active_scene = self.scenes[0].id;
+        }
+        self.ensure_vertical_layouts();
+        self.update_chat_defaults();
     }
 
     /// Guarda de forma atómica y con permisos 0600 (contiene claves de emisión).
     pub fn save(&self) -> std::io::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
+        self.save_seq(next_save_seq())
+    }
+
+    /// Guarda sólo si ningún estado posterior (`seq` mayor) se ha guardado ya en la misma ruta.
+    pub fn save_seq(&self, seq: u64) -> std::io::Result<()> {
         use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Un guardado de fondo y el de salir pueden coincidir: con el mismo
+        // temporal, uno truncaría el que el otro está a punto de renombrar, o un
+        // clon antiguo en segundo plano pisaría uno más reciente.
+        static SAVING: std::sync::LazyLock<parking_lot::Mutex<std::collections::BTreeMap<PathBuf, u64>>> =
+            std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::BTreeMap::new()));
+        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         let path = Self::path();
+        let mut latest = SAVING.lock();
+        if latest.get(&path).is_some_and(|&done| seq < done) {
+            return Ok(());
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .open(&tmp)?;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         file.write_all(&data)?;
         file.sync_all()?;
-        std::fs::rename(tmp, path)
+        std::fs::rename(&tmp, &path)?;
+        latest.insert(path, seq);
+        Ok(())
     }
 
     pub fn active_scene(&self) -> &Scene {
@@ -1515,6 +1666,34 @@ impl Config {
 
     /// Con el lienzo vertical activo, da a cada fuente sin disposición vertical
     /// la del lienzo principal encajada en el vertical.
+    /// Las fuentes del chat que siguen con el tamaño de letra y las cajas por
+    /// defecto anteriores pasan a las actuales (ninguna de las dos cosas se
+    /// distingue de una elección del usuario salvo por coincidir exactamente).
+    fn update_chat_defaults(&mut self) {
+        let sizes = Canvas::ALL.map(|canvas| {
+            let (w, h) = self.canvas_size(canvas);
+            (w as f32, h as f32)
+        });
+        for source in self.scenes.iter_mut().flat_map(|scene| scene.sources.iter_mut()) {
+            let SourceKind::Chat(style) = &mut source.kind else { continue };
+            if style.size == ChatOverlayStyle::OLD_SIZE {
+                style.size = ChatOverlayStyle::SIZE;
+            }
+            for (canvas, (cw, ch)) in Canvas::ALL.into_iter().zip(sizes) {
+                let layout = match canvas {
+                    Canvas::Main => source.layout(canvas),
+                    Canvas::Vertical => match source.vertical {
+                        Some(layout) => layout,
+                        None => continue,
+                    },
+                };
+                if (layout.x, layout.y, layout.w, layout.h) == old_chat_rect(cw, ch) {
+                    source.set_geometry(canvas, chat_rect(cw, ch), layout.crop);
+                }
+            }
+        }
+    }
+
     pub fn ensure_vertical_layouts(&mut self) {
         if !self.vertical.enabled {
             return;
@@ -1559,6 +1738,35 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn chat_sources_with_the_old_defaults_take_the_new_ones() {
+        let mut cfg = Config::default();
+        cfg.vertical.enabled = true;
+        let (main, vertical) = ((1920.0, 1080.0), (1080.0, 1920.0));
+        let old = |source: &mut Source| {
+            source.kind = SourceKind::Chat(ChatOverlayStyle { size: 34.0 });
+            source.set_geometry(Canvas::Main, old_chat_rect(main.0, main.1), Crop::default());
+            source.set_geometry(Canvas::Vertical, old_chat_rect(vertical.0, vertical.1), Crop::default());
+        };
+        let mut untouched = cfg.new_source("Chat", SourceKind::Chat(Default::default()));
+        old(&mut untouched);
+        let mut moved = untouched.clone();
+        moved.x += 10.0;
+        cfg.scenes[0].sources = vec![untouched, moved];
+        cfg.normalize();
+        let [default, custom] = &cfg.scenes[0].sources[..] else { panic!() };
+        let rect = |l: Layout| (l.x, l.y, l.w, l.h);
+        assert_eq!(rect(default.layout(Canvas::Main)), chat_rect(main.0, main.1));
+        assert_eq!(rect(default.layout(Canvas::Vertical)), chat_rect(vertical.0, vertical.1));
+        assert_eq!(default.layout(Canvas::Main).w, 960.0, "la mitad del ancho");
+        let v = default.layout(Canvas::Vertical);
+        assert_eq!((v.x + v.w / 2.0, v.y + v.h / 2.0), (540.0, 960.0), "centrada en vertical");
+        // Movida a mano en horizontal: se respeta; en vertical seguía por defecto.
+        assert_eq!(custom.x, old_chat_rect(main.0, main.1).0 + 10.0);
+        assert_eq!(rect(custom.layout(Canvas::Vertical)), chat_rect(vertical.0, vertical.1));
+        assert!(cfg.scenes[0].sources.iter().all(|s| s.kind == SourceKind::Chat(ChatOverlayStyle::default())));
+    }
+
     const FULL_HD: (f32, f32) = (1920.0, 1080.0);
 
     #[test]
@@ -1567,6 +1775,26 @@ mod tests {
         assert_eq!(kind, SourceKind::Video { path: "/clip.mp4".into(), looping: true, muted: false });
         assert_eq!(kind.type_label(), "Vídeo");
         assert!(kind.supports_crop());
+    }
+
+    #[test]
+    fn unreadable_config_is_kept_aside_before_defaults_overwrite_it() {
+        let dir = tempfile::tempdir().unwrap();
+        use_test_dir(dir.path().to_path_buf());
+        let path = Config::path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // P. ej. un campo que cambió de tipo entre versiones.
+        let broken = br#"{"destinations":[{"id":1,"platform":"Desconocida"}]}"#;
+        std::fs::write(&path, broken).unwrap();
+        let config = Config::load();
+        assert_eq!(config.scenes.len(), 1, "arranca con la configuración por defecto");
+        config.save().unwrap();
+        let backups: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("unreadable"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), broken);
     }
 
     #[test]
@@ -1825,5 +2053,47 @@ mod countdown_tests {
         assert_eq!(shown(true, false), CountdownState::Running { ends_at_ms: 5_000 }, "reanuda");
         assert_eq!(shown(false, true), CountdownState::Stopped);
         assert_eq!(shown(false, false), paused);
+    }
+
+    #[core::prelude::v1::test]
+    fn normalize_sanitizes_non_finite_values_and_duplicate_ids() {
+        let mut cfg = Config::default();
+        let dup_id = cfg.scenes[0].id;
+        let mut s2 = Scene::new("Segunda");
+        s2.id = dup_id;
+        let mut src = Source::new("Texto", SourceKind::Text { text: "x".into(), size: f32::NAN, rgb: 0 }, (1920, 1080));
+        src.id = dup_id;
+        src.x = f32::INFINITY;
+        src.w = f32::NEG_INFINITY;
+        src.opacity = f32::NAN;
+        s2.sources.push(src);
+        cfg.scenes.push(s2);
+        cfg.audio.mic_volume = f32::NAN;
+        cfg.normalize();
+
+        assert_ne!(cfg.scenes[0].id, cfg.scenes[1].id);
+        assert_ne!(cfg.scenes[1].id, cfg.scenes[1].sources[0].id);
+        assert!(cfg.scenes[1].sources[0].x.is_finite());
+        assert!(cfg.scenes[1].sources[0].w >= 1.0 && cfg.scenes[1].sources[0].w.is_finite());
+        assert_eq!(cfg.scenes[1].sources[0].opacity, 1.0);
+        assert_eq!(cfg.audio.mic_volume, 1.0);
+    }
+
+    #[core::prelude::v1::test]
+    fn save_seq_ignores_stale_background_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        use_test_dir(dir.path().to_path_buf());
+        let mut old = Config::default();
+        old.scenes[0].name = "Antigua".into();
+        let old_seq = next_save_seq();
+
+        let mut newer = old.clone();
+        newer.scenes[0].name = "Nueva".into();
+        newer.save().unwrap();
+
+        // El hilo en segundo plano termina más tarde con `old_seq`: no debe pisar `newer`.
+        old.save_seq(old_seq).unwrap();
+        let loaded = Config::load();
+        assert_eq!(loaded.scenes[0].name, "Nueva");
     }
 }

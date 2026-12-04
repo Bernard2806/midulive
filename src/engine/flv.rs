@@ -164,6 +164,10 @@ fn amf_decode(data: &mut &[u8], depth: u32) -> Option<Amf> {
             Amf::String(String::from_utf8_lossy(take(data, len)?).into_owned())
         }
         0x03 => Amf::Object(decode_props(data, depth)?),
+        0x07 => {
+            take(data, 2)?;
+            Amf::Null
+        }
         0x08 => {
             take(data, 4)?;
             Amf::EcmaArray(decode_props(data, depth)?)
@@ -177,10 +181,19 @@ fn amf_decode(data: &mut &[u8], depth: u32) -> Option<Amf> {
             Amf::StrictArray(items)
         }
         0x05 => Amf::Null,
-        0x06 => Amf::Undefined,
+        0x06 | 0x0D => Amf::Undefined,
         0x0B => {
             take(data, 10)?;
             Amf::Null
+        }
+        0x0F => {
+            let len = u32::from_be_bytes(take(data, 4)?.try_into().ok()?) as usize;
+            Amf::String(String::from_utf8_lossy(take(data, len)?).into_owned())
+        }
+        0x10 => {
+            let class_len = u16::from_be_bytes(take(data, 2)?.try_into().ok()?) as usize;
+            take(data, class_len)?;
+            Amf::Object(decode_props(data, depth)?)
         }
         _ => return None,
     })
@@ -188,9 +201,9 @@ fn amf_decode(data: &mut &[u8], depth: u32) -> Option<Amf> {
 
 fn decode_props(data: &mut &[u8], depth: u32) -> Option<Vec<(String, Amf)>> {
     let mut props = Vec::new();
-    loop {
+    for _ in 0..4096 {
         let len = u16::from_be_bytes(take(data, 2)?.try_into().ok()?) as usize;
-        if len == 0 {
+        if len == 0 && data.first() == Some(&0x09) {
             // Fin de objeto: 0x09.
             take(data, 1)?;
             return Some(props);
@@ -198,6 +211,7 @@ fn decode_props(data: &mut &[u8], depth: u32) -> Option<Vec<(String, Amf)>> {
         let key = String::from_utf8_lossy(take(data, len)?).into_owned();
         props.push((key, amf_decode(data, depth + 1)?));
     }
+    None
 }
 
 // ---------- Cuerpos de tag ----------
@@ -302,9 +316,13 @@ pub fn video_frame_track(
     track: u8,
     fill: impl FnOnce(&mut Vec<u8>) -> bool,
 ) -> Option<MediaPacket> {
-    let mut body = Vec::with_capacity(len + 10);
+    let total_cap = len.checked_add(10)?;
+    if total_cap > 0xFF_FFFF {
+        return None;
+    }
+    let mut body = Vec::with_capacity(total_cap);
     let frame_type = if keyframe { KEYFRAME } else { INTER_FRAME };
-    let cts = cts_ms.to_be_bytes();
+    let cts = cts_ms.clamp(-0x80_0000, 0x7F_FFFF).to_be_bytes();
     if track > 0 {
         // Como OBS: sin desfase de composición, «frames X» y sin CTS.
         let packet = if cts_ms == 0 { PACKET_CODED_FRAMES_X } else { PACKET_CODED_FRAMES };

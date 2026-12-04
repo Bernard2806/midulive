@@ -99,7 +99,13 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     if args.iter().any(|a| a == "--display") {
-        let display = SourceKind::Display { display_id: 0, show_cursor: true };
+        // La pantalla pedida o la primera que ofrezca ScreenCaptureKit (puede no
+        // estar la principal: dormida o apagada).
+        use crate::engine::devices;
+        let display_id = args.iter().position(|a| a == "--display-id").and_then(|i| args.get(i + 1)?.parse().ok())
+            .or_else(|| devices::list_shareable().displays.first().map(|d| d.id))
+            .unwrap_or_else(devices::main_display_id);
+        let display = SourceKind::Display { display_id, show_cursor: true };
         let mut src = Source::new("Pantalla", display, canvas);
         (src.x, src.y, src.w, src.h) = (320.0, 180.0, 640.0, 360.0);
         scene.sources.push(src);
@@ -136,7 +142,10 @@ pub fn run(args: &[String]) -> i32 {
         scene.sources.push(src);
     }
     if let Some(url) = value_of("--browser") {
-        let browser = crate::config::BrowserSource { url, width: 1280, height: 720, ..Default::default() };
+        let mut browser = crate::config::BrowserSource { url, width: 1280, height: 720, ..Default::default() };
+        if let Some(fps) = value_of("--browser-fps").and_then(|v| v.parse().ok()) {
+            browser.fps = fps;
+        }
         scene.sources.push(Source::new("Navegador", SourceKind::Browser(browser), canvas));
     }
     // Efectos sobre la cámara o el vídeo: círculo con borde y sombra, y quitar el fondo.

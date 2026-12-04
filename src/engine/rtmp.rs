@@ -12,6 +12,7 @@ use std::time::Duration;
 const OUT_CHUNK_SIZE: usize = 4096;
 const CONTROL_READS_PER_POLL: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RtmpUrl {
@@ -94,9 +95,17 @@ impl Write for Transport {
 }
 
 /// Escribe todos los tramos (como `write_all`, con escrituras vectoriales).
+/// Impone un plazo total para que una red que acepta pocos bytes cada varios
+/// segundos no mantenga el hilo bloqueado indefinidamente.
 fn write_all_vectored(w: &mut impl Write, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
     IoSlice::advance_slices(&mut bufs, 0);
+    let deadline = std::time::Instant::now() + WRITE_DEADLINE;
+    let mut retried = false;
     while !bufs.is_empty() {
+        if retried && std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "tiempo de espera agotado al enviar"));
+        }
+        retried = true;
         match w.write_vectored(bufs) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "no se pudo escribir el mensaje entero")),
             Ok(n) => IoSlice::advance_slices(&mut bufs, n),
@@ -203,12 +212,15 @@ impl ChunkReader {
         pos += header_len;
 
         let prev = self.states.get(&csid);
+        if prev.is_none() && self.states.len() >= 64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "demasiados canales RTMP"));
+        }
         let mut ts_field = prev.map(|s| s.ts_field).unwrap_or(0);
         let mut length = prev.map(|s| s.length).unwrap_or(0);
         let mut type_id = prev.map(|s| s.type_id).unwrap_or(0);
         let mut stream_id = prev.map(|s| s.stream_id).unwrap_or(0);
         let prev_ts = prev.map(|s| s.timestamp).unwrap_or(0);
-        let buffered = prev.map(|s| s.buf.len()).unwrap_or(0);
+        let mut buffered = prev.map(|s| s.buf.len()).unwrap_or(0);
 
         if fmt <= 2 {
             ts_field = u32::from_be_bytes([0, hdr[0], hdr[1], hdr[2]]);
@@ -219,6 +231,7 @@ impl ChunkReader {
         }
         if fmt == 0 {
             stream_id = u32::from_le_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]);
+            buffered = 0;
         }
         let mut ts_value = ts_field;
         if ts_field == 0xFF_FFFF {
@@ -228,7 +241,7 @@ impl ChunkReader {
             ts_value = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap());
             pos += 4;
         }
-        if length > 16 * 1024 * 1024 {
+        if length > 4 * 1024 * 1024 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "mensaje RTMP demasiado grande"));
         }
         let timestamp = match fmt {
@@ -245,6 +258,9 @@ impl ChunkReader {
         pos += take;
 
         let state = self.states.entry(csid).or_default();
+        if fmt == 0 {
+            state.buf.clear();
+        }
         state.ts_field = ts_field;
         state.timestamp = timestamp;
         state.length = length;
@@ -405,8 +421,14 @@ impl RtmpClient {
             .collect();
         let mut sock = None;
         let mut last_err = None;
+        let per_addr = if addrs.len() > 1 { Duration::from_secs(4) } else { IO_TIMEOUT };
+        let connect_deadline = std::time::Instant::now() + WRITE_DEADLINE;
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, IO_TIMEOUT) {
+            let left = connect_deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(&addr, per_addr.min(left)) {
                 Ok(s) => {
                     sock = Some(s);
                     break;
@@ -529,12 +551,12 @@ impl RtmpClient {
 
     /// Añade un mensaje completo. Varios mensajes listos pueden compartir una escritura TLS/TCP.
     pub fn queue_media(&mut self, pkt: &MediaPacket) -> usize {
-        let (csid, type_id) = match pkt.kind {
-            PacketKind::Audio => (4, 8),
-            PacketKind::Video => (6, 9),
-            PacketKind::Script => (5, 18),
+        let csid = match pkt.kind {
+            PacketKind::Audio => 4,
+            PacketKind::Video => 6,
+            PacketKind::Script => 5,
         };
-        self.outgoing.push_message(csid, type_id, self.stream_id, pkt.ts_ms, &pkt.data, OUT_CHUNK_SIZE);
+        self.outgoing.push_message(csid, pkt.kind.tag_type(), self.stream_id, pkt.ts_ms, &pkt.data, OUT_CHUNK_SIZE);
         self.outgoing.len
     }
 
@@ -605,7 +627,11 @@ impl RtmpClient {
     }
 
     fn wait_command(&mut self, matches: impl Fn(&[Amf]) -> Result<bool>) -> Result<Vec<Amf>> {
+        let deadline = std::time::Instant::now() + IO_TIMEOUT * 2;
         loop {
+            if std::time::Instant::now() >= deadline {
+                bail!("El servidor no respondió a tiempo");
+            }
             let mut found = None;
             for msg in self.read_messages_blocking()? {
                 if let Some(cmd) = self.handle_control(&msg)? {
@@ -650,6 +676,10 @@ impl RtmpClient {
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    result = Err(anyhow!("El servidor cerró la conexión"));
+                    break;
+                }
                 Err(e) => {
                     result = Err(e.into());
                     break;
@@ -657,6 +687,15 @@ impl RtmpClient {
             }
         }
         self.io.socket().set_nonblocking(false)?;
+        // Si el servidor envió un error de estado seguido de FIN, se informa del
+        // motivo real antes del cierre del socket (sin intentar responder por él).
+        for msg in &pending {
+            match msg.type_id {
+                20 => check_fatal_status(&amf_decode_all(&msg.payload))?,
+                17 if !msg.payload.is_empty() => check_fatal_status(&amf_decode_all(&msg.payload[1..]))?,
+                _ => {}
+            }
+        }
         result?;
         for msg in pending {
             if let Some(cmd) = self.handle_control(&msg)? {
@@ -672,12 +711,20 @@ impl RtmpClient {
         let key = Amf::str(&self.key);
         let sid = self.stream_id;
         let _ = self.io.socket().set_write_timeout(Some(Duration::from_secs(2)));
-        let _ = self.flush_pending();
-        let _ = self.send_command(sid, &[Amf::str("FCUnpublish"), Amf::Number(6.0), Amf::Null, key]);
-        let _ = self.send_command(sid, &[Amf::str("deleteStream"), Amf::Number(7.0), Amf::Null, Amf::Number(sid as f64)]);
+        let sent = self
+            .flush_pending()
+            .and_then(|_| self.send_command(sid, &[Amf::str("FCUnpublish"), Amf::Number(6.0), Amf::Null, key]))
+            .and_then(|_| {
+                self.send_command(sid, &[Amf::str("deleteStream"), Amf::Number(7.0), Amf::Null, Amf::Number(sid as f64)])
+            });
+        if sent.is_err() {
+            return;
+        }
         if let Transport::Tls(tls) = &mut self.io {
             tls.conn.send_close_notify();
-            let _ = tls.flush();
+            if tls.flush().is_err() {
+                return;
+            }
         }
         // Un cierre completo con ACKs de RTMP pendientes de lectura puede
         // provocar un RST y truncar los últimos datos ya escritos en TCP.

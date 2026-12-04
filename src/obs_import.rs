@@ -843,7 +843,7 @@ impl Importer<'_> {
                 .to_string()
         };
         let active = collection["current_program_scene"].as_str().or(collection["current_scene"].as_str());
-        let (sx, sy) = (self.canvas.0 / self.base.0, self.canvas.1 / self.base.1);
+        let (sx, sy) = (self.canvas.0 / self.base.0.max(1.0), self.canvas.1 / self.base.1.max(1.0));
 
         let mut scenes = Vec::new();
         let mut active_id = None;
@@ -1043,7 +1043,11 @@ fn countdown_from_url(url: &str) -> Option<Countdown> {
     }
     let params = query_params(url);
     let n = |k: &str| params.get(k).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-    let secs = (n("hours") * 3600 + n("minutes") * 60 + n("seconds")).min(COUNTDOWN_MAX_SECS);
+    let secs = n("hours")
+        .saturating_mul(3600)
+        .saturating_add(n("minutes").saturating_mul(60))
+        .saturating_add(n("seconds"))
+        .min(COUNTDOWN_MAX_SECS);
     if secs == 0 {
         return None;
     }

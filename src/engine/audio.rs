@@ -1,6 +1,7 @@
 //! Mezclador de audio (48 kHz estéreo float) y codificador AAC-LC (AudioToolbox).
 
 use super::flv::{self, MediaPacket};
+use super::voice::{ClipDetector, LIMITER_LOOKAHEAD, Limiter, VoiceChain};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -36,6 +37,7 @@ fn store_f32(a: &AtomicU32, v: f32) {
 pub struct AudioInput {
     buf: Mutex<InputBuffer>,
     resampler: Mutex<Resampler>,
+    resampled: AtomicBool,
     primed: AtomicBool,
     volume: AtomicU32,
     muted: AtomicBool,
@@ -44,7 +46,20 @@ pub struct AudioInput {
     last_push_ns: AtomicU64,
     /// Micrófono: si sólo llega señal por un canal, se oye por los dos.
     fix_one_sided: bool,
+    /// Paso alto y compresor (ver `voice`), antes del volumen.
+    voice_processing: AtomicBool,
+    /// Micrófono: vigila si la señal ya llega recortada del dispositivo.
+    detect_clips: bool,
+    /// Marca de tiempo (ns) del último recorte en la entrada.
+    last_clip_ns: AtomicU64,
+    /// Último aviso en el registro y recortes contados desde entonces.
+    clip_log: Mutex<(u64, u32)>,
 }
+
+/// Tiempo que el mezclador muestra el aviso de saturación tras un recorte.
+const CLIP_HOLD_NS: u64 = 3_000_000_000;
+/// Como mucho un aviso de saturación por minuto en el registro.
+const CLIP_LOG_INTERVAL_NS: u64 = 60_000_000_000;
 
 #[derive(Default)]
 struct InputBuffer {
@@ -56,6 +71,10 @@ struct InputBuffer {
     /// descartó entero tras un fundido de salida).
     fade_next: bool,
     one_sided: OneSided,
+    voice: VoiceChain,
+    /// Si el último bloque pasó por `voice` (al reactivarlo se parte de cero).
+    voice_active: bool,
+    clips: ClipDetector,
 }
 
 /// Detecta un micro que sólo entrega por un canal (una interfaz de dos entradas
@@ -158,24 +177,89 @@ impl Default for AudioInput {
         Self {
             buf: Mutex::default(),
             resampler: Mutex::default(),
+            resampled: AtomicBool::new(false),
             primed: AtomicBool::new(false),
             volume: AtomicU32::new(1.0f32.to_bits()),
             muted: AtomicBool::new(false),
             peak: [AtomicU32::new(0), AtomicU32::new(0)],
             last_push_ns: AtomicU64::new(0),
             fix_one_sided: false,
+            voice_processing: AtomicBool::new(false),
+            detect_clips: false,
+            last_clip_ns: AtomicU64::new(0),
+            clip_log: Mutex::new((0, 0)),
         }
     }
+}
+
+#[inline(always)]
+fn sanitize_stereo([l, r]: [f32; 2]) -> [f32; 2] {
+    [if l.is_finite() { l } else { 0.0 }, if r.is_finite() { r } else { 0.0 }]
 }
 
 impl AudioInput {
     /// Entrada del micrófono (ver `OneSided`).
     pub fn microphone() -> Self {
-        Self { fix_one_sided: true, ..Self::default() }
+        Self { fix_one_sided: true, detect_clips: true, ..Self::default() }
+    }
+
+    /// Paso alto y compresor de voz (ver `voice`).
+    pub fn set_voice_processing(&self, on: bool) {
+        self.voice_processing.store(on, Ordering::Relaxed);
+    }
+
+    /// La señal llegó recortada del dispositivo hace poco: hay que bajar la
+    /// ganancia de entrada (en el micro, la interfaz o Ajustes del Sistema).
+    pub fn clipping(&self) -> bool {
+        let last = self.last_clip_ns.load(Ordering::Relaxed);
+        last != 0 && super::sys::now_ns().saturating_sub(last) < CLIP_HOLD_NS
+    }
+
+    fn report_clips(&self, clips: u32) {
+        let now = super::sys::now_ns();
+        self.last_clip_ns.store(now, Ordering::Relaxed);
+        let mut log = self.clip_log.lock();
+        log.1 = log.1.saturating_add(clips);
+        if log.0 == 0 || now.saturating_sub(log.0) >= CLIP_LOG_INTERVAL_NS {
+            log::warn!(
+                "Micrófono: la señal llega saturada del dispositivo ({} recortes); baja la ganancia de entrada",
+                log.1
+            );
+            *log = (now, 0);
+        }
+    }
+
+    /// Antes del volumen: cuenta los recortes de la entrada y aplica la cadena
+    /// de voz a las `n` muestras que se van a mezclar.
+    fn process_voice(&self, buf: &mut InputBuffer, n: usize) {
+        let voice = self.voice_processing.load(Ordering::Relaxed);
+        if voice != buf.voice_active {
+            buf.voice.reset();
+            buf.voice_active = voice;
+        }
+        if !voice && !self.detect_clips {
+            return;
+        }
+        let InputBuffer { samples, voice: chain, clips: detector, .. } = buf;
+        let (front, back) = samples.as_mut_slices();
+        let in_front = n.min(front.len());
+        let mut clips = 0;
+        for part in [&mut front[..in_front], &mut back[..n - in_front]] {
+            if self.detect_clips {
+                clips += detector.scan(part);
+            }
+            if voice {
+                chain.process(part);
+            }
+        }
+        if clips > 0 {
+            self.report_clips(clips);
+        }
     }
 
     pub fn set_volume(&self, v: f32) {
-        store_f32(&self.volume, v.clamp(0.0, 2.0));
+        let v = if v.is_finite() { v.clamp(0.0, 2.0) } else { 1.0 };
+        store_f32(&self.volume, v);
     }
 
     pub fn set_muted(&self, m: bool) {
@@ -196,12 +280,15 @@ impl AudioInput {
     }
 
     pub fn clear(&self) {
+        self.resampled.store(false, Ordering::Relaxed);
         *self.resampler.lock() = Resampler::default();
         let mut buf = self.buf.lock();
         buf.samples.clear();
         buf.anchor = None;
         buf.fade_next = false;
         buf.one_sided = OneSided::default();
+        buf.voice.reset();
+        buf.clips.reset();
         self.primed.store(false, Ordering::Relaxed);
     }
 
@@ -258,6 +345,11 @@ impl AudioInput {
         let added_at = buf.samples.len();
         buf.samples.reserve(frames - first + 1);
         write(&mut buf.samples, first..frames);
+        // Un driver defectuoso o un archivo dañado nunca debe envenenar la mezcla,
+        // los vúmetros ni el detector `OneSided` con NaN/Inf.
+        for s in buf.samples.range_mut(added_at..) {
+            *s = sanitize_stereo(*s);
+        }
         if self.fix_one_sided {
             let buf = &mut *buf;
             buf.one_sided.process(&mut buf.samples, added_at);
@@ -288,33 +380,41 @@ impl AudioInput {
         if frames == 0 || rate == 0 {
             return;
         }
+        self.resampled.store(true, Ordering::Relaxed);
         let unit = i64::from(SAMPLE_RATE);
         let step = i64::from(rate);
         let mut state = self.resampler.lock();
         if state.rate != rate {
-            *state = Resampler { rate, next: step - unit, previous: sample(0) };
+            *state = Resampler { rate, next: step - unit, previous: sanitize_stereo(sample(0)) };
         }
         let first = state.next;
         let end = (frames as i64 - 1) * unit;
         let count = if first <= end { (end - first) / step + 1 } else { 0 };
         let at = at.map(|at| {
             let offset = Duration::from_secs_f64(first.unsigned_abs() as f64 / (unit * step) as f64);
-            if first < 0 { at - offset } else { at + offset }
+            if first < 0 { at.checked_sub(offset).unwrap_or(at) } else { at + offset }
         });
         self.push_with(count as usize, at, |i| {
             let pos = first + i as i64 * step;
             let idx = pos.div_euclid(unit);
             let frac = pos.rem_euclid(unit) as f32 / unit as f32;
-            let a = if idx < 0 { state.previous } else { sample(idx as usize) };
-            let b = sample(((idx + 1) as usize).min(frames - 1));
+            let a = if idx < 0 { state.previous } else { sanitize_stereo(sample(idx as usize)) };
+            let b = sanitize_stereo(sample(((idx + 1) as usize).min(frames - 1)));
             [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
         });
         state.next = first + count * step - frames as i64 * unit;
-        state.previous = sample(frames - 1);
+        state.previous = sanitize_stereo(sample(frames - 1));
+    }
+
+    fn reset_resampler_if_needed(&self) {
+        if self.resampled.swap(false, Ordering::Relaxed) {
+            *self.resampler.lock() = Resampler::default();
+        }
     }
 
     /// Muestras intercaladas con `channels` canales.
     pub fn push_interleaved(&self, samples: &[f32], channels: usize, at: Option<Instant>) {
+        self.reset_resampler_if_needed();
         match channels {
             0 => {}
             1 => self.push_with(samples.len(), at, |i| [samples[i]; 2]),
@@ -327,11 +427,13 @@ impl AudioInput {
     }
 
     pub fn push_planar(&self, left: &[f32], right: &[f32], at: Instant) {
+        self.reset_resampler_if_needed();
         let frames = left.len().min(right.len());
         self.push_with(frames, Some(at), |i| [left[i], right[i]]);
     }
 
     pub fn push_i16_interleaved(&self, samples: &[i16], channels: usize, at: Option<Instant>) {
+        self.reset_resampler_if_needed();
         let s = |v: i16| v as f32 / 32768.0;
         match channels {
             0 => {}
@@ -373,14 +475,15 @@ impl AudioInput {
             0
         };
         let mix = &mut mix[offset..];
-        let buf = &mut buf.samples;
         let gain = if self.muted.load(Ordering::Relaxed) { 0.0 } else { load_f32(&self.volume) };
         let mut peak = [0f32; 2];
-        let n = mix.len().min(buf.len());
+        let n = mix.len().min(buf.samples.len());
         if gain == 0.0 {
-            buf.drain(..n);
+            buf.samples.drain(..n);
             return false;
         }
+        self.process_voice(&mut buf, n);
+        let buf = &mut buf.samples;
         // Por tramos contiguos del búfer circular (bucles que el compilador vectoriza).
         let (front, back) = buf.as_slices();
         let front = &front[..n.min(front.len())];
@@ -442,6 +545,9 @@ fn fade_head(samples: &mut VecDeque<[f32; CHANNELS]>, from: usize) {
 /// nunca a 1. Sin ramas, para que el bucle de la mezcla se vectorice.
 #[inline(always)]
 fn soft_clip(s: f32) -> f32 {
+    // Un driver o dispositivo virtual defectuoso puede entregar NaN o infinitos:
+    // nunca deben llegar al codificador AAC (también sin ramas).
+    let s = if s.is_finite() { s } else { 0.0 };
     let a = s.abs();
     let over = (a - 0.9).max(0.0);
     let clipped = (0.9 + 0.1 * (over / (over + 0.1))).copysign(s);
@@ -449,6 +555,13 @@ fn soft_clip(s: f32) -> f32 {
 }
 
 // ---------- AAC ----------
+
+/// Muestras que van por detrás del reloj al empezar a codificar: las que
+/// retiene AudioToolbox y la anticipación del limitador. El PTS se adelanta
+/// en esa cantidad para que el audio siga en sincronía con el vídeo.
+fn pending_at_start(encoder: &AacEncoder) -> i64 {
+    i64::from(encoder.leading_frames()) + LIMITER_LOOKAHEAD as i64
+}
 
 pub use platform::aac::AacEncoder;
 
@@ -486,6 +599,8 @@ pub struct Mixer {
     /// solas cuando su dueño desaparece.
     media: Mutex<Vec<Weak<AudioInput>>>,
     encoding: Mutex<Option<Encoding>>,
+    /// Limitador del máster (ver `voice::Limiter`); sólo lo usa el hilo de audio.
+    limiter: Mutex<Limiter>,
     master_peak: [AtomicU32; 2],
     running: AtomicBool,
 }
@@ -497,6 +612,7 @@ impl Mixer {
             system: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encoding: Mutex::new(None),
+            limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(true),
         });
@@ -527,8 +643,8 @@ impl Mixer {
                     let discontinuity = now.saturating_duration_since(deadline) > Duration::from_millis(250);
                     if discontinuity {
                         // Se retoma el último bloque completo, incluso tras la suspensión del Mac.
-                        let elapsed = now.duration_since(origin).as_nanos();
-                        index = (elapsed * u128::from(SAMPLE_RATE) / block_ns) as u64 - 1;
+                        let elapsed = now.saturating_duration_since(origin).as_nanos();
+                        index = ((elapsed * u128::from(SAMPLE_RATE) / block_ns) as u64).saturating_sub(1);
                     }
                     mixer.process(&mut mix, boundary(index), discontinuity);
                     index += 1;
@@ -540,27 +656,35 @@ impl Mixer {
 
     fn process(&self, mix: &mut [f32], block_time: Instant, discontinuity: bool) {
         mix.fill(0.0);
-        let mut has_samples = self.mic.mix_into(mix, block_time);
-        has_samples |= self.system.mix_into(mix, block_time);
+        self.mic.mix_into(mix, block_time);
+        self.system.mix_into(mix, block_time);
         self.media.lock().retain(|input| {
             let Some(input) = input.upgrade() else { return false };
-            has_samples |= input.mix_into(mix, block_time);
+            input.mix_into(mix, block_time);
             true
         });
-        if has_samples {
-            let mut peak = [0f32; 2];
-            let (frames, _) = mix.as_chunks_mut::<CHANNELS>();
-            for frame in frames {
-                for ch in 0..CHANNELS {
-                    let s = soft_clip(frame[ch]);
-                    frame[ch] = s;
-                    peak[ch] = peak[ch].max(s.abs());
-                }
+        // También sin entradas: el limitador retrasa la señal y tiene que
+        // soltar lo último que sonó.
+        let (frames, _) = mix.as_chunks_mut::<CHANNELS>();
+        {
+            let mut limiter = self.limiter.lock();
+            if discontinuity {
+                limiter.reset();
             }
-            for ch in 0..2 {
-                if peak[ch] > load_f32(&self.master_peak[ch]) {
-                    store_f32(&self.master_peak[ch], peak[ch]);
-                }
+            limiter.process(frames);
+        }
+        // Tras el limitador no debería actuar nunca; queda como red (y filtra NaN).
+        let mut peak = [0f32; 2];
+        for frame in frames {
+            for ch in 0..CHANNELS {
+                let s = soft_clip(frame[ch]);
+                frame[ch] = s;
+                peak[ch] = peak[ch].max(s.abs());
+            }
+        }
+        for ch in 0..2 {
+            if peak[ch] > load_f32(&self.master_peak[ch]) {
+                store_f32(&self.master_peak[ch], peak[ch]);
             }
         }
         let mut guard = self.encoding.lock();
@@ -570,7 +694,7 @@ impl Mixer {
                 // El PCM retenido por AAC pertenece al tramo anterior a la pausa.
                 enc.encoder.reset();
                 enc.next_sample = None;
-                enc.pending_samples = i64::from(enc.encoder.leading_frames());
+                enc.pending_samples = pending_at_start(&enc.encoder);
             }
             if enc.resync_at.is_some_and(|at| block_time >= at) {
                 // Reancla el reloj manteniendo el retardo del codificador. La grabación
@@ -616,7 +740,7 @@ impl Mixer {
                         }
                     }
                     enc.next_sample = None;
-                    enc.pending_samples = i64::from(enc.encoder.leading_frames());
+                    enc.pending_samples = pending_at_start(&enc.encoder);
                 }
             }
         }
@@ -637,7 +761,7 @@ impl Mixer {
     pub fn start_encoding(&self, bitrate_kbps: u32, sink: AudioSinkFn) -> Result<Instant> {
         let encoder = aac_encoder(bitrate_kbps)?;
         let started = Instant::now();
-        let pending_samples = i64::from(encoder.leading_frames());
+        let pending_samples = pending_at_start(&encoder);
         *self.encoding.lock() = Some(Encoding {
             encoder, sink, started, next_sample: None, resync_at: None, pending_samples, sent_header: false,
             bitrate_kbps, failures: 0,
@@ -701,7 +825,7 @@ mod tests {
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encoding: Mutex::new(None), master_peak: Default::default(), running: AtomicBool::new(false),
+            encoding: Mutex::new(None), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -731,7 +855,7 @@ mod tests {
         let encode = |resync: bool| {
             let mixer = Mixer {
                 mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-                encoding: Mutex::new(None), master_peak: Default::default(), running: AtomicBool::new(false),
+                encoding: Mutex::new(None), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -745,7 +869,9 @@ mod tests {
                     mixer.resync(at + Duration::from_millis(1));
                 }
                 mixer.process(&mut mix, at, false);
-                assert!(mix.iter().all(|s| *s == 0.25));
+                // El primer bloque empieza con la anticipación del limitador en silencio.
+                let skip = if i == 0 { LIMITER_LOOKAHEAD * CHANNELS } else { 0 };
+                assert!(mix[skip..].iter().all(|s| *s == 0.25));
             }
             rx.try_iter().collect::<Vec<_>>()
         };
@@ -891,7 +1017,9 @@ mod tests {
             let s = i as f32 / 10_000.0;
             assert_eq!(soft_clip(s).to_bits(), reference(s).to_bits(), "{s}");
         }
-        assert!(soft_clip(f32::NAN).is_nan());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(soft_clip(bad), 0.0, "{bad} no llega al codificador");
+        }
         for s in [1e3, 1e9, f32::MAX] {
             assert_eq!(soft_clip(s).to_bits(), reference(s).to_bits());
             assert!(soft_clip(s) <= 1.0 && soft_clip(-s) >= -1.0);
@@ -922,6 +1050,7 @@ mod tests {
             system: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encoding: Mutex::new(None),
+            limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(false),
         };
@@ -930,7 +1059,8 @@ mod tests {
         input.push_interleaved(&vec![0.25f32; BLOCK_FRAMES * 6], 2, None);
         let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
         mixer.process(&mut mix, Instant::now(), false);
-        assert!((mix[0] - 0.25).abs() < 1e-6, "el audio del vídeo debe sonar");
+        // Sale con la anticipación del limitador.
+        assert!((mix[LIMITER_LOOKAHEAD * CHANNELS] - 0.25).abs() < 1e-6, "el audio del vídeo debe sonar");
         drop(input);
         mixer.process(&mut mix, Instant::now(), false);
         assert!(mixer.media.lock().is_empty(), "la entrada soltada debe salir de la mezcla");
@@ -944,6 +1074,7 @@ mod tests {
             system: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encoding: Mutex::new(None),
+            limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(false),
         };
@@ -952,13 +1083,53 @@ mod tests {
         mixer.process(&mut mix, Instant::now(), false);
         let (full, _) = mixer.take_master_peak();
         assert!((full - 0.4).abs() < 1e-6);
+        // Cada cambio se nota en el bloque siguiente: el limitador retrasa la
+        // salida y el primero todavía arrastra la cola del anterior.
         mixer.mic.set_volume(0.5);
+        mixer.process(&mut mix, Instant::now(), false);
+        mixer.take_master_peak();
         mixer.process(&mut mix, Instant::now(), false);
         let (half, _) = mixer.take_master_peak();
         assert!((half - 0.2).abs() < 1e-6, "con el micro al 50 % la salida marca {half}");
         mixer.mic.set_muted(true);
         mixer.process(&mut mix, Instant::now(), false);
+        mixer.take_master_peak();
+        mixer.process(&mut mix, Instant::now(), false);
         assert_eq!(mixer.take_master_peak(), (0., 0.));
+    }
+
+    #[test]
+    fn hot_microphone_is_limited_and_reported_as_clipping() {
+        // Un grito que ya llega recortado del micro, con el volumen a +3,5 dB
+        // y el audio del sistema sumando encima: nada sale por encima de −1 dBFS.
+        let mixer = Mixer {
+            mic: Arc::new(AudioInput::microphone()),
+            system: Arc::new(AudioInput::default()),
+            media: Mutex::new(Vec::new()),
+            encoding: Mutex::new(None),
+            limiter: Mutex::default(),
+            master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            running: AtomicBool::new(false),
+        };
+        mixer.mic.set_voice_processing(true);
+        mixer.mic.set_volume(1.5);
+        assert!(!mixer.mic.clipping());
+        let shout: Vec<f32> = (0..BLOCK_FRAMES * 4)
+            .map(|i| (1.6 * (std::f32::consts::TAU * 220.0 * i as f32 / SAMPLE_RATE as f32).sin()).clamp(-1.0, 1.0))
+            .collect();
+        let mut mix = vec![0f32; BLOCK_FRAMES * CHANNELS];
+        for _ in 0..3 {
+            mixer.mic.push_interleaved(&shout, 1, None);
+            mixer.system.push_interleaved(&vec![0.5; BLOCK_FRAMES * 8], 2, None);
+            for _ in 0..4 {
+                mixer.process(&mut mix, Instant::now(), false);
+                let peak = mix.iter().fold(0f32, |m, s| m.max(s.abs()));
+                assert!(peak <= super::super::voice::LIMITER_CEILING + 1e-5, "pico {peak}");
+            }
+        }
+        assert!(mixer.mic.clipping(), "el recorte de la entrada se avisa");
+        // El audio del sistema no se vigila: no es una entrada con ganancia que bajar.
+        assert!(!mixer.system.clipping());
     }
 
     #[test]

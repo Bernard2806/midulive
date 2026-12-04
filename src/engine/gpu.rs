@@ -62,7 +62,7 @@ pub(crate) struct GpuSampler {
 impl GpuSampler {
     pub fn sample(&mut self, renderer: &Renderer) -> GpuStats {
         let now = Instant::now();
-        if !self.last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(900)) {
+        if !self.last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(900)) {
             self.last = Some(now);
             let registry_id = match renderer {
                 Renderer::Metal { registry_id, .. } => Some(*registry_id),
@@ -73,14 +73,16 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
-            let info = NSProcessInfo::processInfo();
-            self.thermal = match info.thermalState() {
-                NSProcessInfoThermalState::Fair => Thermal::Fair,
-                NSProcessInfoThermalState::Serious => Thermal::Serious,
-                NSProcessInfoThermalState::Critical => Thermal::Critical,
-                _ => Thermal::Nominal,
-            };
-            self.low_power_mode = info.isLowPowerModeEnabled();
+            objc2::rc::autoreleasepool(|_| {
+                let info = NSProcessInfo::processInfo();
+                self.thermal = match info.thermalState() {
+                    NSProcessInfoThermalState::Fair => Thermal::Fair,
+                    NSProcessInfoThermalState::Serious => Thermal::Serious,
+                    NSProcessInfoThermalState::Critical => Thermal::Critical,
+                    _ => Thermal::Nominal,
+                };
+                self.low_power_mode = info.isLowPowerModeEnabled();
+            });
         }
         GpuStats {
             renderer: renderer.clone(),

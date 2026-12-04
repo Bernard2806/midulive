@@ -31,14 +31,17 @@ static PENDING: OnceLock<Receiver<String>> = OnceLock::new();
 
 impl log::Log for Logger {
     fn enabled(&self, meta: &log::Metadata) -> bool {
-        meta.level() <= log::Level::Warn || meta.target().starts_with("midulive")
+        // Lo informativo, sólo de la app y de su capa sobre macOS (`platform`).
+        meta.level() <= log::Level::Warn || ["midulive", "platform"].iter().any(|t| meta.target().starts_with(t))
     }
 
     fn log(&self, record: &log::Record) {
         if !self.enabled(record.metadata()) {
             return;
         }
-        eprintln!("[{}] {}", record.level(), record.args());
+        // `eprintln!` hace un pánico si stderr es una tubería ya cerrada (p. ej.
+        // lanzada desde una terminal con `| tee` que se cierra antes).
+        let _ = writeln!(std::io::stderr(), "[{}] {}", record.level(), record.args());
         let Some(tx) = &self.tx else { return };
         let line = format!("{} [{}] {}\n", timestamp(), record.level(), record.args());
         if let Err(TrySendError::Full(_)) = tx.try_send(line) {
@@ -78,6 +81,7 @@ fn open(dir: &Path) -> std::io::Result<(PathBuf, File)> {
 
 fn writer(rx: Receiver<String>, mut file: File) {
     let mut buf = Vec::with_capacity(16 * 1024);
+    let mut written = file.metadata().map_or(0, |m| m.len());
     while let Ok(first) = rx.recv() {
         buf.clear();
         buf.extend_from_slice(first.as_bytes());
@@ -91,7 +95,16 @@ fn writer(rx: Receiver<String>, mut file: File) {
             }
         }
         // Un disco lleno no debe afectar a nada más: se sigue sin registro.
-        let _ = file.write_all(&buf);
+        if file.write_all(&buf).is_ok() {
+            written = written.saturating_add(buf.len() as u64);
+            if written > ROTATE_BYTES
+                && let Some(dir) = path().and_then(Path::parent)
+                && let Ok((_, rotated)) = open(dir)
+            {
+                file = rotated;
+                written = 0;
+            }
+        }
     }
 }
 
@@ -124,7 +137,8 @@ pub fn init() {
     install_panic_hook();
 }
 
-/// En release un pánico aborta el proceso: deja escrito dónde y por qué.
+/// Deja escrito dónde y por qué ocurrió un pánico antes de capturar la traza
+/// (así queda constancia incluso si falta memoria al capturarla).
 fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -133,13 +147,15 @@ fn install_panic_hook() {
         {
             let thread = std::thread::current();
             let name = thread.name().unwrap_or("sin nombre");
-            let backtrace = std::backtrace::Backtrace::force_capture();
             if let Some(pending) = PENDING.get() {
                 for line in pending.try_iter().take(QUEUE_LINES) {
                     let _ = file.write_all(line.as_bytes());
                 }
             }
-            let _ = writeln!(file, "{} [PANIC] hilo «{name}»: {info}\n{backtrace}", timestamp());
+            let _ = writeln!(file, "{} [PANIC] hilo «{name}»: {info}", timestamp());
+            let _ = file.flush();
+            let backtrace = std::backtrace::Backtrace::force_capture();
+            let _ = writeln!(file, "{backtrace}");
             let _ = file.sync_data();
         }
         previous(info);
