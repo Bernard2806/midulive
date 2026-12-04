@@ -563,9 +563,8 @@ fn prepaint_view(
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
-                    && (!window.rebuilding_cached
-                        || (element_state.drawn_at + 1 == window.draw_count
-                            && element_state.painted_at + 1 == window.draw_count))
+                    && element_state.drawn_at + 1 == window.draw_count
+                    && element_state.painted_at + 1 == window.draw_count
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());

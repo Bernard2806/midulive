@@ -4355,6 +4355,7 @@ impl Window {
         old: &Range<I>,
         new: &Range<I>,
         accessed: Range<usize>,
+        last_at: impl Fn(&crate::view::ViewElementState) -> u64,
         update: impl Fn(&mut crate::view::ViewElementState, Range<I>, u64),
         current: impl Fn(&crate::view::ViewElementState) -> &Range<I>,
     ) {
@@ -4377,6 +4378,11 @@ impl Window {
             else {
                 continue;
             };
+            // Sólo se traslada si participó en el frame inmediatamente anterior (evita
+            // revivir rangos obsoletos y evita mover dos veces la misma clave).
+            if last_at(state) + 1 != draw_count {
+                continue;
+            }
             let range = current(state);
             if range.start.within(old) && range.end.within(old) {
                 let moved = range.start.moved(&old.start, &new.start)..range.end.moved(&old.start, &new.start);
@@ -4442,6 +4448,7 @@ impl Window {
             &range,
             &(new_start..new_end),
             accessed,
+            |state| state.drawn_at,
             |state, moved, frame| {
                 state.prepaint_range = moved;
                 state.drawn_at = frame;
@@ -4515,6 +4522,7 @@ impl Window {
             &range,
             &(new_start..new_end),
             accessed,
+            |state| state.painted_at,
             |state, moved, frame| {
                 state.paint_range = moved;
                 state.painted_at = frame;

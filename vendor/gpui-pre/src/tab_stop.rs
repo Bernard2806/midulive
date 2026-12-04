@@ -97,9 +97,14 @@ impl TabStopMap {
         self.nodes.clear();
     }
 
-    /// Every registered node, in tab order.
+    /// Every registered node, in tab order (deduplicated by `FocusId`, keeping the last registration).
     fn order(&self) -> Vec<&TabStopNode> {
-        let mut order: Vec<&TabStopNode> = self.nodes.iter().map(|(_, node)| node).collect();
+        let mut latest: FxHashMap<FocusId, &TabStopNode> =
+            FxHashMap::with_capacity_and_hasher(self.nodes.len(), Default::default());
+        for (id, node) in &self.nodes {
+            latest.insert(*id, node);
+        }
+        let mut order: Vec<&TabStopNode> = latest.into_values().collect();
         order.sort_unstable();
         order
     }
@@ -515,5 +520,21 @@ mod tests {
             .tab_stop(3, 0)
             .tab_stop(4, 1)
             .assert();
+    }
+
+    #[test]
+    fn test_duplicate_handle_does_not_trap_prev_navigation() {
+        let focus_map = Arc::new(RwLock::new(FocusMap::default()));
+        let mut map = TabStopMap::default();
+        let first = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
+        let duplicate = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
+        let third = FocusHandle::new(&focus_map).tab_stop(true).tab_index(0);
+        map.insert(&first);
+        map.insert(&duplicate);
+        map.insert(&duplicate);
+        map.insert(&third);
+
+        assert_eq!(map.prev(Some(&third.id)).map(|h| h.id), Some(duplicate.id));
+        assert_eq!(map.prev(Some(&duplicate.id)).map(|h| h.id), Some(first.id));
     }
 }
