@@ -61,7 +61,6 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "abort"
 
 [dev-dependencies]
 # test-support directo sobre GPUI (la feature equivalente de gpui-kit arrastra un backend incompatible).

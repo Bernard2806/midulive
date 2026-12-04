@@ -8,16 +8,19 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Recibe cada muestra codificada (o el estado de error de VideoToolbox).
 type Output = dyn Fn(Result<&CMSampleBuffer, i32>) + Send + Sync;
 
-/// Sesión de compresión. Al soltarla se drenan los frames pendientes (sus
-/// callbacks se ejecutan antes de que termine el `drop`).
+/// Sesión de compresión. Al soltarla se drenan los frames pendientes (salvo
+/// que esté invalidada o colgada) y sus callbacks terminan antes del `drop`.
 pub struct CompressionSession {
     session: CFRetained<VTCompressionSession>,
     /// `Box<Arc<Output>>` cedido a VideoToolbox como `refcon`.
     output: NonNull<Arc<Output>>,
+    /// Si ya se invalidó (o falló): al soltarla no se bloquea en `complete_frames`.
+    invalidated: Arc<AtomicBool>,
 }
 
 // SAFETY: VTCompressionSession es thread-safe y el callback es Send + Sync.
@@ -37,6 +40,21 @@ thread_local! {
     static IN_CALLBACK: Cell<u32> = const { Cell::new(0) };
 }
 
+struct CallbackGuard;
+
+impl CallbackGuard {
+    fn enter() -> Self {
+        IN_CALLBACK.with(|n| n.set(n.get() + 1));
+        Self
+    }
+}
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        IN_CALLBACK.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
 unsafe extern "C-unwind" fn output_callback(
     refcon: *mut c_void,
     source_refcon: *mut c_void,
@@ -53,9 +71,8 @@ unsafe extern "C-unwind" fn output_callback(
     let output = unsafe { Arc::clone(&*(refcon as *const Arc<Output>)) };
     // SAFETY: VideoToolbox pasa una muestra válida durante la llamada (o nula).
     let sample = unsafe { sample.as_ref() }.filter(|_| status == 0).ok_or(status);
-    IN_CALLBACK.with(|n| n.set(n.get() + 1));
+    let _guard = CallbackGuard::enter();
     crate::from_system(|| output(sample));
-    IN_CALLBACK.with(|n| n.set(n.get() - 1));
 }
 
 impl CompressionSession {
@@ -99,7 +116,7 @@ impl CompressionSession {
         };
         // SAFETY: Create devuelve la sesión con +1.
         let session = unsafe { CFRetained::from_raw(session) };
-        Ok(Self { session, output })
+        Ok(Self { session, output, invalidated: Arc::new(AtomicBool::new(false)) })
     }
 
     /// Cambia una propiedad (`kVTCompressionPropertyKey_*`). Devuelve el estado.
@@ -151,18 +168,20 @@ impl CompressionSession {
         unsafe { self.session.complete_frames(until) }
     }
 
-    /// Invalida la sesión, como hace el sistema cuando pierde el codificador
-    /// (los envíos siguientes devuelven `kVTInvalidSessionErr`). Para pruebas.
+    /// Invalida la sesión inmediatamente sin esperar a frames pendientes (como
+    /// cuando el codificador por hardware se cuelga o pierde la sesión).
     pub fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
         // SAFETY: sesión válida; invalidarla otra vez al soltarla no tiene efecto.
         unsafe { self.session.invalidate() }
     }
 }
 
-/// Cierre de una sesión: drena, invalida y libera el callback.
+/// Cierre de una sesión: drena (si está sana), invalida y libera el callback.
 struct Teardown {
     session: CFRetained<VTCompressionSession>,
     output: NonNull<Arc<Output>>,
+    invalidated: bool,
 }
 
 // SAFETY: ver `CompressionSession` (mismo contenido).
@@ -170,27 +189,34 @@ unsafe impl Send for Teardown {}
 
 impl Teardown {
     fn run(self) {
-        let all = CMTime { value: 0, timescale: 0, flags: CMTimeFlags(0), epoch: 0 };
-        // SAFETY: sesión válida; tras drenar e invalidar no habrá más callbacks.
+        // SAFETY: sesión válida; si ya está invalidada se evita `complete_frames`,
+        // que bloquearía indefinidamente si VTEncoderXPCService quedó colgado.
         unsafe {
-            self.session.complete_frames(all);
+            if !self.invalidated {
+                let all = CMTime { value: 0, timescale: 0, flags: CMTimeFlags(0), epoch: 0 };
+                self.session.complete_frames(all);
+            }
             self.session.invalidate();
         }
-        // SAFETY: ya no hay callbacks que lean `output` y se libera una sola vez
-        // (los que estaban en curso tienen su propio `Arc`).
+        // SAFETY: tras `invalidate` ya no hay callbacks nuevos que lean `output`
+        // y se libera una sola vez (los que estaban en curso tienen su propio `Arc`).
         drop(unsafe { Box::from_raw(self.output.as_ptr()) });
     }
 }
 
 impl Drop for CompressionSession {
     fn drop(&mut self) {
-        let teardown = Teardown { session: self.session.clone(), output: self.output };
+        let teardown = Teardown {
+            session: self.session.clone(),
+            output: self.output,
+            invalidated: self.invalidated.load(Ordering::Acquire),
+        };
         if IN_CALLBACK.with(Cell::get) == 0 {
             teardown.run();
         } else {
             // Soltada desde un callback de VideoToolbox: drenar aquí esperaría a
             // ese mismo callback. Se cierra en otro hilo cuando termine.
-            std::thread::spawn(move || teardown.run());
+            crate::process::spawn_detached("midulive-vt-teardown", move || teardown.run());
         }
     }
 }

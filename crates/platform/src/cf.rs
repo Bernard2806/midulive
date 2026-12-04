@@ -28,6 +28,18 @@ pub fn as_cfdict(d: &Dict) -> &CFDictionary {
 
 /// `NSDictionary` de pares clave-valor.
 pub fn nsdict(pairs: &[(&NSString, &AnyObject)]) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let Some(&(k0, v0)) = pairs.first() else {
+        return NSDictionary::new();
+    };
+    if pairs.len() <= 8 {
+        let mut keys = [k0; 8];
+        let mut values = [v0; 8];
+        for (i, &(k, v)) in pairs.iter().enumerate() {
+            keys[i] = k;
+            values[i] = v;
+        }
+        return NSDictionary::from_slices(&keys[..pairs.len()], &values[..pairs.len()]);
+    }
     let keys: Vec<&NSString> = pairs.iter().map(|(k, _)| *k).collect();
     let values: Vec<&AnyObject> = pairs.iter().map(|(_, v)| *v).collect();
     NSDictionary::from_slices(&keys, &values)

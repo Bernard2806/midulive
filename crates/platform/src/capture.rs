@@ -9,20 +9,25 @@ use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject
 use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureAudioDataOutput, AVCaptureAudioDataOutputSampleBufferDelegate,
-    AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceInput,
+    AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat, AVCaptureDeviceInput,
+    AVFrameRateRange,
     AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeContinuityCamera,
     AVCaptureDeviceTypeExternal, AVCaptureDeviceTypeMicrophone, AVCaptureOutput, AVCaptureSession,
     AVCaptureSessionPreset1280x720, AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVMediaType, AVMediaTypeAudio, AVMediaTypeVideo,
 };
-use objc2_core_media::{CMClock, CMSampleBuffer, CMTime, CMTimeFlags};
-use objc2_core_video::kCVPixelBufferPixelFormatTypeKey;
+use objc2_core_media::{CMClock, CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetDimensions};
+use objc2_core_video::{
+    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+};
 use objc2_foundation::{NSArray, NSError, NSNumber, NSString};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
     SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Recibe las muestras de una captura (en la cola de la captura).
@@ -36,11 +41,25 @@ thread_local! {
     static IN_CALLBACK: Cell<u32> = const { Cell::new(0) };
 }
 
+struct CallbackGuard;
+
+impl CallbackGuard {
+    fn enter() -> Self {
+        IN_CALLBACK.with(|n| n.set(n.get() + 1));
+        Self
+    }
+}
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        IN_CALLBACK.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
 /// Entrega una muestra al manejador, marcando el hilo mientras dura.
 fn deliver(f: impl FnOnce()) {
-    IN_CALLBACK.with(|n| n.set(n.get() + 1));
+    let _guard = CallbackGuard::enter();
     crate::from_system(f);
-    IN_CALLBACK.with(|n| n.set(n.get() - 1));
 }
 
 pub struct SinkIvars {
@@ -84,8 +103,10 @@ define_class!(
     unsafe impl SCStreamDelegate for SampleSink {
         #[unsafe(method(stream:didStopWithError:))]
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
-            log::warn!("La captura de pantalla se detuvo ({}): {}", error.code(), error.localizedDescription());
-            *self.ivars().stopped.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.code());
+            crate::from_system(|| {
+                log::warn!("La captura de pantalla se detuvo ({}): {}", error.code(), error.localizedDescription());
+                *self.ivars().stopped.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.code());
+            });
         }
     }
 
@@ -147,35 +168,44 @@ pub struct Shareable(Retained<SCShareableContent>);
 
 impl Shareable {
     pub fn displays(&self) -> Vec<Display> {
-        // SAFETY: contenido válido; sólo lee sus propiedades.
-        unsafe {
-            self.0
-                .displays()
-                .iter()
-                .map(|d| Display { id: d.displayID(), width: d.width() as u32, height: d.height() as u32 })
-                .collect()
-        }
+        autoreleasepool(|_| {
+            // SAFETY: contenido válido; sólo lee sus propiedades.
+            unsafe {
+                self.0
+                    .displays()
+                    .iter()
+                    .map(|d| Display { id: d.displayID(), width: d.width() as u32, height: d.height() as u32 })
+                    .collect()
+            }
+        })
     }
 
     pub fn windows(&self) -> Vec<Window> {
-        // SAFETY: contenido válido; sólo lee sus propiedades.
-        unsafe {
-            self.0
-                .windows()
-                .iter()
-                .map(|w| {
-                    let frame = w.frame();
-                    Window {
-                        id: w.windowID(),
-                        title: w.title().map(|t| t.to_string()).unwrap_or_default(),
-                        app: w.owningApplication().map(|app| (app.applicationName().to_string(), app.processID())),
-                        layer: w.windowLayer(),
-                        width: frame.size.width,
-                        height: frame.size.height,
-                    }
-                })
-                .collect()
-        }
+        autoreleasepool(|_| {
+            // SAFETY: contenido válido; `applicationName` se lee como `Option`
+            // porque procesos de consola o sin bundle devuelven `nil` en tiempo
+            // de ejecución pese a la anotación `nonnull` del SDK.
+            unsafe {
+                self.0
+                    .windows()
+                    .iter()
+                    .map(|w| {
+                        let frame = w.frame();
+                        Window {
+                            id: w.windowID(),
+                            title: w.title().map(|t| t.to_string()).unwrap_or_default(),
+                            app: w.owningApplication().and_then(|app| {
+                                let name: Option<Retained<NSString>> = msg_send![&*app, applicationName];
+                                Some((name?.to_string(), app.processID()))
+                            }),
+                            layer: w.windowLayer(),
+                            width: frame.size.width,
+                            height: frame.size.height,
+                        }
+                    })
+                    .collect()
+            }
+        })
     }
 }
 
@@ -193,13 +223,15 @@ pub fn fetch_shareable(then: impl Fn(Option<&Shareable>) + Send + 'static) {
             then(content.as_ref());
         })
     });
+    // Se llama cada pocos segundos durante horas si el origen no aparece (ventana
+    // cerrada, pantalla desconectada) desde un hilo sin pool propio.
     // SAFETY: el bloque tiene la firma que espera la API y su cierre es Send
     // (se llama en otra cola).
-    unsafe {
+    autoreleasepool(|_| unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
             true, true, &block,
         );
-    }
+    });
 }
 
 /// Qué capturar.
@@ -218,6 +250,9 @@ pub struct StreamOptions {
     pub canvas: (f64, f64),
     /// Intervalo mínimo entre frames.
     pub interval: CMTime,
+    /// Frames por segundo cuando se usan los frames (el intervalo puede ser
+    /// más lento al crearla y acelerarse después con `set_frame_interval`).
+    pub max_fps: u32,
     pub pixel_format: u32,
     /// Con audio: frecuencia de muestreo (estéreo).
     pub audio_rate: Option<u32>,
@@ -236,7 +271,8 @@ pub struct ScreenStream {
     config: Mutex<Retained<SCStreamConfiguration>>,
     sink: Retained<SampleSink>,
     queue: DispatchRetained<DispatchQueue>,
-    stopped: std::sync::atomic::AtomicBool,
+    stopped: Arc<AtomicBool>,
+    has_audio: bool,
     /// Pantalla que captura de verdad (puede no ser la pedida: ver `exact_display`).
     display_id: Option<u32>,
 }
@@ -268,102 +304,149 @@ impl ScreenStream {
     ) -> Option<Self> {
         let content = &content.0;
         let audio_only = matches!(target, StreamTarget::SystemAudio);
-        // SAFETY: objetos de ScreenCaptureKit válidos y recién creados; el
-        // receptor implementa los protocolos con sus firmas exactas.
-        unsafe {
-            let config = SCStreamConfiguration::new();
-            let displays = content.displays();
-            let mut display_id = None;
-            let filter = match target {
-                StreamTarget::Display { id, cursor } => {
-                    let exact = displays.iter().find(|d| d.displayID() == *id);
-                    let display = if options.exact_display { exact? } else { exact.or_else(|| displays.iter().next())? };
-                    display_id = Some(display.displayID());
-                    config.setShowsCursor(*cursor);
-                    let empty = NSArray::<SCWindow>::new();
-                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &empty)
+        autoreleasepool(|_| {
+            // SAFETY: objetos de ScreenCaptureKit válidos y recién creados; el
+            // receptor implementa los protocolos con sus firmas exactas.
+            unsafe {
+                let config = SCStreamConfiguration::new();
+                let displays = content.displays();
+                let mut display_id = None;
+                let filter = match target {
+                    StreamTarget::Display { id, cursor } => {
+                        let exact = displays.iter().find(|d| d.displayID() == *id);
+                        let display = if options.exact_display { exact? } else { exact.or_else(|| displays.iter().next())? };
+                        display_id = Some(display.displayID());
+                        config.setShowsCursor(*cursor);
+                        let empty = NSArray::<SCWindow>::new();
+                        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &empty)
+                    }
+                    StreamTarget::Window(id) => {
+                        let windows = content.windows();
+                        let window = windows.iter().find(|w| w.windowID() == *id)?;
+                        config.setShowsCursor(false);
+                        SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+                    }
+                    StreamTarget::SystemAudio => {
+                        let display = displays.iter().next()?;
+                        let empty = NSArray::<SCWindow>::new();
+                        SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &empty)
+                    }
+                };
+                if audio_only {
+                    // Vídeo mínimo: 1 frame cada 10 s a 2×2 px; sólo interesa el audio.
+                    config.setWidth(2);
+                    config.setHeight(2);
+                    config.setMinimumFrameInterval(CMTime { value: 10, timescale: 1, flags: CMTimeFlags::Valid, epoch: 0 });
+                } else {
+                    // Captura a resolución Retina nativa (hasta 4K, 3840×2160) para que el
+                    // compositor Metal reduzca con filtro Lanczos y los recortes no pierdan nitidez.
+                    let rect = filter.contentRect();
+                    let scale = (filter.pointPixelScale() as f64).max(1.0);
+                    let (pw, ph) = (rect.size.width * scale, rect.size.height * scale);
+                    if !pw.is_finite() || !ph.is_finite() || pw < 1.0 || ph < 1.0 {
+                        return None;
+                    }
+                    let cw = if options.canvas.0.is_finite() { options.canvas.0.clamp(3840.0, 16384.0) } else { 3840.0 };
+                    let ch = if options.canvas.1.is_finite() { options.canvas.1.clamp(2160.0, 16384.0) } else { 2160.0 };
+                    let fit = (cw / pw).min(ch / ph).min(1.0);
+                    config.setCaptureResolution(SCCaptureResolutionType::Best);
+                    config.setWidth(((pw * fit).round() as usize).clamp(2, 16384) & !1);
+                    config.setHeight(((ph * fit).round() as usize).clamp(2, 16384) & !1);
+                    config.setMinimumFrameInterval(options.interval);
                 }
-                StreamTarget::Window(id) => {
-                    let windows = content.windows();
-                    let window = windows.iter().find(|w| w.windowID() == *id)?;
-                    config.setShowsCursor(false);
-                    SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+                config.setPixelFormat(options.pixel_format);
+                if !audio_only {
+                    // Convierte pantallas con gama amplia (Display P3 / OLED) a sRGB
+                    // (= primarios BT.709): evita colores lavados o desaturados.
+                    config.setColorSpaceName(crate::consts::kCGColorSpaceSRGB());
+                    if options.pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                        || options.pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    {
+                        config.setColorMatrix(crate::consts::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2());
+                    }
                 }
-                StreamTarget::SystemAudio => {
-                    let display = displays.iter().next()?;
-                    let empty = NSArray::<SCWindow>::new();
-                    SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &display, &empty)
+                // La app retiene la superficie publicada, la que compone la GPU y las
+                // del margen de presentación (50 ms: tres a 60 fps). Sin una libre,
+                // ScreenCaptureKit descarta frames. Las grandes ocupan mucho: sólo
+                // las necesarias, más una de holgura (el máximo que admite es 8).
+                let scheduled = (options.max_fps.clamp(1, 1000) * 50).div_ceil(1000) as isize;
+                let large = !audio_only && config.width() > 2048;
+                config.setQueueDepth(if audio_only {
+                    3
+                } else if large {
+                    (scheduled + 3).clamp(4, 8)
+                } else {
+                    (scheduled + 3).clamp(6, 8)
+                });
+                if let Some(rate) = options.audio_rate {
+                    config.setCapturesAudio(true);
+                    config.setSampleRate(rate.clamp(8_000, 384_000) as isize);
+                    config.setChannelCount(2);
+                    config.setExcludesCurrentProcessAudio(true);
                 }
-            };
-            if audio_only {
-                // Vídeo mínimo: 1 frame cada 10 s a 2×2 px; sólo interesa el audio.
-                config.setWidth(2);
-                config.setHeight(2);
-                config.setMinimumFrameInterval(CMTime { value: 10, timescale: 1, flags: CMTimeFlags::Valid, epoch: 0 });
-            } else {
-                // Captura a resolución Retina nativa (hasta 4K, 3840×2160) para que el
-                // compositor Metal reduzca con filtro Lanczos y los recortes no pierdan nitidez.
-                let rect = filter.contentRect();
-                let scale = filter.pointPixelScale() as f64;
-                let (pw, ph) = (rect.size.width * scale, rect.size.height * scale);
-                let (max_w, max_h) = (options.canvas.0.max(3840.0), options.canvas.1.max(2160.0));
-                let fit = (max_w / pw).min(max_h / ph).min(1.0);
-                config.setCaptureResolution(SCCaptureResolutionType::Best);
-                config.setWidth(((pw * fit).round() as usize).max(2) & !1);
-                config.setHeight(((ph * fit).round() as usize).max(2) & !1);
-                config.setMinimumFrameInterval(options.interval);
-            }
-            config.setPixelFormat(options.pixel_format);
-            if !audio_only {
-                // Convierte pantallas con gama amplia (Display P3 / OLED) a sRGB
-                // (= primarios BT.709): evita colores lavados o desaturados.
-                config.setColorSpaceName(crate::consts::kCGColorSpaceSRGB());
-                if options.pixel_format != objc2_core_video::kCVPixelFormatType_32BGRA {
-                    config.setColorMatrix(crate::consts::kCGDisplayStreamYCbCrMatrix_ITU_R_709_2());
-                }
-            }
-            // A 60 fps el margen de presentación retiene hasta tres superficies.
-            let large = !audio_only && config.width() > 2048;
-            config.setQueueDepth(if audio_only { 3 } else if large { 4 } else { 6 });
-            if let Some(rate) = options.audio_rate {
-                config.setCapturesAudio(true);
-                config.setSampleRate(rate as isize);
-                config.setChannelCount(2);
-                config.setExcludesCurrentProcessAudio(true);
-            }
 
-            let sink = SampleSink::new(handler, None, false);
-            let delegate: &ProtocolObject<dyn SCStreamDelegate> = ProtocolObject::from_ref(&*sink);
-            let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, Some(delegate));
-            let queue = DispatchQueue::new("dev.midu.midulive.capture", None);
-            let output: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*sink);
-            if let Err(e) =
-                stream.addStreamOutput_type_sampleHandlerQueue_error(output, SCStreamOutputType::Screen, Some(&queue))
-            {
-                log::warn!("addStreamOutput(screen): {}", e.localizedDescription());
-                return None;
+                let sink = SampleSink::new(handler, None, false);
+                let delegate: &ProtocolObject<dyn SCStreamDelegate> = ProtocolObject::from_ref(&*sink);
+                let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, Some(delegate));
+                let queue = DispatchQueue::new("dev.midu.midulive.capture", None);
+                let output: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*sink);
+                if let Err(e) =
+                    stream.addStreamOutput_type_sampleHandlerQueue_error(output, SCStreamOutputType::Screen, Some(&queue))
+                {
+                    log::warn!("addStreamOutput(screen): {}", e.localizedDescription());
+                    return None;
+                }
+                let mut has_audio = false;
+                if options.audio_rate.is_some() {
+                    match stream.addStreamOutput_type_sampleHandlerQueue_error(output, SCStreamOutputType::Audio, Some(&queue))
+                    {
+                        Ok(()) => has_audio = true,
+                        Err(e) => log::warn!("addStreamOutput(audio): {}", e.localizedDescription()),
+                    }
+                }
+                Some(Self {
+                    stream,
+                    config: Mutex::new(config),
+                    sink,
+                    queue,
+                    stopped: Arc::new(AtomicBool::new(false)),
+                    has_audio,
+                    display_id,
+                })
             }
-            if options.audio_rate.is_some()
-                && let Err(e) =
-                    stream.addStreamOutput_type_sampleHandlerQueue_error(output, SCStreamOutputType::Audio, Some(&queue))
-            {
-                log::warn!("addStreamOutput(audio): {}", e.localizedDescription());
-            }
-            Some(Self { stream, config: Mutex::new(config), sink, queue, stopped: Default::default(), display_id })
-        }
+        })
     }
 
     /// Arranca la captura. Si falla, se registra y [`Self::stopped_by_system`] lo indica.
     pub fn start(&self) {
-        let stopped = self.sink.ivars().stopped.clone();
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let sys_stopped = self.sink.ivars().stopped.clone();
+        let user_stopped = self.stopped.clone();
+        let stream = self.stream.clone();
+        let keep = Mutex::new(Some(KeepAlive { _sink: self.sink.clone(), queue: self.queue.clone() }));
+        let has_audio = self.has_audio;
+        let sink = self.sink.clone();
         let block = RcBlock::new(move |error: *mut NSError| {
-            // SAFETY: ScreenCaptureKit pasa un error válido durante la llamada (o nulo).
-            if let Some(error) = unsafe { error.as_ref() } {
-                log::warn!("No se pudo iniciar la captura ({}): {}", error.code(), error.localizedDescription());
-                *stopped.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.code());
-            }
+            crate::from_system(|| {
+                // SAFETY: ScreenCaptureKit pasa un error válido durante la llamada (o nulo).
+                if let Some(error) = unsafe { error.as_ref() } {
+                    log::warn!("No se pudo iniciar la captura ({}): {}", error.code(), error.localizedDescription());
+                    *sys_stopped.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.code());
+                    return;
+                }
+                // Si se pidió parar mientras `startCapture` estaba en vuelo, `stopCapture`
+                // anterior falló con -3808 (aún arrancando): se detiene ahora que ya arrancó.
+                if user_stopped.load(Ordering::Acquire) {
+                    let keep = keep.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(keep) = keep {
+                        stop_sc_stream(&stream, &sink, has_audio, keep);
+                    }
+                }
+            });
         });
-        // SAFETY: flujo válido; el bloque tiene la firma esperada y no captura nada.
+        // SAFETY: flujo válido; el bloque tiene la firma esperada y su cierre es Send.
         autoreleasepool(|_| unsafe { self.stream.startCaptureWithCompletionHandler(Some(&block)) });
     }
 
@@ -380,21 +463,11 @@ impl ScreenStream {
     /// Detiene la captura. El receptor sigue vivo hasta que el sistema confirma
     /// la parada y se entregan las muestras que quedaran en su cola.
     pub fn stop(&self) {
-        if self.stopped.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        let keep = Mutex::new(Some(KeepAlive { _sink: self.sink.clone(), queue: self.queue.clone() }));
-        let block = RcBlock::new(move |_error: *mut NSError| {
-            let keep = keep.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(keep) = keep {
-                // La cola es serie: el receptor se suelta detrás de lo pendiente.
-                let queue = keep.queue.clone();
-                queue.exec_async(move || drop(keep));
-            }
-        });
-        // SAFETY: flujo válido; el bloque tiene la firma esperada y su cierre es
-        // Send (ScreenCaptureKit lo llama en otra cola).
-        autoreleasepool(|_| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&block)) });
+        let keep = KeepAlive { _sink: self.sink.clone(), queue: self.queue.clone() };
+        stop_sc_stream(&self.stream, &self.sink, self.has_audio, keep);
     }
 
     /// Cambia el intervalo mínimo entre frames sin reiniciar la captura.
@@ -413,6 +486,30 @@ impl Drop for ScreenStream {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn stop_sc_stream(stream: &SCStream, sink: &SampleSink, has_audio: bool, keep: KeepAlive) {
+    let keep = Mutex::new(Some(keep));
+    let block = RcBlock::new(move |_error: *mut NSError| {
+        crate::from_system(|| {
+            let keep = keep.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(keep) = keep {
+                // La cola es serie: el receptor se suelta detrás de lo pendiente.
+                let queue = keep.queue.clone();
+                queue.exec_async(move || crate::from_system(|| drop(keep)));
+            }
+        });
+    });
+    // SAFETY: flujo y receptor válidos; el bloque tiene la firma esperada y su
+    // cierre es Send (ScreenCaptureKit lo llama en otra cola).
+    autoreleasepool(|_| unsafe {
+        let output: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(sink);
+        let _ = stream.removeStreamOutput_type_error(output, SCStreamOutputType::Screen);
+        if has_audio {
+            let _ = stream.removeStreamOutput_type_error(output, SCStreamOutputType::Audio);
+        }
+        stream.stopCaptureWithCompletionHandler(Some(&block));
+    });
 }
 
 // ---------- AVFoundation ----------
@@ -459,40 +556,49 @@ pub struct Device {
     pub name: String,
 }
 
-fn describe(device: &AVCaptureDevice) -> Device {
-    // SAFETY: dispositivo válido; sólo lee sus propiedades.
-    unsafe { Device { id: device.uniqueID().to_string(), name: device.localizedName().to_string() } }
+fn describe(device: &AVCaptureDevice) -> Option<Device> {
+    // SAFETY: dispositivo válido; se leen como `Option` por defensa ante
+    // dispositivos virtuales/DAL que incumplan `nonnull`.
+    unsafe {
+        let id: Option<Retained<NSString>> = msg_send![device, uniqueID];
+        let name: Option<Retained<NSString>> = msg_send![device, localizedName];
+        Some(Device { id: id?.to_string(), name: name.map(|n| n.to_string()).unwrap_or_default() })
+    }
 }
 
 /// Cámaras (`video`) o micrófonos disponibles.
 pub fn list_devices(video: bool) -> Vec<Device> {
     let Some(media) = media_type(video) else { return Vec::new() };
-    // SAFETY: constantes del framework y tipo de medio válido.
-    unsafe {
-        let types = if video {
-            NSArray::from_slice(&[
-                AVCaptureDeviceTypeBuiltInWideAngleCamera,
-                AVCaptureDeviceTypeExternal,
-                AVCaptureDeviceTypeContinuityCamera,
-            ])
-        } else {
-            NSArray::from_slice(&[AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal])
-        };
-        let session = AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
-            &types,
-            Some(media),
-            AVCaptureDevicePosition::Unspecified,
-        );
-        session.devices().iter().map(|d| describe(&d)).collect()
-    }
+    autoreleasepool(|_| {
+        // SAFETY: constantes del framework y tipo de medio válido.
+        unsafe {
+            let types = if video {
+                NSArray::from_slice(&[
+                    AVCaptureDeviceTypeBuiltInWideAngleCamera,
+                    AVCaptureDeviceTypeExternal,
+                    AVCaptureDeviceTypeContinuityCamera,
+                ])
+            } else {
+                NSArray::from_slice(&[AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal])
+            };
+            let session = AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
+                &types,
+                Some(media),
+                AVCaptureDevicePosition::Unspecified,
+            );
+            session.devices().iter().filter_map(|d| describe(&d)).collect()
+        }
+    })
 }
 
 /// Dispositivo predeterminado del sistema.
 pub fn default_device(video: bool) -> Option<Device> {
     let media = media_type(video)?;
-    // SAFETY: tipo de medio válido.
-    let device = unsafe { AVCaptureDevice::defaultDeviceWithMediaType(media) }?;
-    Some(describe(&device))
+    autoreleasepool(|_| {
+        // SAFETY: tipo de medio válido.
+        let device = unsafe { AVCaptureDevice::defaultDeviceWithMediaType(media) }?;
+        describe(&device)
+    })
 }
 
 fn find_device(video: bool, id: Option<&str>) -> Option<Retained<AVCaptureDevice>> {
@@ -507,9 +613,17 @@ fn find_device(video: bool, id: Option<&str>) -> Option<Retained<AVCaptureDevice
 
 /// uniqueID del dispositivo `id` (o del predeterminado) si está conectado.
 pub fn connected_device_id(video: bool, id: Option<&str>) -> Option<String> {
-    let device = find_device(video, id)?;
-    // SAFETY: dispositivo válido; sólo lee sus propiedades.
-    unsafe { device.isConnected().then(|| device.uniqueID().to_string()) }
+    autoreleasepool(|_| {
+        let device = find_device(video, id)?;
+        // SAFETY: dispositivo válido; sólo lee sus propiedades.
+        unsafe {
+            if !device.isConnected() {
+                return None;
+            }
+            let uid: Option<Retained<NSString>> = msg_send![&*device, uniqueID];
+            Some(uid?.to_string())
+        }
+    })
 }
 
 /// Sesión de captura de AVFoundation configurada.
@@ -539,81 +653,108 @@ unsafe impl Sync for CaptureSession {}
 
 impl CaptureSession {
     /// Abre `device_id` (o el predeterminado). Vídeo en NV12 (`pixel_format`); audio
-    /// en PCM float32 intercalado estéreo a `audio_rate`. `low_res`: 720p como mucho.
+    /// en PCM float32 intercalado estéreo a `audio_rate`. `canvas`: alto y fps del
+    /// lienzo, para elegir el formato de la cámara y fijar sus fps.
     pub fn build(
         video: bool,
-        low_res: bool,
+        canvas: Option<(u32, u32)>,
         device_id: Option<&str>,
         pixel_format: u32,
         audio_rate: u32,
         handler: Arc<dyn SampleHandler>,
         debug: bool,
     ) -> Option<Self> {
-        // Una cámara concreta: nunca otra en su lugar (se espera a que se conecte).
-        // Un micro concreto que falta: el predeterminado, para no quedarse sin audio.
-        let device = match device_id {
-            Some(id) if video => find_device(true, Some(id))?,
-            Some(id) => find_device(false, Some(id)).or_else(|| find_device(false, None))?,
-            None => find_device(video, None)?,
-        };
-        // SAFETY: objetos de AVFoundation válidos y recién creados; el receptor
-        // implementa los protocolos con sus firmas exactas; las claves de los
-        // ajustes son las documentadas.
-        unsafe {
-            let input = match AVCaptureDeviceInput::deviceInputWithDevice_error(&device) {
-                Ok(input) => input,
-                Err(e) => {
-                    log::warn!("No se pudo abrir {}: {}", device.localizedName(), e.localizedDescription());
+        autoreleasepool(|_| {
+            // Una cámara concreta: nunca otra en su lugar (se espera a que se conecte).
+            // Un micro concreto que falta: el predeterminado, para no quedarse sin audio.
+            let device = match device_id {
+                Some(id) if video => find_device(true, Some(id))?,
+                Some(id) => find_device(false, Some(id)).or_else(|| find_device(false, None))?,
+                None => find_device(video, None)?,
+            };
+            // SAFETY: objetos de AVFoundation válidos y recién creados; el receptor
+            // implementa los protocolos con sus firmas exactas; las claves de los
+            // ajustes son las documentadas.
+            unsafe {
+                let input = match AVCaptureDeviceInput::deviceInputWithDevice_error(&device) {
+                    Ok(input) => input,
+                    Err(e) => {
+                        log::warn!("No se pudo abrir {}: {}", device.localizedName(), e.localizedDescription());
+                        return None;
+                    }
+                };
+                let session = AVCaptureSession::new();
+                session.beginConfiguration();
+                let low_res = canvas.is_some_and(|(height, _)| height <= 720);
+                // Con lienzos de hasta 720p basta capturar a 720p; por encima se usa la
+                // resolución nativa de la cámara para no perder nitidez a pantalla completa.
+                if video && low_res && session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
+                    session.setSessionPreset(AVCaptureSessionPreset1280x720);
+                }
+                if !session.canAddInput(&input) {
+                    session.commitConfiguration();
                     return None;
                 }
-            };
-            let session = AVCaptureSession::new();
-            session.beginConfiguration();
-            // Con lienzos de hasta 720p basta capturar a 720p; por encima se usa la
-            // resolución nativa de la cámara para no perder nitidez a pantalla completa.
-            if video && low_res && session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
-                session.setSessionPreset(AVCaptureSessionPreset1280x720);
+                session.addInput(&input);
+                if video && let Some((height, fps)) = canvas {
+                    lock_camera_format(&device, height, fps);
+                }
+                let sink = SampleSink::new(handler, Some(Weak::from_retained(&session)), video);
+                let queue = DispatchQueue::new("dev.midu.midulive.avcapture", None);
+                let data_output = if video {
+                    let output = AVCaptureVideoDataOutput::new();
+                    let supported = output.availableVideoCVPixelFormatTypes();
+                    let format = if supported.iter().any(|n| n.unsignedIntValue() == pixel_format) {
+                        Some(pixel_format)
+                    } else if supported.iter().any(|n| n.unsignedIntValue() == objc2_core_video::kCVPixelFormatType_32BGRA) {
+                        Some(objc2_core_video::kCVPixelFormatType_32BGRA)
+                    } else {
+                        None
+                    };
+                    if let Some(format) = format {
+                        let number = NSNumber::new_u32(format);
+                        let settings = nsdict(&[(ns(kCVPixelBufferPixelFormatTypeKey), &number)]);
+                        output.setVideoSettings(Some(&settings));
+                    }
+                    output.setAlwaysDiscardsLateVideoFrames(true);
+                    let delegate: &ProtocolObject<dyn AVCaptureVideoDataOutputSampleBufferDelegate> =
+                        ProtocolObject::from_ref(&*sink);
+                    output.setSampleBufferDelegate_queue(Some(delegate), Some(&queue));
+                    // Sin comprobarlo, `addOutput` lanza una excepción y la app se cierra.
+                    if !session.canAddOutput(&output) {
+                        session.commitConfiguration();
+                        return None;
+                    }
+                    session.addOutput(&output);
+                    DataOutput::Video(output)
+                } else {
+                    let output = AVCaptureAudioDataOutput::new();
+                    output.setAudioSettings(Some(&pcm_settings(audio_rate, 2)));
+                    let delegate: &ProtocolObject<dyn AVCaptureAudioDataOutputSampleBufferDelegate> =
+                        ProtocolObject::from_ref(&*sink);
+                    output.setSampleBufferDelegate_queue(Some(delegate), Some(&queue));
+                    if !session.canAddOutput(&output) {
+                        session.commitConfiguration();
+                        return None;
+                    }
+                    session.addOutput(&output);
+                    DataOutput::Audio(output)
+                };
+                session.commitConfiguration();
+                if debug {
+                    let responds: bool = msg_send![&*sink, respondsToSelector: objc2::sel!(captureOutput:didOutputSampleBuffer:fromConnection:)];
+                    eprintln!(
+                        "[captura] {} responde={} entradas={} salidas={} conexiones={}",
+                        device.localizedName(),
+                        responds,
+                        session.inputs().len(),
+                        session.outputs().len(),
+                        session.connections().len()
+                    );
+                }
+                Some(Self { session, device, output: data_output, sink, queue })
             }
-            if !session.canAddInput(&input) {
-                return None;
-            }
-            session.addInput(&input);
-            let sink = SampleSink::new(handler, Some(Weak::from_retained(&session)), video);
-            let queue = DispatchQueue::new("dev.midu.midulive.avcapture", None);
-            let data_output = if video {
-                let output = AVCaptureVideoDataOutput::new();
-                let format = NSNumber::new_u32(pixel_format);
-                let settings = nsdict(&[(ns(kCVPixelBufferPixelFormatTypeKey), &format)]);
-                output.setVideoSettings(Some(&settings));
-                output.setAlwaysDiscardsLateVideoFrames(true);
-                let delegate: &ProtocolObject<dyn AVCaptureVideoDataOutputSampleBufferDelegate> =
-                    ProtocolObject::from_ref(&*sink);
-                output.setSampleBufferDelegate_queue(Some(delegate), Some(&queue));
-                session.addOutput(&output);
-                DataOutput::Video(output)
-            } else {
-                let output = AVCaptureAudioDataOutput::new();
-                output.setAudioSettings(Some(&pcm_settings(audio_rate, 2)));
-                let delegate: &ProtocolObject<dyn AVCaptureAudioDataOutputSampleBufferDelegate> =
-                    ProtocolObject::from_ref(&*sink);
-                output.setSampleBufferDelegate_queue(Some(delegate), Some(&queue));
-                session.addOutput(&output);
-                DataOutput::Audio(output)
-            };
-            session.commitConfiguration();
-            if debug {
-                let responds: bool = msg_send![&*sink, respondsToSelector: objc2::sel!(captureOutput:didOutputSampleBuffer:fromConnection:)];
-                eprintln!(
-                    "[captura] {} responde={} entradas={} salidas={} conexiones={}",
-                    device.localizedName(),
-                    responds,
-                    session.inputs().len(),
-                    session.outputs().len(),
-                    session.connections().len()
-                );
-            }
-            Some(Self { session, device, output: data_output, sink, queue })
-        }
+        })
     }
 
     /// Arranca la sesión (bloquea un rato).
@@ -630,19 +771,125 @@ impl CaptureSession {
 
     pub fn is_running(&self) -> bool {
         // SAFETY: sesión válida.
-        unsafe { self.session.isRunning() }
+        autoreleasepool(|_| unsafe { self.session.isRunning() })
     }
 
     /// ¿Sigue conectado el dispositivo abierto?
     pub fn device_connected(&self) -> bool {
         // SAFETY: dispositivo válido.
-        unsafe { self.device.isConnected() }
+        autoreleasepool(|_| unsafe { self.device.isConnected() })
     }
 
     /// uniqueID del dispositivo abierto.
     pub fn device_id(&self) -> String {
-        // SAFETY: dispositivo válido.
-        unsafe { self.device.uniqueID().to_string() }
+        autoreleasepool(|_| {
+            // SAFETY: dispositivo válido.
+            unsafe {
+                let uid: Option<Retained<NSString>> = msg_send![&*self.device, uniqueID];
+                uid.map(|s| s.to_string()).unwrap_or_default()
+            }
+        })
+    }
+}
+
+/// Frecuencia de un rango (`maxFrameRate`) que se considera la del lienzo.
+fn rate_matches(rate: f64, fps: f64) -> bool {
+    (rate - fps).abs() < 0.1
+}
+
+/// Duración de frame para `fps` admitida por `range`, si la hay. Se usa la
+/// del propio rango cuando coincide con uno de sus extremos: un valor fuera
+/// de él hace que AVFoundation lance una excepción (y la app se cerraría).
+///
+/// SAFETY: `range` es un objeto válido de AVFoundation.
+unsafe fn duration_for(range: &AVFrameRateRange, fps: f64) -> Option<CMTime> {
+    // SAFETY: ver la función.
+    let (min_rate, max_rate, shortest, longest) =
+        unsafe { (range.minFrameRate(), range.maxFrameRate(), range.minFrameDuration(), range.maxFrameDuration()) };
+    if rate_matches(max_rate, fps) {
+        return Some(shortest);
+    }
+    if rate_matches(min_rate, fps) {
+        return Some(longest);
+    }
+    if !(min_rate < fps && fps < max_rate) {
+        return None;
+    }
+    let wanted = CMTime { value: 1, timescale: fps.round() as i32, flags: CMTimeFlags::Valid, epoch: 0 };
+    // SAFETY: tiempos válidos.
+    let inside = unsafe { wanted.compare(shortest) >= 0 && wanted.compare(longest) <= 0 };
+    inside.then_some(wanted)
+}
+
+/// Elige el formato de la cámara y fija sus fps a los del lienzo. Sin esto
+/// AVFoundation elige un formato cualquiera y, con poca luz, baja los fps
+/// (hasta 15 o menos) para alargar la exposición: la cámara va a saltos en el
+/// directo. Formato: el más pequeño que llegue al alto del lienzo con sus fps
+/// (o, si ninguno llega, el más grande con ellos). Si la cámara no llega a esos
+/// fps, los más altos que dé por debajo. Nada de esto debe impedir que se abra.
+///
+/// SAFETY: `device` es un dispositivo de vídeo válido ya añadido a la sesión,
+/// que está dentro de `beginConfiguration`.
+unsafe fn lock_camera_format(device: &AVCaptureDevice, canvas_height: u32, fps: u32) {
+    let canvas_fps = f64::from(fps.max(1));
+    // SAFETY: ver la función; los formatos y sus rangos son de este dispositivo.
+    unsafe {
+        let formats = device.formats();
+        let offered = formats.iter().any(|f| {
+            f.videoSupportedFrameRateRanges().iter().any(|r| duration_for(&r, canvas_fps).is_some())
+        });
+        let fps = if offered {
+            canvas_fps
+        } else {
+            // Los más altos por debajo de los del lienzo (p. ej. 30 en un lienzo a 60).
+            let below = formats.iter().flat_map(|f| f.videoSupportedFrameRateRanges().iter().map(|r| r.maxFrameRate()).collect::<Vec<_>>())
+                .filter(|rate| *rate < canvas_fps && *rate >= 1.0)
+                .fold(0.0, f64::max);
+            if below <= 0.0 {
+                log::info!("{}: no da {canvas_fps} fps; se usa su formato por defecto", device.localizedName());
+                return;
+            }
+            below
+        };
+        let mut best: Option<(Retained<AVCaptureDeviceFormat>, (u32, u32), CMTime)> = None;
+        for format in formats.iter() {
+            let description = format.formatDescription();
+            let dims = CMVideoFormatDescriptionGetDimensions(&description);
+            let (w, h) = (dims.width.max(0) as u32, dims.height.max(0) as u32);
+            let Some(duration) = format.videoSupportedFrameRateRanges().iter().find_map(|r| duration_for(&r, fps)) else {
+                continue;
+            };
+            let better = match &best {
+                None => true,
+                Some((_, (_, bh), _)) => {
+                    let (reaches, best_reaches) = (h >= canvas_height, *bh >= canvas_height);
+                    match (reaches, best_reaches) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        (true, true) => h < *bh,
+                        (false, false) => h > *bh,
+                    }
+                }
+            };
+            if better {
+                best = Some((format, (w, h), duration));
+            }
+        }
+        let name = device.localizedName();
+        let Some((format, (w, h), duration)) = best else { return };
+        if device.lockForConfiguration().is_err() {
+            log::warn!("{name}: no se pudo configurar (otra app la controla); se usa su formato por defecto");
+            return;
+        }
+        device.setActiveFormat(&format);
+        let auto = objc2::sel!(isAutoVideoFrameRateEnabled);
+        let has_auto: bool = msg_send![device, respondsToSelector: auto];
+        if !(has_auto && device.isAutoVideoFrameRateEnabled()) {
+            device.setActiveVideoMinFrameDuration(duration);
+            device.setActiveVideoMaxFrameDuration(duration);
+        }
+        device.unlockForConfiguration();
+        log::info!("{name}: {w}×{h} a {:.0} fps fijos (lienzo a {canvas_fps})", 1.0 / duration.seconds().max(1e-6));
     }
 }
 
@@ -686,13 +933,15 @@ impl Drop for CaptureSession {
             teardown.run();
         } else {
             // Soltada desde una muestra: esperar a la cola desde ella la bloquearía.
-            std::thread::spawn(move || teardown.run());
+            crate::process::spawn_detached("midulive-capture-teardown", move || teardown.run());
         }
     }
 }
 
 /// Ajustes de PCM float32 intercalado (formato nativo del mezclador).
 pub fn pcm_settings(rate: u32, channels: u32) -> Retained<objc2_foundation::NSDictionary<NSString, AnyObject>> {
+    let rate = rate.clamp(8_000, 384_000);
+    let channels = channels.clamp(1, 32);
     nsdict(&[
         (&NSString::from_str("AVFormatIDKey"), &NSNumber::new_u32(u32::from_be_bytes(*b"lpcm")) as &AnyObject),
         (&NSString::from_str("AVSampleRateKey"), &NSNumber::new_f64(rate as f64)),

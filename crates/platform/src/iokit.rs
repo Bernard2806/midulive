@@ -41,7 +41,7 @@ pub fn accelerator_utilization(registry_id: Option<u64>) -> Option<f32> {
     }
     let mut iter: IoObject = 0;
     // SAFETY: consume `matching` (siempre, también si falla) y rellena `iter`.
-    if unsafe { IOServiceGetMatchingServices(0, matching, &mut iter) } != 0 {
+    if unsafe { IOServiceGetMatchingServices(0, matching, &mut iter) } != 0 || iter == 0 {
         return None;
     }
     let iter = Object(iter);

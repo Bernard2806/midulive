@@ -22,7 +22,7 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-core-image = "0.3"
 objc2-core-media = "0.3"
-objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-core-video = { version = "0.3", features = ["objc2-io-surface", "objc2-metal"] }
 objc2-foundation = "0.3"
 objc2-io-surface = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }

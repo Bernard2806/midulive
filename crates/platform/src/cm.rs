@@ -137,6 +137,11 @@ impl SampleBufferExt for CMSampleBuffer {
     fn append_data(&self, out: &mut Vec<u8>, len: usize) -> bool {
         // SAFETY: muestra válida.
         let Some(block) = (unsafe { self.data_buffer() }) else { return false };
+        // SAFETY: bloque válido; se comprueba antes de `reserve` para que una
+        // longitud dañada nunca pida memoria absurda.
+        if len > unsafe { block.data_length() } {
+            return false;
+        }
         out.reserve(len);
         let start = out.len();
         if !copy_block(&block, out.spare_capacity_mut().as_mut_ptr().cast(), len) {
@@ -153,16 +158,18 @@ impl SampleBufferExt for CMSampleBuffer {
         // SAFETY: muestra válida.
         let Some(block) = (unsafe { self.data_buffer() }) else { return false };
         // SAFETY: bloque válido; sólo lee.
-        let bytes = unsafe { block.data_length() };
-        out.resize(bytes / 4, 0.0);
-        if out.is_empty() {
+        let count = unsafe { block.data_length() } / 4;
+        if count == 0 {
             return true;
         }
-        let ok = copy_block(&block, out.as_mut_ptr().cast(), out.len() * 4);
-        if !ok {
-            out.clear();
+        out.reserve(count);
+        if !copy_block(&block, out.spare_capacity_mut().as_mut_ptr().cast(), count * 4) {
+            return false;
         }
-        ok
+        // SAFETY: `reserve` garantiza `count` elementos `f32` libres desde 0, y
+        // `copy_block` ha escrito `count * 4` bytes.
+        unsafe { out.set_len(count) };
+        true
     }
 
     fn is_keyframe(&self) -> bool {
@@ -277,13 +284,13 @@ impl SampleBufferExt for CMSampleBuffer {
                 return Ok(Some(f(AudioPcm { frames, rate, data })));
             }
             let ch = if planar { 1 } else { channels.max(1) };
-            let Some(data) = slice::<f32>(first, frames * ch) else { return Ok(None) };
+            let Some(data) = slice::<f32>(first, frames.saturating_mul(ch)) else { return Ok(None) };
             let frames = data.len() / ch;
             let data = Pcm::F32Interleaved(&data[..frames * ch], ch);
             Ok(Some(f(AudioPcm { frames, rate, data })))
         } else if is_int && bits == 16 {
             let ch = if planar { 1 } else { channels.max(1) };
-            let Some(data) = slice::<i16>(first, frames * ch) else { return Ok(None) };
+            let Some(data) = slice::<i16>(first, frames.saturating_mul(ch)) else { return Ok(None) };
             let frames = data.len() / ch;
             let data = Pcm::I16Interleaved(&data[..frames * ch], ch);
             Ok(Some(f(AudioPcm { frames, rate, data })))

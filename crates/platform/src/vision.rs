@@ -21,33 +21,37 @@ pub struct PersonSegmenter {
 impl PersonSegmenter {
     /// `fast`: calidad «rápida» (la mitad de gasto) en vez de «equilibrada».
     pub fn new(fast: bool) -> Self {
-        // SAFETY: objetos de Vision recién creados y usados sólo en este hilo.
-        unsafe {
-            let handler = VNSequenceRequestHandler::init(VNSequenceRequestHandler::alloc());
-            let request = VNGeneratePersonSegmentationRequest::new();
-            request.setQualityLevel(if fast {
-                VNGeneratePersonSegmentationRequestQualityLevel::Fast
-            } else {
-                VNGeneratePersonSegmentationRequestQualityLevel::Balanced
-            });
-            request.setOutputPixelFormat(kCVPixelFormatType_OneComponent8);
-            let as_request: &VNRequest = &request;
-            let requests = NSArray::from_slice(&[as_request]);
-            Self { handler, request, requests }
-        }
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: objetos de Vision recién creados y usados sólo en este hilo.
+            unsafe {
+                let handler = VNSequenceRequestHandler::init(VNSequenceRequestHandler::alloc());
+                let request = VNGeneratePersonSegmentationRequest::new();
+                request.setQualityLevel(if fast {
+                    VNGeneratePersonSegmentationRequestQualityLevel::Fast
+                } else {
+                    VNGeneratePersonSegmentationRequestQualityLevel::Balanced
+                });
+                request.setOutputPixelFormat(kCVPixelFormatType_OneComponent8);
+                let as_request: &VNRequest = &request;
+                let requests = NSArray::from_slice(&[as_request]);
+                Self { handler, request, requests }
+            }
+        })
     }
 
     /// Máscara (OneComponent8) de la persona en `frame`.
     pub fn segment(&self, frame: &CVPixelBuffer) -> Result<Option<PixelBuffer>, Retained<NSError>> {
-        // SAFETY: el buffer es válido mientras dura la llamada; petición y
-        // manejador sólo se usan en este hilo.
-        unsafe {
-            self.handler.performRequests_onCVPixelBuffer_error(&self.requests, frame)?;
-            Ok(self
-                .request
-                .results()
-                .and_then(|results| results.firstObject())
-                .map(|observation| PixelBuffer(observation.pixelBuffer().retain())))
-        }
+        objc2::rc::autoreleasepool(|_| {
+            // SAFETY: el buffer es válido mientras dura la llamada; petición y
+            // manejador sólo se usan en este hilo.
+            unsafe {
+                self.handler.performRequests_onCVPixelBuffer_error(&self.requests, frame)?;
+                Ok(self
+                    .request
+                    .results()
+                    .and_then(|results| results.firstObject())
+                    .map(|observation| PixelBuffer(observation.pixelBuffer().retain())))
+            }
+        })
     }
 }

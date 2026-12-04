@@ -227,7 +227,11 @@ impl PixelBufferMut {
         let Some(lock) = self.lock() else { return false };
         let Some(raw) = raw_plane(lock.buf, 0) else { return false };
         let (w, h) = (raw.width, raw.height);
-        if w == 0 || h == 0 || raw.stride < w * 4 || raw.len < raw.stride * h {
+        if w == 0
+            || h == 0
+            || w.checked_mul(4).is_none_or(|row| raw.stride < row)
+            || raw.stride.checked_mul(h).is_none_or(|total| raw.len < total)
+        {
             return false;
         }
         // SAFETY: la memoria (stride × alto bytes) está bloqueada para escribir
@@ -320,6 +324,9 @@ pub(crate) fn buffer_attributes(width: u32, height: u32, pixel_format: u32) -> c
 
 impl BufferPool {
     pub fn new(width: u32, height: u32, pixel_format: u32, matrix: ColorMatrix) -> Option<Self> {
+        if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+            return None;
+        }
         let attrs = buffer_attributes(width, height, pixel_format);
         let mut pool: *mut CVPixelBufferPool = std::ptr::null_mut();
         // SAFETY: diccionario válido y puntero de salida a una variable local.

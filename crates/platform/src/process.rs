@@ -6,6 +6,32 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
 use std::ffi::CString;
 
+/// Ejecuta `work` en un hilo propio llamado `name` (con `autoreleasepool` y
+/// captura de pánicos). Si el sistema no puede crear más hilos, delega en la
+/// cola global de GCD para no perder el cierre de sesiones nativas ni bloquear
+/// un callback en curso.
+pub fn spawn_detached(name: &str, work: impl FnOnce() + Send + 'static) {
+    use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
+    use std::sync::{Arc, Mutex};
+    let clean: String = name.chars().filter(|&c| c != '\0').collect();
+    let slot = Arc::new(Mutex::new(Some(work)));
+    let inner = slot.clone();
+    let spawned = std::thread::Builder::new().name(clean).spawn(move || {
+        let work = inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(work) = work {
+            crate::from_system(work);
+        }
+    });
+    if let Err(e) = spawned {
+        log::error!("No se pudo crear el hilo {name}: {e}; se ejecuta en la cola global");
+        let work = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(work) = work {
+            DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility))
+                .exec_async(move || crate::from_system(work));
+        }
+    }
+}
+
 /// Segundos de CPU (usuario + sistema) que lleva consumidos el proceso.
 pub fn cpu_time_secs() -> f64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
@@ -89,13 +115,13 @@ pub struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
 
 impl Activity {
     pub fn begin(options: NSActivityOptions, reason: &NSString) -> Self {
-        Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, reason))
+        objc2::rc::autoreleasepool(|_| Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, reason)))
     }
 }
 
 impl Drop for Activity {
     fn drop(&mut self) {
         // SAFETY: es el token que devolvió beginActivityWithOptions:reason:, y se termina una vez.
-        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) };
+        objc2::rc::autoreleasepool(|_| unsafe { NSProcessInfo::processInfo().endActivity(&self.0) });
     }
 }

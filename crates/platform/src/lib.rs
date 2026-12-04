@@ -30,11 +30,16 @@ pub mod vt;
 pub mod web;
 
 /// Ejecuta código de Rust llamado desde el sistema (callbacks, delegados,
-/// bloques). Un pánico no puede atravesar marcos de C/Objective-C: si ocurre,
-/// el proceso termina (el mensaje del pánico ya se ha escrito).
-pub(crate) fn from_system<R>(f: impl FnOnce() -> R) -> R {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+/// bloques) dentro de un `autoreleasepool`. Un pánico no puede atravesar marcos
+/// de C/Objective-C: si ocurre, el hook ya lo ha registrado en disco y se
+/// devuelve el valor de reserva sin tumbar la emisión.
+pub(crate) fn from_system_or<R>(default: R, f: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| objc2::rc::autoreleasepool(|_| f()))) {
         Ok(value) => value,
-        Err(_) => std::process::abort(),
+        Err(_) => default,
     }
+}
+
+pub(crate) fn from_system(f: impl FnOnce()) {
+    from_system_or((), f);
 }

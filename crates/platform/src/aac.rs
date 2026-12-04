@@ -47,38 +47,47 @@ unsafe extern "C-unwind" fn input_proc(
     _out_desc: *mut *mut AudioStreamPacketDescription,
     user: *mut c_void,
 ) -> i32 {
-    // SAFETY: `user` es el `InputState` de `encode`, vivo durante toda la
-    // llamada a FillComplexBuffer; `io_packets` e `io_data` son válidos y con
-    // al menos un buffer, como garantiza AudioConverter.
-    unsafe {
-        let state = &mut *(user as *mut InputState);
-        let list = &mut *io_data.as_ptr();
-        if state.consumed {
-            *io_packets.as_ptr() = 0;
-            list.mBuffers[0].mData = std::ptr::null_mut();
-            list.mBuffers[0].mDataByteSize = 0;
-            return NO_MORE_DATA;
+    crate::from_system_or(-50, || {
+        // SAFETY: `user` es el `InputState` de `encode`, vivo durante toda la
+        // llamada a FillComplexBuffer; `io_packets` e `io_data` son válidos y con
+        // al menos un buffer, como garantiza AudioConverter.
+        unsafe {
+            let state = &mut *(user as *mut InputState);
+            let list = &mut *io_data.as_ptr();
+            if state.consumed {
+                *io_packets.as_ptr() = 0;
+                list.mBuffers[0].mData = std::ptr::null_mut();
+                list.mBuffers[0].mDataByteSize = 0;
+                return NO_MORE_DATA;
+            }
+            state.consumed = true;
+            *io_packets.as_ptr() = state.frames;
+            list.mNumberBuffers = 1;
+            list.mBuffers[0].mNumberChannels = state.channels;
+            list.mBuffers[0].mData = state.data as *mut c_void;
+            list.mBuffers[0].mDataByteSize = state.frames.saturating_mul(state.channels).saturating_mul(4);
+            0
         }
-        state.consumed = true;
-        *io_packets.as_ptr() = state.frames;
-        list.mNumberBuffers = 1;
-        list.mBuffers[0].mNumberChannels = state.channels;
-        list.mBuffers[0].mData = state.data as *mut c_void;
-        list.mBuffers[0].mDataByteSize = state.frames * state.channels * 4;
-        0
-    }
+    })
 }
 
 impl AacEncoder {
     /// `frames_per_packet` es el tamaño de bloque de `encode` (1024 en AAC-LC).
     pub fn new(sample_rate: u32, channels: u32, frames_per_packet: u32, bitrate_bps: u32) -> Result<Self, i32> {
+        if !(8_000..=384_000).contains(&sample_rate)
+            || !(1..=8).contains(&channels)
+            || !(1..=4096).contains(&frames_per_packet)
+        {
+            return Err(-50); // paramErr
+        }
+        let bytes_per_frame = channels * 4;
         let mut input = AudioStreamBasicDescription {
             mSampleRate: sample_rate as f64,
             mFormatID: kAudioFormatLinearPCM,
             mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: channels * 4,
+            mBytesPerPacket: bytes_per_frame,
             mFramesPerPacket: 1,
-            mBytesPerFrame: channels * 4,
+            mBytesPerFrame: bytes_per_frame,
             mChannelsPerFrame: channels,
             mBitsPerChannel: 32,
             mReserved: 0,
@@ -100,12 +109,15 @@ impl AacEncoder {
             unsafe { AudioConverterNew(NonNull::from(&mut input), NonNull::from(&mut output), NonNull::from(&mut converter)) };
         let converter = match NonNull::new(converter.cast::<c_void>()) {
             Some(converter) if status == 0 => converter,
-            _ => return Err(status),
+            _ => return Err(if status != 0 { status } else { -50 }),
         };
         let mut bitrate = bitrate_bps;
         // SAFETY: conversor válido; la propiedad es un UInt32 de 4 bytes.
-        unsafe {
-            AudioConverterSetProperty(converter.as_ptr().cast(), kAudioConverterEncodeBitRate, 4, NonNull::from(&mut bitrate).cast());
+        let br_status = unsafe {
+            AudioConverterSetProperty(converter.as_ptr().cast(), kAudioConverterEncodeBitRate, 4, NonNull::from(&mut bitrate).cast())
+        };
+        if br_status != 0 {
+            log::warn!("AAC: no se pudo fijar el bitrate de {bitrate_bps} bps (código {br_status})");
         }
         let mut prime = AudioConverterPrimeInfo { leadingFrames: 0, trailingFrames: 0 };
         let mut size = size_of::<AudioConverterPrimeInfo>() as u32;
@@ -139,7 +151,7 @@ impl AacEncoder {
     /// Codifica exactamente un bloque (`frames_per_packet` frames intercalados).
     /// Devuelve el paquete AAC crudo, o `None` si el codificador aún lo retiene.
     pub fn encode(&mut self, pcm: &[f32]) -> Result<Option<&[u8]>, i32> {
-        let samples = (self.frames_per_packet * self.channels) as usize;
+        let samples = (self.frames_per_packet as usize).saturating_mul(self.channels as usize);
         if pcm.len() != samples {
             return Err(-50); // paramErr
         }
@@ -149,6 +161,7 @@ impl AacEncoder {
         let mut state =
             InputState { data: input.as_ptr(), frames: self.frames_per_packet, channels: self.channels, consumed: false };
         let mut packets: u32 = 1;
+        let mut desc = AudioStreamPacketDescription { mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: 0 };
         let mut list = AudioBufferList {
             mNumberBuffers: 1,
             mBuffers: [AudioBuffer {
@@ -159,7 +172,8 @@ impl AacEncoder {
         };
         // SAFETY: `state` apunta a una copia propia del bloque (con los frames
         // que declara) que no se toca hasta dos llamadas después, y vive toda la
-        // llamada; `list` apunta a `self.out` con su tamaño real.
+        // llamada; `list` apunta a `self.out` con su tamaño real y `desc` tiene
+        // sitio para 1 paquete (`packets == 1`).
         let status = unsafe {
             AudioConverterFillComplexBuffer(
                 self.converter.as_ptr().cast(),
@@ -167,14 +181,16 @@ impl AacEncoder {
                 (&raw mut state).cast(),
                 NonNull::from(&mut packets),
                 NonNull::from(&mut list),
-                std::ptr::null_mut(),
+                &mut desc,
             )
         };
         if status != 0 && status != NO_MORE_DATA {
             return Err(status);
         }
-        let len = (list.mBuffers[0].mDataByteSize as usize).min(self.out.len());
-        Ok((packets > 0 && len > 0).then(|| &self.out[..len]))
+        let raw_len = if desc.mDataByteSize > 0 { desc.mDataByteSize } else { list.mBuffers[0].mDataByteSize };
+        let start = (desc.mStartOffset.max(0) as usize).min(self.out.len());
+        let end = start.saturating_add(raw_len as usize).min(self.out.len());
+        Ok((packets > 0 && end > start).then(|| &self.out[start..end]))
     }
 
     /// Descarta lo que retiene el codificador (tras una discontinuidad).

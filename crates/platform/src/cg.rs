@@ -6,17 +6,33 @@ use objc2_core_graphics::{
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::LazyLock;
+
+struct CachedSpace(Option<CFRetained<CGColorSpace>>);
+
+// SAFETY: CGColorSpace es inmutable y thread-safe en CoreGraphics.
+unsafe impl Send for CachedSpace {}
+// SAFETY: ver `Send`.
+unsafe impl Sync for CachedSpace {}
+
+static SRGB: LazyLock<CachedSpace> = LazyLock::new(|| {
+    // SAFETY: constante inmutable del framework.
+    CachedSpace(CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })))
+});
+
+static LINEAR_SRGB: LazyLock<CachedSpace> = LazyLock::new(|| {
+    // SAFETY: constante inmutable del framework.
+    CachedSpace(CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearSRGB })))
+});
 
 /// Espacio de color sRGB.
 pub fn srgb() -> Option<CFRetained<CGColorSpace>> {
-    // SAFETY: constante inmutable del framework.
-    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+    SRGB.0.clone()
 }
 
 /// Espacio sRGB lineal extendido (el de trabajo de CoreImage).
 pub fn extended_linear_srgb() -> Option<CFRetained<CGColorSpace>> {
-    // SAFETY: constante inmutable del framework.
-    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceExtendedLinearSRGB }))
+    LINEAR_SRGB.0.clone()
 }
 
 /// Contexto de mapa de bits con memoria propia (la reserva CoreGraphics).
@@ -36,10 +52,28 @@ pub fn bitmap_context(
 
 /// Rectángulo con las esquinas redondeadas (el radio se limita a media caja).
 pub fn rounded_rect(rect: CGRect, radius: f64) -> CFRetained<CGPath> {
-    let max = (rect.size.width.abs().min(rect.size.height.abs()) / 2.0).max(0.0);
+    let finite = rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && rect.size.width.is_finite()
+        && rect.size.height.is_finite();
+    let rect = if finite {
+        objc2_core_foundation::CGRect::new(
+            objc2_core_foundation::CGPoint::new(
+                rect.origin.x + rect.size.width.min(0.0),
+                rect.origin.y + rect.size.height.min(0.0),
+            ),
+            objc2_core_foundation::CGSize::new(rect.size.width.abs(), rect.size.height.abs()),
+        )
+    } else {
+        objc2_core_foundation::CGRect::new(
+            objc2_core_foundation::CGPoint::new(0.0, 0.0),
+            objc2_core_foundation::CGSize::new(0.0, 0.0),
+        )
+    };
+    let max = (rect.size.width.min(rect.size.height) / 2.0).max(0.0);
     let radius = if radius.is_finite() { radius.clamp(0.0, max) } else { 0.0 };
-    // SAFETY: radio dentro de lo que admite CoreGraphics y sin transformación
-    // (puntero nulo permitido).
+    // SAFETY: rectángulo normalizado y finito, radio dentro de lo que admite
+    // CoreGraphics y sin transformación (puntero nulo permitido).
     unsafe { CGPath::with_rounded_rect(rect, radius, radius, std::ptr::null()) }
 }
 

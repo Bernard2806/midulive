@@ -62,6 +62,7 @@ statics! {
 
     // AppKit: pesos y diseños de fuente.
     objc2_app_kit::NSFontWeightRegular: NSFontWeight;
+    objc2_app_kit::NSFontWeightMedium: NSFontWeight;
     objc2_app_kit::NSFontWeightSemibold: NSFontWeight;
     objc2_app_kit::NSFontWeightBold: NSFontWeight;
     objc2_app_kit::NSFontWeightBlack: NSFontWeight;
