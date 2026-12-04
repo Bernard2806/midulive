@@ -16,7 +16,7 @@ use objc2_av_foundation::{
     AVCaptureSessionPreset1280x720, AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVMediaType, AVMediaTypeAudio, AVMediaTypeVideo,
 };
-use objc2_core_media::{CMClock, CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetDimensions};
+use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMClock, CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::{
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -729,7 +729,11 @@ impl CaptureSession {
                     DataOutput::Video(output)
                 } else {
                     let output = AVCaptureAudioDataOutput::new();
-                    output.setAudioSettings(Some(&pcm_settings(audio_rate, 2)));
+                    // Con más de dos canales (interfaces de audio) se piden todos y
+                    // el mezclador usa los dos primeros: al pedir dos, macOS los suma
+                    // todos, y el micro llega saturado y con el sonido del ordenador.
+                    let channels = audio_channels(&device).max(2);
+                    output.setAudioSettings(Some(&pcm_settings(audio_rate, channels)));
                     let delegate: &ProtocolObject<dyn AVCaptureAudioDataOutputSampleBufferDelegate> =
                         ProtocolObject::from_ref(&*sink);
                     output.setSampleBufferDelegate_queue(Some(delegate), Some(&queue));
@@ -789,6 +793,15 @@ impl CaptureSession {
                 uid.map(|s| s.to_string()).unwrap_or_default()
             }
         })
+    }
+}
+
+/// Canales que entrega un dispositivo de audio (0 si no se sabe).
+fn audio_channels(device: &AVCaptureDevice) -> u32 {
+    // SAFETY: dispositivo válido; el puntero devuelto vive lo que la descripción.
+    unsafe {
+        let description = device.activeFormat().formatDescription();
+        CMAudioFormatDescriptionGetStreamBasicDescription(&description).as_ref().map_or(0, |d| d.mChannelsPerFrame)
     }
 }
 
