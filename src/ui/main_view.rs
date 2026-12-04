@@ -3287,7 +3287,7 @@ impl Dock {
                 ("No admite HEVC: usa H.264".into(), palette::warn(), None)
             }
             None if over_bitrate && dest.enabled => (
-                format!("Bitrate recomendado ≤ {} kbps", dest.platform.max_bitrate_kbps()),
+                format!("Listo · el directo irá a {} kbps", m.config.stream_bitrate(canvas)),
                 palette::warn(),
                 None,
             ),

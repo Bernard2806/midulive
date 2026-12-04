@@ -888,6 +888,35 @@ pub(super) mod tests {
         engine.shutdown();
     }
 
+    /// Kick no admite los 10 Mbps del lienzo: al sumarlo en pleno directo baja
+    /// el bitrate, y el dinámico no lo vuelve a subir.
+    #[test]
+    fn adding_kick_mid_stream_lowers_the_canvas_bitrate() {
+        let mut config = stream_config();
+        config.output.video_bitrate_kbps = 10_000;
+        config.output.dynamic_bitrate = true;
+        config.destinations.clear();
+        let (port, _youtube) = fake_server();
+        let mut youtube = Destination::new(Platform::YouTube);
+        (youtube.server, youtube.key, youtube.enabled) = (format!("rtmp://127.0.0.1:{port}/app"), "a".into(), true);
+        config.destinations.push(youtube);
+        let (engine, _preview) = Engine::new(&config);
+        engine.start_stream(&config).unwrap();
+        let bitrates = || {
+            let guard = engine.inner.session.lock();
+            let p = guard.as_ref().unwrap().pipelines[0].as_ref().unwrap();
+            (p.encoder.bitrate_kbps(), p.governor.as_ref().unwrap().lock().target)
+        };
+        assert_eq!(bitrates(), (10_000, 10_000));
+        let (port, _kick) = fake_server();
+        let mut kick = Destination::new(Platform::Kick);
+        (kick.server, kick.key, kick.enabled) = (format!("rtmp://127.0.0.1:{port}/app"), "b".into(), true);
+        engine.add_destination(&kick, &config).unwrap();
+        assert_eq!(bitrates(), (8_000, 8_000));
+        engine.stop_stream();
+        engine.shutdown();
+    }
+
     /// Si la conexión de Enhanced Broadcasting agota sus reintentos, se vuelve a
     /// pedir la configuración y se conecta de nuevo (aquí, a otro servidor).
     #[test]

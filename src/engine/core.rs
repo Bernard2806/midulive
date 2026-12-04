@@ -876,7 +876,10 @@ impl Engine {
             Canvas::Vertical if out.encoder.is_hevc() => EncoderKind::H264Hardware,
             _ => out.encoder,
         };
-        let video_kbps = config.canvas_bitrate(canvas);
+        let video_kbps = config.stream_bitrate(canvas);
+        if video_kbps < config.canvas_bitrate(canvas) {
+            log::info!("{width}×{height}: {video_kbps} kbps, el máximo que admiten todos sus destinos");
+        }
         let info = SessionInfo {
             width,
             height,
@@ -1116,6 +1119,7 @@ impl Engine {
         super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         let canvas = config.dest_canvas(dest);
         let hub = self.ensure_pipeline(canvas, config)?;
+        self.limit_bitrate(canvas, dest.platform.max_bitrate_kbps());
         let options = self.broadcast_options(canvas, config);
         let requester = self.keyframe_requester(canvas);
         let mut broadcaster = hub.broadcaster.write();
@@ -1129,6 +1133,20 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Baja el bitrate de un lienzo que ya emite si supera `max` (el de un
+    /// destino que se suma en pleno directo).
+    fn limit_bitrate(&self, canvas: Canvas, max: u32) {
+        let guard = self.inner.session.lock();
+        let Some(pipeline) = guard.as_ref().and_then(|s| s.pipelines[ix(canvas)].as_ref()) else { return };
+        if let Some(governor) = &pipeline.governor {
+            governor.lock().limit(max);
+        }
+        let current = pipeline.encoder.bitrate_kbps();
+        if current > max && pipeline.encoder.set_bitrate(max) {
+            log::info!("Bitrate limitado por un destino nuevo: {current} → {max} kbps");
+        }
     }
 
     /// Quita un destino de la emisión en curso. Si su lienzo se queda sin
@@ -1368,6 +1386,12 @@ impl Governor {
     fn new(target: u32, tracks: usize) -> Self {
         let minimum = (tracks as u32 * 100).max(300).min(target);
         Self { target, minimum, last_sample: None, last_change: None, calm_since: None, previous: HashMap::new() }
+    }
+
+    /// No volver a subir por encima de `max`.
+    fn limit(&mut self, max: u32) {
+        self.target = self.target.min(max);
+        self.minimum = self.minimum.min(self.target);
     }
 
     /// Con varios destinos manda el más sano: si la subida no da abasto se

@@ -1664,6 +1664,17 @@ impl Config {
         }
     }
 
+    /// Bitrate con el que se emite un lienzo: el suyo, sin pasar del máximo de
+    /// ninguno de sus destinos activos (todos reciben el mismo vídeo y Kick, por
+    /// ejemplo, puede cortar la emisión si lo supera).
+    pub fn stream_bitrate(&self, canvas: Canvas) -> u32 {
+        self.destinations
+            .iter()
+            .filter(|d| d.enabled && d.is_configured() && !d.uses_enhanced(self) && self.dest_canvas(d) == canvas)
+            .map(|d| d.platform.max_bitrate_kbps())
+            .fold(self.canvas_bitrate(canvas), u32::min)
+    }
+
     /// Con el lienzo vertical activo, da a cada fuente sin disposición vertical
     /// la del lienzo principal encajada en el vertical.
     /// Las fuentes del chat que siguen con el tamaño de letra y las cajas por
@@ -1719,6 +1730,21 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stream_bitrate_respects_every_active_destination() {
+        let mut config = Config::default();
+        config.output.video_bitrate_kbps = 10_000;
+        config.vertical.enabled = true;
+        for d in &mut config.destinations {
+            d.enabled = matches!(d.platform, Platform::YouTube | Platform::X);
+            (d.server, d.key) = ("rtmps://servidor/app".into(), "clave".into());
+        }
+        assert_eq!(config.stream_bitrate(Canvas::Main), 10_000);
+        config.destinations.iter_mut().find(|d| d.platform == Platform::Kick).unwrap().enabled = true;
+        assert_eq!(config.stream_bitrate(Canvas::Main), 8_000);
+        assert_eq!(config.stream_bitrate(Canvas::Vertical), config.vertical.bitrate_kbps, "cada lienzo, los suyos");
+    }
 
     #[test]
     fn twitch_test_mode_key() {
