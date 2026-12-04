@@ -629,7 +629,7 @@ impl Importer<'_> {
             });
             let dest = &mut config.destinations[index];
             dest.server = server;
-            dest.set_key(key);
+            dest.key = key;
             dest.enabled = true;
             if platform == Platform::Custom {
                 dest.name = name;

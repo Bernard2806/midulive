@@ -473,10 +473,6 @@ impl MainView {
                 settings::open(self, window, cx);
                 return;
             }
-            if streaming && dest.key_spent() {
-                self.ask_fresh_key(id, true, window, cx);
-                return;
-            }
             if dest.needs_vertical() && !self.config.vertical.enabled {
                 self.set_vertical_enabled(true, cx);
             }
@@ -514,7 +510,6 @@ impl MainView {
                 if last && m.engine.is_streaming() {
                     m.toggle_stream(window, cx);
                 } else {
-                    m.mark_keys_spent(&[id]);
                     m.engine.remove_destination(id);
                     m.stats = m.engine.stats();
                 }
@@ -1143,17 +1138,10 @@ impl MainView {
     /// orden y, si algo no lo está, pregunta si emitir igualmente.
     pub fn toggle_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.engine.is_streaming() {
-            self.mark_live_keys_spent();
             self.engine.stop_stream();
             self.stats = self.engine.stats();
             self.viewers = Viewers::default();
             cx.notify();
-            return;
-        }
-        // Instagram: la clave del directo anterior ya no vale; se pide la nueva.
-        let spent = self.config.destinations.iter().find(|d| d.enabled && d.key_spent()).map(|d| d.id);
-        if let Some(id) = spent {
-            self.ask_fresh_key(id, false, window, cx);
             return;
         }
         let problems = self.preflight();
@@ -1173,74 +1161,6 @@ impl MainView {
             if answer.await == Ok(0) {
                 this.update_in(cx, |m, window, cx| m.start_stream(window, cx)).ok();
             }
-        })
-        .detach();
-    }
-
-    /// Marca como gastadas las claves de un solo uso de los destinos que están
-    /// emitiendo (al terminar el directo o al quitarlos de él).
-    pub fn mark_live_keys_spent(&mut self) {
-        if !self.engine.is_streaming() {
-            return;
-        }
-        let sending: Vec<u64> = self.engine.stats().dests.iter().map(|d| d.id).collect();
-        self.mark_keys_spent(&sending);
-    }
-
-    fn mark_keys_spent(&mut self, ids: &[u64]) {
-        for dest in self.config.destinations.iter_mut() {
-            if ids.contains(&dest.id) && dest.platform.single_use_key() && !dest.key_used {
-                dest.key_used = true;
-                self.dirty = true;
-            }
-        }
-    }
-
-    /// Pide la clave nueva de un destino cuya clave ya se usó: se copia en la
-    /// plataforma y se pega con un clic. Luego sigue lo que se estaba haciendo:
-    /// iniciar la emisión o (`adding`) sumar el destino al directo en curso.
-    fn ask_fresh_key(&mut self, id: u64, adding: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dest) = self.config.destinations.iter().find(|d| d.id == id) else { return };
-        let name = dest.name.clone();
-        let title = format!("{name} necesita una clave nueva");
-        let paste = if adding { "Pegar y activar" } else { "Pegar y emitir" };
-        let detail = format!(
-            "La clave guardada es la del directo anterior y no se puede repetir. Copia la nueva ({}) y pulsa «{paste}».",
-            dest.platform.hint().split(" (").next().unwrap_or_default()
-        );
-        let skip = format!("Emitir sin {name}");
-        let buttons = if adding { vec![paste, "Cancelar"] } else { vec![paste, skip.as_str(), "Cancelar"] };
-        let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), &buttons, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let choice = answer.await;
-            this.update_in(cx, |m, window, cx| match choice {
-                Ok(0) => {
-                    let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
-                    let Some(dest) = m.config.destinations.iter_mut().find(|d| d.id == id) else { return };
-                    match dest.key_from_clipboard(&text) {
-                        Ok(key) => {
-                            dest.set_key(key);
-                            m.settings_changed(cx);
-                            if adding {
-                                m.set_destination_enabled(id, true, window, cx);
-                            } else {
-                                m.toggle_stream(window, cx);
-                            }
-                        }
-                        Err(error) => window.push_notification(
-                            Notification::warning(error).title(format!("{name}: no se ha pegado la clave")),
-                            cx,
-                        ),
-                    }
-                }
-                Ok(1) if !adding => {
-                    m.set_dest_flag(id, false);
-                    m.settings_changed(cx);
-                    m.toggle_stream(window, cx);
-                }
-                _ => {}
-            })
-            .ok();
         })
         .detach();
     }
@@ -1494,7 +1414,6 @@ impl Shell {
             twitch.update(cx, |t, cx| t.sync_tokens(cx));
             youtube.update(cx, |y, cx| y.sync_tokens(cx));
             self.main.update(cx, |m, _| {
-                m.mark_live_keys_spent();
                 m.save_now();
                 m.engine.shutdown();
             });
@@ -3278,11 +3197,6 @@ impl Dock {
             Some((_, DestState::Failed(error))) => ("Error".into(), palette::live(), Some(error)),
             Some((_, DestState::Stopped)) => ("Detenido".into(), theme.muted_foreground, None),
             None if !dest.is_configured() => ("Falta la clave de emisión".into(), theme.muted_foreground, None),
-            None if dest.key_spent() => (
-                "Clave de un directo anterior".into(),
-                if dest.enabled { palette::warn() } else { theme.muted_foreground },
-                Some("Al iniciar la transmisión se pide la clave nueva.".to_string()),
-            ),
             None if hevc_unsupported && dest.enabled => {
                 ("No admite HEVC: usa H.264".into(), palette::warn(), None)
             }

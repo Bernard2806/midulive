@@ -918,7 +918,7 @@ fn apply_stream_key(m: &mut MainView, key: String, enable: bool) -> bool {
     if dest.server.trim().is_empty() {
         dest.server = Platform::Twitch.default_server().into();
     }
-    dest.set_key(key);
+    dest.key = key;
     if enable {
         dest.enabled = true;
     }

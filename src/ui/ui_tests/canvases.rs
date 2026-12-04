@@ -219,56 +219,6 @@ fn youtube_vertical_signal_toggles_with_one_switch(cx: &mut TestAppContext) {
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
-#[gpui_kit::test]
-fn instagram_asks_for_a_fresh_key_each_live(cx: &mut TestAppContext) {
-    let mut config = test_config();
-    let ig = config.destinations.iter_mut().find(|d| d.platform == Platform::Instagram).unwrap();
-    // Servidor local cerrado: la emisión arranca pero no sale nada del Mac.
-    ig.server = "rtmp://127.0.0.1:9/rtmp".into();
-    ig.key = "IGKEY-viejo-123".into();
-    ig.key_used = true;
-    ig.enabled = true;
-    let id = ig.id;
-    let (handle, shell) = open_shell(cx, config);
-    let main = shell.read_with(cx, |shell, _| shell.main().clone());
-    let toggle = |cx: &mut TestAppContext| {
-        cx.update_window(handle, |_, window, cx| main.update(cx, |m, cx| m.toggle_stream(window, cx))).unwrap();
-        cx.run_until_parked();
-    };
-    let ig = |cx: &mut TestAppContext| main.read_with(cx, |m, _| m.config.destinations.iter().find(|d| d.id == id).unwrap().clone());
-    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
-
-    // Con la clave del directo anterior en el portapapeles no se emite.
-    toggle(cx);
-    assert!(cx.has_pending_prompt());
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("IGKEY-viejo-123".into()));
-    cx.simulate_prompt_answer("Pegar y emitir");
-    cx.run_until_parked();
-    assert!(ig(cx).key_spent() && !main.read_with(cx, |m, _| m.engine.is_streaming()));
-
-    // Con la nueva (aunque se copie con la URL delante) se guarda y se emite.
-    toggle(cx);
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("rtmp://127.0.0.1:9/rtmp/IGKEY-nuevo-456\n".into()));
-    cx.simulate_prompt_answer("Pegar y emitir");
-    cx.run_until_parked();
-    assert_eq!((ig(cx).key.as_str(), ig(cx).key_used), ("IGKEY-nuevo-456", false));
-    assert!(main.read_with(cx, |m, _| m.engine.is_streaming()));
-    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
-
-    // Al terminar, la clave queda gastada (y se guarda así).
-    toggle(cx);
-    assert!(!main.read_with(cx, |m, _| m.engine.is_streaming()));
-    assert!(ig(cx).key_spent());
-    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
-
-    // «Emitir sin Instagram»: se desactiva y se sigue sin él.
-    toggle(cx);
-    cx.simulate_prompt_answer("Emitir sin Instagram");
-    cx.run_until_parked();
-    assert!(!ig(cx).enabled && !cx.has_pending_prompt());
-    main.update(cx, |m, _| m.engine.shutdown());
-}
-
 /// Con el vertical activado se ven los dos lienzos; se puede ocultar
 /// cualquiera, pero nunca los dos, y el que se vuelve a mostrar pasa a editarse.
 #[gpui_kit::test]

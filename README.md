@@ -65,13 +65,11 @@ macOS pedirá permiso de micrófono, cámara y grabación de pantalla la primera
 | YouTube | YouTube Studio → Emitir en directo | Admite HEVC |
 | Twitch | **Conectar con Twitch** en Ajustes → Emisión (o Panel del creador → Configuración → Emisión) | Máx. recomendado 8500 kbps. Enhanced Broadcasting opcional |
 | Kick | Dashboard → Settings → Stream URL & Key | Usa la URL de servidor que te indique Kick |
-| Instagram | Instagram web → Crear → Vídeo en directo | La clave caduca en cada directo (Midulive te pide la nueva al emitir); formato vertical |
+| Instagram | Instagram web → Crear → Vídeo en directo | Formato vertical |
 | TikTok | LIVE Studio / LIVE Producer | Requiere acceso RTMP en tu cuenta; pega también la URL del servidor |
 | X | Media Studio → Producer → Sources | Requiere Premium |
 
 Con el lienzo vertical desactivado, todos los destinos reciben la misma resolución. Actívalo en **Ajustes → Vídeo** y elige en **Ajustes → Emisión** qué destinos lo reciben (Instagram y TikTok pasan a él solos). Con dos lienzos, la barra superior permite cambiar cuál se ve y se edita en el preview; el vertical va siempre en H.264 y la grabación es la del lienzo principal.
-
-**Instagram** no deja reutilizar la clave: al terminar cada directo, Midulive la marca como gastada («Clave de un directo anterior» en Destinos). Al iniciar la transmisión te la pide: copia la nueva en Instagram y pulsa «Pegar y emitir». Se comprueba que no sea la anterior ni la URL del servidor; si copias la URL completa, se queda con la clave. También puedes elegir «Emitir sin Instagram».
 
 **YouTube en horizontal y vertical a la vez**: en **Ajustes → Emisión → Añadir YouTube vertical** se crea una segunda señal de YouTube con otra clave (prográmala en YouTube Studio como otra emisión). Sale como un directo aparte, que YouTube muestra en el feed de Shorts. Su interruptor en el panel **Destinos** enciende también el lienzo vertical. El chat sigue los dos directos en el mismo panel, tus mensajes se envían a ambos y los espectadores se suman.
 

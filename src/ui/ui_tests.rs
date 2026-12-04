@@ -56,7 +56,6 @@ fn quit_can_be_cancelled_during_a_stream_and_recording(cx: &mut TestAppContext) 
     dest.server = "rtmp://127.0.0.1:9/live".into();
     dest.key = "test".into();
     dest.enabled = true;
-    let id = dest.id;
     let (window, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |s, _| s.main().clone());
     let path = main.update(cx, |m, _| {
@@ -74,7 +73,6 @@ fn quit_can_be_cancelled_during_a_stream_and_recording(cx: &mut TestAppContext) 
     assert!(!cx.has_pending_prompt());
     main.read_with(cx, |m, _| {
         assert!(m.engine.is_streaming() && m.engine.is_recording());
-        assert!(!m.config.destinations.iter().find(|d| d.id == id).unwrap().key_used);
     });
     cx.dispatch_action(window, super::Quit);
     cx.simulate_prompt_answer("Detener y salir");
@@ -82,7 +80,6 @@ fn quit_can_be_cancelled_during_a_stream_and_recording(cx: &mut TestAppContext) 
     assert!(cx.update_window(window, |_, _, _| ()).is_err());
     main.read_with(cx, |m, _| {
         assert!(!m.engine.is_streaming() && !m.engine.is_recording());
-        assert!(m.config.destinations.iter().find(|d| d.id == id).unwrap().key_used);
     });
     let recording = std::fs::read(&path).unwrap();
     assert!(recording.windows(4).any(|tag| tag == b"moov"), "MP4 finalizado al salir");
@@ -849,6 +846,9 @@ fn renders_twitch_enhanced_settings(cx: &mut TestAppContext) {
             frame(window, cx);
         })
         .unwrap();
+    }
+    main.update(cx, |m, _| m.engine.shutdown());
+}
 
 #[gpui_kit::test]
 fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
@@ -866,7 +866,4 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
     cx.update(|window, cx| frame(window, cx));
     main.update(&mut cx, |m, _| m.engine.shutdown());
-}
-    }
-    main.update(cx, |m, _| m.engine.shutdown());
 }

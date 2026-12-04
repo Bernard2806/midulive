@@ -232,7 +232,7 @@ impl SettingsView {
         };
         let name = field(&dest.name, "Nombre", false, |d, v| d.name = if v.is_empty() { d.platform.label().into() } else { v }, cx);
         let server = field(&dest.server, "rtmps://servidor/app", false, |d, v| d.server = v, cx);
-        let key = field(&dest.key, "Clave de emisión", true, |d, v| d.set_key(v), cx);
+        let key = field(&dest.key, "Clave de emisión", true, |d, v| d.key = v, cx);
         self.dests.push(DestInputs { id, name, server, key });
     }
 

@@ -75,7 +75,7 @@ impl Platform {
             Platform::YouTube => "YouTube Studio → Emitir en directo → Clave de emisión",
             Platform::Twitch => "Panel de control del creador → Configuración → Emisión",
             Platform::Kick => "Dashboard → Settings → Stream URL & Key",
-            Platform::Instagram => "Instagram web → Crear → Vídeo en directo → Clave de stream (caduca en cada directo)",
+            Platform::Instagram => "Instagram web → Crear → Vídeo en directo → Clave de stream",
             Platform::TikTok => "TikTok LIVE Studio / LIVE Producer → URL del servidor y clave (requiere acceso RTMP)",
             Platform::X => "Media Studio → Producer → Sources → RTMP (requiere Premium)",
             Platform::Custom => "Cualquier servidor RTMP o RTMPS",
@@ -102,11 +102,6 @@ impl Platform {
     /// Plataformas pensadas para vídeo vertical.
     pub fn is_vertical(self) -> bool {
         matches!(self, Platform::Instagram | Platform::TikTok)
-    }
-
-    /// La clave sólo vale para un directo: hay que pegar una nueva cada vez.
-    pub fn single_use_key(self) -> bool {
-        matches!(self, Platform::Instagram)
     }
 }
 
@@ -141,10 +136,6 @@ pub struct Destination {
     /// Lienzo que recibe (sólo cuenta con el lienzo vertical activado).
     #[serde(default)]
     pub canvas: Canvas,
-    /// La clave ya se usó en un directo y la plataforma no deja repetirla
-    /// (ver [`Platform::single_use_key`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub key_used: bool,
     /// Twitch Enhanced Broadcasting: Midulive codifica las calidades que pide
     /// Twitch y las envía juntas por una sola conexión.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -168,7 +159,6 @@ impl Destination {
             server: platform.default_server().to_string(),
             key: String::new(),
             canvas: if platform.is_vertical() { Canvas::Vertical } else { Canvas::Main },
-            key_used: false,
             enhanced: false,
             enhanced_vertical: false,
             bandwidth_test: false,
@@ -195,44 +185,6 @@ impl Destination {
     /// Usa Enhanced Broadcasting (sólo Twitch, en el lienzo principal).
     pub fn uses_enhanced(&self, config: &Config) -> bool {
         self.platform == Platform::Twitch && self.enhanced && config.dest_canvas(self) == Canvas::Main
-    }
-
-    /// Cambia la clave; una distinta deja de estar gastada.
-    pub fn set_key(&mut self, key: String) {
-        if key != self.key {
-            self.key = key;
-            self.key_used = false;
-        }
-    }
-
-    /// Clave de un directo anterior que no se puede volver a usar.
-    pub fn key_spent(&self) -> bool {
-        self.key_used && self.platform.single_use_key() && !self.key.trim().is_empty()
-    }
-
-    /// La clave copiada del portapapeles, comprobada: sin espacios, que no sea
-    /// la URL del servidor (si se copió la URL completa, se toma lo que va
-    /// detrás) ni la del directo anterior.
-    pub fn key_from_clipboard(&self, text: &str) -> Result<String, String> {
-        let text = text.trim();
-        if text.is_empty() {
-            return Err("El portapapeles está vacío.".into());
-        }
-        let server = self.server.trim().trim_end_matches('/');
-        let key = match text.strip_prefix(server).and_then(|rest| rest.strip_prefix('/')) {
-            Some(rest) if !server.is_empty() => rest.trim_matches('/'),
-            _ => text,
-        };
-        if key.contains("://") {
-            return Err("Es una URL de servidor: copia la clave de emisión.".into());
-        }
-        if key.len() < 8 || key.chars().any(char::is_whitespace) {
-            return Err("No parece una clave de emisión.".into());
-        }
-        if key == self.key && self.key_used {
-            return Err("Es la clave del directo anterior: copia la nueva.".into());
-        }
-        Ok(key.to_string())
     }
 
     pub fn is_configured(&self) -> bool {
@@ -1292,16 +1244,6 @@ impl Source {
             opacity: 1.0,
             crop: Crop::default(),
             vertical: None,
-    /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
-    pub youtube_client: YouTubeClient,
-}
-
-/// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct YouTubeClient {
-    pub id: String,
-    pub secret: String,
             effects: Effects::default(),
         }
     }
@@ -1350,6 +1292,16 @@ pub struct Config {
     pub twitch: Option<TwitchAccount>,
     /// Canal de YouTube conectado con «Conectar con YouTube».
     pub youtube: Option<YouTubeAccount>,
+    /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
+    pub youtube_client: YouTubeClient,
+}
+
+/// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct YouTubeClient {
+    pub id: String,
+    pub secret: String,
 }
 
 /// Sesión de YouTube (OAuth de Google). Se guarda con permisos 600, como el resto.
@@ -1359,7 +1311,6 @@ pub struct YouTubeAccount {
     pub title: String,
     pub access_token: String,
     pub refresh_token: String,
-            youtube_client: YouTubeClient::default(),
 }
 
 /// Sesión de Twitch (OAuth, flujo de código de dispositivo). Se guarda con el
@@ -1408,6 +1359,7 @@ impl Default for Config {
             ui: UiSettings::default(),
             twitch: None,
             youtube: None,
+            youtube_client: YouTubeClient::default(),
         }
     }
 }
@@ -1953,34 +1905,6 @@ mod canvas_tests {
         assert_eq!(config.primary_destination(Platform::YouTube).unwrap().id, main_id);
         // Las plataformas verticales no dependen del interruptor.
         assert!(!Destination::new(Platform::TikTok).needs_vertical());
-    }
-
-    #[test]
-    fn instagram_keys_are_single_use() {
-        let mut ig = Destination::new(Platform::Instagram);
-        ig.key = "17890001?s_vt=ig&a=Abc".into();
-        assert!(!ig.key_spent());
-        ig.key_used = true;
-        assert!(ig.key_spent());
-        assert_eq!(ig.key_from_clipboard("  17890001?s_vt=ig&a=Abc \n").unwrap_err(), "Es la clave del directo anterior: copia la nueva.");
-        assert_eq!(ig.key_from_clipboard("17890002?s_vt=ig&a=Xyz").unwrap(), "17890002?s_vt=ig&a=Xyz");
-        // URL completa: se queda lo que va detrás del servidor.
-        assert_eq!(
-            ig.key_from_clipboard("rtmps://live-upload.instagram.com:443/rtmp/17890003?s_vt=ig").unwrap(),
-            "17890003?s_vt=ig"
-        );
-        assert!(ig.key_from_clipboard("rtmps://live-upload.instagram.com:443/rtmp/").is_err());
-        assert!(ig.key_from_clipboard("hola que tal").is_err());
-        assert!(ig.key_from_clipboard("").is_err());
-        ig.set_key("17890002?s_vt=ig&a=Xyz".into());
-        assert!(!ig.key_spent());
-        // En otras plataformas la clave se reutiliza.
-        let mut yt = Destination::new(Platform::YouTube);
-        yt.key = "abcd-efgh".into();
-        yt.key_used = true;
-        assert!(!yt.key_spent());
-        // Sólo se guarda si está gastada.
-        assert!(serde_json::to_value(Destination::new(Platform::Instagram)).unwrap().get("key_used").is_none());
     }
 
     #[test]
