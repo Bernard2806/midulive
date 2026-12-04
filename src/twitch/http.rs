@@ -54,9 +54,17 @@ pub fn tls_connect(
     let addrs: Vec<_> =
         (host, port).to_socket_addrs().with_context(|| format!("No se pudo resolver {host}"))?.collect();
     let mut last_err = None;
+    let per_addr = if addrs.len() > 1 { timeout.min(Duration::from_secs(4)) } else { timeout };
+    let deadline = std::time::Instant::now() + timeout;
     let sock = addrs
         .iter()
-        .find_map(|addr| TcpStream::connect_timeout(addr, timeout).map_err(|e| last_err = Some(e)).ok())
+        .find_map(|addr| {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            TcpStream::connect_timeout(addr, per_addr.min(left)).map_err(|e| last_err = Some(e)).ok()
+        })
         .ok_or_else(|| {
             let reason = last_err.map(|e| e.to_string()).unwrap_or_else(|| "sin direcciones".into());
             anyhow!("No se pudo conectar a {host}:{port} ({reason})")
@@ -112,51 +120,87 @@ pub enum Body<'a> {
 }
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
-    let (host, port, path) = split_url(url)?;
     let (content_type, payload) = match body {
         Body::None => (None, Vec::new()),
         Body::Form(text) => (Some("application/x-www-form-urlencoded"), text.into_bytes()),
         Body::Json(value) => (Some("application/json"), serde_json::to_vec(value)?),
     };
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Midulive/{}\r\nAccept: application/json\r\nConnection: close\r\n",
-        env!("CARGO_PKG_VERSION")
-    );
-    for (name, value) in headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
-    }
-    if let Some(content_type) = content_type {
-        head.push_str(&format!("Content-Type: {content_type}\r\n"));
-    }
-    if !payload.is_empty() || matches!(method, "POST" | "PATCH" | "PUT") {
-        head.push_str(&format!("Content-Length: {}\r\n", payload.len()));
-    }
-    head.push_str("\r\n");
+    let origin_host = split_url(url)?.0.to_string();
+    let mut current_url = url.to_string();
+    for _ in 0..=5 {
+        let (host, port, path) = split_url(&current_url)?;
+        let same_host = host.eq_ignore_ascii_case(&origin_host);
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Midulive/{}\r\nAccept: application/json\r\nConnection: close\r\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        for (name, value) in headers {
+            if !same_host && name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            let clean_name: String = name.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            let clean_val: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            head.push_str(&format!("{clean_name}: {clean_val}\r\n"));
+        }
+        if let Some(content_type) = content_type {
+            head.push_str(&format!("Content-Type: {content_type}\r\n"));
+        }
+        if !payload.is_empty() || matches!(method, "POST" | "PATCH" | "PUT") {
+            head.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+        }
+        head.push_str("\r\n");
 
-    let mut stream = tls_connect(host, port, TIMEOUT)?;
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(&payload)?;
-    stream.flush()?;
+        let mut stream = tls_connect(host, port, TIMEOUT)?;
+        stream.write_all(head.as_bytes())?;
+        stream.write_all(&payload)?;
+        stream.flush()?;
 
-    let mut buf = Vec::with_capacity(8 * 1024);
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        if let Some(response) = parse_response(&buf)? {
-            return Ok(response);
+        let mut buf = Vec::with_capacity(8 * 1024);
+        let mut chunk = [0u8; 16 * 1024];
+        let mut parsed_head: Option<Head> = None;
+        let (resp, location) = loop {
+            if parsed_head.is_none() {
+                if let Some(h) = parse_head(&buf)? {
+                    if h.content_length.is_some_and(|len| len > MAX_RESPONSE) {
+                        bail!("Respuesta demasiado grande");
+                    }
+                    parsed_head = Some(h);
+                } else if buf.len() > 64 * 1024 {
+                    bail!("Cabeceras HTTP demasiado grandes");
+                }
+            }
+            if let Some(h) = &parsed_head
+                && let Some(response) = finish_response(h, &buf)?
+            {
+                break (response, h.location.clone());
+            }
+            if buf.len() > MAX_RESPONSE + 64 * 1024 {
+                bail!("Respuesta demasiado grande");
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => break (parse_response_eof(&buf)?, parsed_head.and_then(|h| h.location)),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                // Muchos servidores cierran sin close_notify: es el fin del cuerpo.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break (parse_response_eof(&buf)?, parsed_head.and_then(|h| h.location));
+                }
+                Err(e) => return Err(e).with_context(|| format!("Error leyendo de {host}")),
+            }
+        };
+        if method == "GET"
+            && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = location
+        {
+            current_url = if loc.starts_with('/') {
+                if port == 443 { format!("https://{host}{loc}") } else { format!("https://{host}:{port}{loc}") }
+            } else {
+                loc
+            };
+            continue;
         }
-        if buf.len() > MAX_RESPONSE {
-            bail!("Respuesta demasiado grande");
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            // Muchos servidores cierran sin close_notify: es el fin del cuerpo.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e).with_context(|| format!("Error leyendo de {host}")),
-        }
+        return Ok(resp);
     }
-    // Conexión cerrada: sin Content-Length ni chunked, el cuerpo es todo lo recibido.
-    parse_response_eof(&buf)
+    bail!("Demasiadas redirecciones HTTP")
 }
 
 struct Head {
@@ -164,6 +208,7 @@ struct Head {
     body_start: usize,
     content_length: Option<usize>,
     chunked: bool,
+    location: Option<String>,
 }
 
 fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
@@ -176,22 +221,22 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow!("Respuesta HTTP no válida: {status_line}"))?;
-    let (mut content_length, mut chunked) = (None, false);
+    let (mut content_length, mut chunked, mut location) = (None, false, None);
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { continue };
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
-            content_length = value.parse().ok();
+            content_length = Some(value.parse().context("Content-Length inválido")?);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             chunked = value.to_ascii_lowercase().contains("chunked");
+        } else if name.eq_ignore_ascii_case("location") && !value.is_empty() {
+            location = Some(value.to_string());
         }
     }
-    Ok(Some(Head { status, body_start: end + 4, content_length, chunked }))
+    Ok(Some(Head { status, body_start: end + 4, content_length, chunked, location }))
 }
 
-/// `Ok(None)` mientras la respuesta no esté completa.
-fn parse_response(buf: &[u8]) -> Result<Option<Response>> {
-    let Some(head) = parse_head(buf)? else { return Ok(None) };
+fn finish_response(head: &Head, buf: &[u8]) -> Result<Option<Response>> {
     let rest = &buf[head.body_start..];
     // 1xx, 204 y 304 no llevan cuerpo.
     if head.status == 204 || head.status == 304 || (100..200).contains(&head.status) {
@@ -206,10 +251,23 @@ fn parse_response(buf: &[u8]) -> Result<Option<Response>> {
     }
 }
 
+/// `Ok(None)` mientras la respuesta no esté completa.
+#[cfg(test)]
+fn parse_response(buf: &[u8]) -> Result<Option<Response>> {
+    let Some(head) = parse_head(buf)? else { return Ok(None) };
+    finish_response(&head, buf)
+}
+
 fn parse_response_eof(buf: &[u8]) -> Result<Response> {
     let head = parse_head(buf)?.ok_or_else(|| anyhow!("La conexión se cerró antes de recibir la respuesta"))?;
+    if let Some(resp) = finish_response(&head, buf)? {
+        return Ok(resp);
+    }
     if head.chunked || head.content_length.is_some() {
         bail!("La conexión se cerró a mitad de la respuesta");
+    }
+    if buf.len() - head.body_start > MAX_RESPONSE {
+        bail!("Respuesta demasiado grande");
     }
     Ok(Response { status: head.status, body: buf[head.body_start..].to_vec() })
 }
@@ -225,7 +283,7 @@ fn decode_chunked(data: &[u8]) -> Result<Option<Vec<u8>>> {
 
 /// Recorre los trozos; con `out`, copia su contenido. Devuelve la longitud del cuerpo.
 fn chunked_body(mut data: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<Option<usize>> {
-    let mut total = 0;
+    let mut total = 0usize;
     loop {
         let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
         let line = std::str::from_utf8(&data[..line_end]).context("Trozo HTTP no válido")?;
@@ -233,17 +291,23 @@ fn chunked_body(mut data: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<Option
         let size = usize::from_str_radix(size_text, 16).with_context(|| format!("Tamaño de trozo inválido: {line}"))?;
         data = &data[line_end + 2..];
         if size == 0 {
-            return Ok(Some(total));
+            return if data.len() >= 2 { Ok(Some(total)) } else { Ok(None) };
         }
         // Un tamaño absurdo no puede desbordar la suma (y abortar la app).
         let Some(needed) = size.checked_add(2) else { anyhow::bail!("Tamaño de trozo inválido: {line}") };
         if data.len() < needed {
             return Ok(None);
         }
+        if &data[size..size + 2] != b"\r\n" {
+            bail!("Trozo HTTP mal terminado");
+        }
+        total = total
+            .checked_add(size)
+            .filter(|&t| t <= MAX_RESPONSE)
+            .ok_or_else(|| anyhow!("Respuesta demasiado grande"))?;
         if let Some(out) = out.as_deref_mut() {
             out.extend_from_slice(&data[..size]);
         }
-        total += size;
         data = &data[size + 2..];
     }
 }

@@ -18,8 +18,14 @@ const POLL: Duration = Duration::from_millis(150);
 /// Con la conexión abierta el hilo duerme hasta que llegan datos, un mensaje
 /// saliente o la orden de parar (las despierta `Waker`); como mucho este tiempo.
 const IDLE_CHECK: Duration = Duration::from_secs(5);
-/// Twitch manda PING cada ~5 min: sin datos en este tiempo, la conexión está muerta.
-const SILENCE_LIMIT: Duration = Duration::from_secs(6 * 60);
+/// Twitch manda PING cada ~5 min, pero una conexión medio caída (NAT, router)
+/// no avisa: tras este silencio se le hace PING nosotros.
+const PING_AFTER: Duration = Duration::from_secs(60);
+/// Tras enviar un mensaje con la conexión callada, se comprueba antes: si
+/// estaba muerta, el mensaje se habría perdido sin que nadie lo supiera.
+const PING_AFTER_SEND: Duration = Duration::from_secs(10);
+/// Sin respuesta al PING en este tiempo, la conexión está muerta.
+const PONG_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatStatus {
@@ -116,7 +122,8 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
     };
     let handle = ChatHandle { outgoing, stop: stop.clone(), waker };
     let channel = login.to_lowercase();
-    std::thread::Builder::new()
+    let report = events.clone();
+    let spawned = std::thread::Builder::new()
         .name("twitch-chat".into())
         .spawn(move || {
             let mut backoff = Duration::from_secs(1);
@@ -147,8 +154,11 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
                     }
                 }
             }
-        })
-        .expect("hilo del chat");
+        });
+    if let Err(e) = spawned {
+        log::error!("Chat de Twitch: no se pudo crear su hilo: {e}");
+        let _ = report.try_send(ChatEvent::Status(ChatStatus::Disconnected(format!("sin hilo para el chat: {e}"))));
+    }
     handle
 }
 
@@ -174,15 +184,28 @@ fn session(
     let mut pending = Vec::<u8>::new();
     let mut buf = [0u8; 16 * 1024];
     let mut last_data = Instant::now();
+    let mut ping_sent: Option<Instant> = None;
     loop {
         if stop.load(Ordering::Relaxed) || events.is_closed() {
             let _ = stream.write_all(b"QUIT\r\n");
             return Ok(());
         }
+        let mut sent = false;
         for text in outgoing.try_iter() {
             let line = format!("PRIVMSG #{channel} :{}\r\n", outgoing_text(&text));
             stream.write_all(line.as_bytes())?;
             stream.flush()?;
+            sent = true;
+        }
+        match ping_sent {
+            Some(at) if at.elapsed() >= PONG_WAIT => bail!("El chat dejó de responder"),
+            Some(_) => {}
+            None if last_data.elapsed() >= PING_AFTER || (sent && last_data.elapsed() >= PING_AFTER_SEND) => {
+                stream.write_all(b"PING :midulive\r\n")?;
+                stream.flush()?;
+                ping_sent = Some(Instant::now());
+            }
+            None => {}
         }
         if let Some(wake) = &waker.0 {
             // Lo que rustls ya tiene descifrado se lee sin esperar al socket.
@@ -192,12 +215,12 @@ fn session(
                 .map_err(|e| anyhow!(e).context("Conexión del chat perdida"))?
                 .plaintext_bytes_to_read()
                 > 0;
-            let left = SILENCE_LIMIT.saturating_sub(last_data.elapsed()).min(IDLE_CHECK);
-            if !buffered && !socket_ready(&stream.sock, wake, waker, left) {
-                // Plazo agotado o despertador: se vuelve a mirar la parada y los envíos.
-                if last_data.elapsed() > SILENCE_LIMIT {
-                    bail!("El chat dejó de responder");
-                }
+            let left = match ping_sent {
+                Some(at) => PONG_WAIT.saturating_sub(at.elapsed()),
+                None => PING_AFTER.saturating_sub(last_data.elapsed()),
+            };
+            if !buffered && !socket_ready(&stream.sock, wake, waker, left.min(IDLE_CHECK)) {
+                // Plazo agotado o despertador: se vuelve a mirar la parada, los envíos y el PING.
                 continue;
             }
         }
@@ -205,33 +228,41 @@ fn session(
             Ok(0) => bail!("El servidor de chat cerró la conexión"),
             Ok(n) => {
                 last_data = Instant::now();
+                ping_sent = None;
                 pending.extend_from_slice(&buf[..n]);
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                if last_data.elapsed() > SILENCE_LIMIT {
-                    bail!("El chat dejó de responder");
-                }
                 continue;
             }
             Err(e) => return Err(anyhow!(e).context("Conexión del chat perdida")),
         }
-        while let Some(end) = pending.windows(2).position(|w| w == b"\r\n") {
-            let line = String::from_utf8_lossy(&pending[..end]).into_owned();
-            pending.drain(..end + 2);
+        let mut consumed = 0;
+        let mut action_result = Ok(());
+        let mut reconnect = false;
+        while let Some(rel) = pending[consumed..].windows(2).position(|w| w == b"\r\n") {
+            let line = String::from_utf8_lossy(&pending[consumed..consumed + rel]);
+            consumed += rel + 2;
             let Some(msg) = parse(&line) else { continue };
             match msg.command.as_str() {
                 "PING" => {
                     let pong = format!("PONG :{}\r\n", msg.trailing.as_deref().unwrap_or("tmi.twitch.tv"));
-                    stream.write_all(pong.as_bytes())?;
-                    stream.flush()?;
+                    if let Err(e) = stream.write_all(pong.as_bytes()).and_then(|()| stream.flush()) {
+                        action_result = Err(e.into());
+                        break;
+                    }
                 }
-                "RECONNECT" => return Ok(()),
+                "RECONNECT" => {
+                    reconnect = true;
+                    break;
+                }
                 "NOTICE" if msg.params.first().is_some_and(|p| p == "*") => {
                     // «Login authentication failed» / «Improperly formatted auth»: token caducado.
                     let text = msg.trailing.unwrap_or_default();
                     if text.to_lowercase().contains("auth") {
-                        client.refresh(generation)?;
-                        bail!("Autenticación del chat rechazada; se reintenta con un token nuevo");
+                        action_result = client
+                            .refresh(generation)
+                            .and_then(|()| Err(anyhow!("Autenticación del chat rechazada; se reintenta con un token nuevo")));
+                        break;
                     }
                     let _ = events.send_blocking(ChatEvent::Notice(text));
                 }
@@ -241,6 +272,16 @@ fn session(
                     }
                 }
             }
+        }
+        if consumed > 0 {
+            pending.drain(..consumed);
+        }
+        action_result?;
+        if reconnect {
+            return Ok(());
+        }
+        if pending.len() > 64 * 1024 {
+            bail!("Línea IRC demasiado larga");
         }
     }
 }
@@ -261,9 +302,9 @@ fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Dur
     ready > 0 && !sock_events.is_empty()
 }
 
-/// Texto a enviar: una sola línea; `/me` se convierte en ACTION.
+/// Texto a enviar: una sola línea de hasta 500 caracteres; `/me` se convierte en ACTION.
 fn outgoing_text(text: &str) -> String {
-    let line: String = text.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+    let line: String = text.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).take(500).collect();
     match line.strip_prefix("/me ") {
         Some(action) => format!("\u{1}ACTION {action}\u{1}"),
         None => line,

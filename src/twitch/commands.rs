@@ -86,13 +86,23 @@ fn number(arg: Option<&str>, default: u32, range: std::ops::RangeInclusive<u32>,
     }
 }
 
+fn tail_after(args: &str, mut words_to_skip: usize) -> String {
+    let mut rest = args.trim_start();
+    while words_to_skip > 0 {
+        let Some(split) = rest.find(char::is_whitespace) else { return String::new() };
+        rest = rest[split..].trim_start();
+        words_to_skip -= 1;
+    }
+    rest.trim_end().to_string()
+}
+
 /// `Ok(None)`: no es un comando, se envía como mensaje normal.
 pub fn parse(text: &str) -> Result<Option<Command>, String> {
     let Some(rest) = text.trim().strip_prefix('/') else { return Ok(None) };
     let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     let args = args.trim();
     let mut words = args.split_whitespace();
-    let tail_after = |n: usize| args.splitn(n + 1, char::is_whitespace).nth(n).unwrap_or_default().trim().to_string();
+    let tail_after = |n: usize| tail_after(args, n);
     let command = match name.to_lowercase().as_str() {
         "me" if !args.is_empty() => Command::Me(args.to_string()),
         "me" => return Err("Uso: /me <mensaje>".into()),
@@ -162,6 +172,10 @@ mod tests {
         assert_eq!(
             parse("/timeout troll 60 calma").unwrap(),
             Some(Command::Timeout { user: "troll".into(), seconds: 60, reason: "calma".into() })
+        );
+        assert_eq!(
+            parse("/timeout   troll    60   calma total").unwrap(),
+            Some(Command::Timeout { user: "troll".into(), seconds: 60, reason: "calma total".into() })
         );
         assert_eq!(
             parse("/timeout troll calma").unwrap(),

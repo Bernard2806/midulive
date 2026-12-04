@@ -152,15 +152,32 @@ struct Session {
     generation: u64,
 }
 
+type RefreshCallback = Box<dyn Fn(String, String) + Send + Sync>;
+
 /// Cliente compartido entre hilos (API y chat). Renueva el token al recibir un 401.
 pub struct Client {
     pub client_id: String,
     session: Mutex<Session>,
+    /// Un solo refresco a la vez (sólo lo toman los hilos de fondo). La petición
+    /// va sin el cerrojo de `session`: la interfaz lo toma para leer los tokens
+    /// y con la red mal se quedaría congelada lo que tardase.
+    refreshing: Mutex<()>,
+    /// Avisa inmediatamente tras rotar tokens (en Twitch el refresh token sólo vale una vez).
+    on_refresh: Mutex<Option<RefreshCallback>>,
 }
 
 impl Client {
     pub fn new(client_id: String, access: String, refresh: String) -> Self {
-        Self { client_id, session: Mutex::new(Session { access, refresh, generation: 0 }) }
+        Self {
+            client_id,
+            session: Mutex::new(Session { access, refresh, generation: 0 }),
+            refreshing: Mutex::new(()),
+            on_refresh: Mutex::new(None),
+        }
+    }
+
+    pub fn set_on_refresh(&self, callback: impl Fn(String, String) + Send + Sync + 'static) {
+        *self.on_refresh.lock() = Some(Box::new(callback));
     }
 
     /// (access, refresh) actuales, para guardarlos en la configuración.
@@ -177,14 +194,25 @@ impl Client {
 
     /// Renueva el token si nadie lo ha hecho desde `generation`.
     pub fn refresh(&self, generation: u64) -> Result<()> {
-        let mut s = self.session.lock();
-        if s.generation != generation {
-            return Ok(());
+        let _one = self.refreshing.lock();
+        let refresh = {
+            let s = self.session.lock();
+            if s.generation != generation {
+                return Ok(());
+            }
+            s.refresh.clone()
+        };
+        let tokens = refresh_tokens(&self.client_id, &refresh)?;
+        let (access, refresh) = {
+            let mut s = self.session.lock();
+            s.access = tokens.access_token;
+            s.refresh = tokens.refresh_token;
+            s.generation += 1;
+            (s.access.clone(), s.refresh.clone())
+        };
+        if let Some(cb) = self.on_refresh.lock().as_ref() {
+            cb(access, refresh);
         }
-        let tokens = refresh_tokens(&self.client_id, &s.refresh)?;
-        s.access = tokens.access_token;
-        s.refresh = tokens.refresh_token;
-        s.generation += 1;
         Ok(())
     }
 
