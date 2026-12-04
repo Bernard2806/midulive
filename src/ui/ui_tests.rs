@@ -26,7 +26,7 @@ fn test_config() -> Config {
     config
 }
 
-fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>) {
+pub(super) fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MainView>) {
     let (handle, shell) = open_shell(cx, test_config());
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     (handle, main)
@@ -849,6 +849,24 @@ fn renders_twitch_enhanced_settings(cx: &mut TestAppContext) {
             frame(window, cx);
         })
         .unwrap();
+
+#[gpui_kit::test]
+fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| settings::open_tab(m, 0, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let input = cx.debug_bounds("youtube-client-id").expect("campo del Client ID");
+    cx.simulate_click(input.center(), gpui_kit::Modifiers::default());
+    cx.simulate_input("abc.apps");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.youtube_client.id, "abc.apps"));
+    // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
+    cx.update(|window, cx| frame(window, cx));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
     }
     main.update(cx, |m, _| m.engine.shutdown());
 }

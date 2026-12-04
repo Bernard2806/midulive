@@ -1292,6 +1292,16 @@ impl Source {
             opacity: 1.0,
             crop: Crop::default(),
             vertical: None,
+    /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
+    pub youtube_client: YouTubeClient,
+}
+
+/// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct YouTubeClient {
+    pub id: String,
+    pub secret: String,
             effects: Effects::default(),
         }
     }
@@ -1349,6 +1359,7 @@ pub struct YouTubeAccount {
     pub title: String,
     pub access_token: String,
     pub refresh_token: String,
+            youtube_client: YouTubeClient::default(),
 }
 
 /// Sesión de Twitch (OAuth, flujo de código de dispositivo). Se guarda con el

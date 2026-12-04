@@ -4,7 +4,7 @@ use super::main_view::{MainView, on};
 use super::palette;
 use crate::config::{
     AUDIO_BITRATES, Canvas, Destination, EncoderKind, FRAME_RATES, H264Profile, Platform, RESOLUTIONS, RateControl,
-    RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS,
+    RecordCodec, RecordQuality, VERTICAL_RESOLUTIONS, YouTubeClient,
 };
 use crate::engine::devices::{self, DeviceInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -34,6 +34,8 @@ pub struct SettingsView {
     bitrate: Entity<InputState>,
     vertical_bitrate: Entity<InputState>,
     record_dir: Entity<InputState>,
+    /// Cliente OAuth de YouTube: Client ID y secreto.
+    youtube_client: [Entity<InputState>; 2],
     _subs: Vec<Subscription>,
 }
 
@@ -163,6 +165,27 @@ impl SettingsView {
                 }
             }
         }));
+        let saved = &config.youtube_client;
+        let set_id: fn(&mut YouTubeClient, String) = |c, v| c.id = v;
+        let set_secret: fn(&mut YouTubeClient, String) = |c, v| c.secret = v;
+        let youtube_client = [
+            (&saved.id, "Client ID (….apps.googleusercontent.com)", false, set_id),
+            (&saved.secret, "Secreto del cliente", true, set_secret),
+        ]
+        .map(|(value, placeholder, masked, set)| {
+            let state =
+                cx.new(|cx| InputState::new(window, cx).default_value(value.clone()).placeholder(placeholder).masked(masked));
+            subs.push(cx.subscribe(&state, move |this: &mut Self, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let value = state.read(cx).value().trim().to_string();
+                    this.main.update(cx, |m, cx| {
+                        set(&mut m.config.youtube_client, value);
+                        m.settings_changed(cx);
+                    });
+                }
+            }));
+            state
+        });
         let mut this = Self {
             main,
             tab: 0,
@@ -170,6 +193,7 @@ impl SettingsView {
             bitrate,
             vertical_bitrate,
             record_dir,
+            youtube_client,
             _subs: subs,
         };
         for dest in &config.destinations {
@@ -463,7 +487,6 @@ impl SettingsView {
         let twitch = m.twitch.clone();
         let youtube = m.youtube.clone();
         let twitch_connected = m.config.twitch.is_some();
-        let youtube_connected = m.config.youtube.is_some();
         let first_twitch = m.config.primary_destination(Platform::Twitch).map(|d| d.id);
         let first_youtube = m.config.primary_destination(Platform::YouTube).map(|d| d.id);
         let has_youtube_vertical = dests.iter().any(|d| d.platform == Platform::YouTube && Some(d.id) != first_youtube);
@@ -479,7 +502,8 @@ impl SettingsView {
             // Señal extra de una plataforma (p. ej. YouTube vertical): con nombre propio y se puede borrar.
             let extra = !custom && Some(id) != m.config.primary_destination(dest.platform).map(|d| d.id);
             let named = custom || extra;
-            let key_from_account = (linked && twitch_connected) || (linked_youtube && youtube_connected);
+            // En YouTube la clave elige el directo programado: se puede cambiar siempre.
+            let key_from_account = linked && twitch_connected;
             Some(
                 v_flex()
                     .gap_2()
@@ -520,6 +544,11 @@ impl SettingsView {
                     .when(linked, |el| el.child(super::twitch::settings_block(&twitch, &main, cx)))
                     .when(dest.platform == Platform::Twitch && !extra, |el| {
                         el.child(twitch_block(ix, dest, &main, m, cx))
+                    })
+                    .when(linked_youtube && youtube.read(cx).asks_client(), |el| {
+                        let [id, secret] = &self.youtube_client;
+                        el.child(div().debug_selector(|| "youtube-client-id".into()).child(Input::new(id).small()))
+                            .child(Input::new(secret).small().mask_toggle())
                     })
                     .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
                     .when(vertical_on, |el| {

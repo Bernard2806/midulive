@@ -64,12 +64,24 @@ impl YouTube {
         matches!(self.status, Status::Live { .. }) && !self.expired
     }
 
+    fn credentials(&self, cx: &App) -> Option<youtube::Credentials> {
+        youtube::credentials(&self.main.upgrade()?.read(cx).config.youtube_client)
+    }
+
+    /// Si Ajustes debe pedir el cliente OAuth. Con la sesión abierta no: sus
+    /// tokens sólo valen con el cliente que los creó.
+    pub fn asks_client(&self) -> bool {
+        youtube::built_in().is_none()
+            && (self.channel.is_none() || self.expired)
+            && matches!(self.login, Login::Idle | Login::Failed(_))
+    }
+
     /// Al abrir la ventana: retoma la sesión guardada, si la hay.
     pub fn start(&mut self, account: Option<YouTubeAccount>, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
         let Some(account) = account else { return };
         let channel = api::Channel { id: account.channel_id, title: account.title };
-        let Some(client_id) = youtube::client_id() else {
+        let Some(credentials) = self.credentials(cx) else {
             self.channel = Some(channel);
             self.expired = true;
             self.status = Status::Error("falta el Client ID de YouTube".into());
@@ -77,7 +89,7 @@ impl YouTube {
             return;
         };
         let client =
-            Arc::new(api::Client::new(client_id, youtube::client_secret(), account.access_token, account.refresh_token));
+            Arc::new(api::Client::new(credentials.id, credentials.secret, account.access_token, account.refresh_token));
         self.begin_session(client, channel, false, cx);
     }
 
@@ -174,8 +186,8 @@ impl YouTube {
     // ----- inicio de sesión -----
 
     pub fn begin_login(&mut self, cx: &mut Context<Self>) {
-        let Some(client_id) = youtube::client_id() else {
-            self.login = Login::Failed("Falta el Client ID de YouTube (MIDULIVE_YOUTUBE_CLIENT_ID).".into());
+        let Some(youtube::Credentials { id: client_id, secret: client_secret }) = self.credentials(cx) else {
+            self.login = Login::Failed("Falta el Client ID de YouTube.".into());
             cx.notify();
             return;
         };
@@ -198,7 +210,7 @@ impl YouTube {
         cx.open_url(&auth.url);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let secret = youtube::client_secret();
+            let secret = client_secret.clone();
             let id = client_id.clone();
             let flag = cancel.clone();
             let tokens = blocking(move || auth.finish(&id, secret.as_deref(), &flag)).await;
@@ -230,7 +242,7 @@ impl YouTube {
             }
             let client = Arc::new(api::Client::new(
                 client_id,
-                youtube::client_secret(),
+                client_secret,
                 tokens.access_token,
                 tokens.refresh_token,
             ));
@@ -291,7 +303,7 @@ impl YouTube {
         let name = channel.title.clone();
         self.begin_session(client, channel, true, cx);
         let notification = if key_ok {
-            Notification::success(format!("Conectado como {name}. La clave de emisión ya está configurada."))
+            Notification::success(format!("Conectado como {name}. El chat aparecerá al empezar el directo."))
         } else {
             Notification::warning(format!("Conectado como {name}, pero no se pudo leer la clave de emisión."))
         };
@@ -516,7 +528,11 @@ fn to_message(m: yt_chat::Message) -> combined::Message {
     }
 }
 
-/// Pone servidor y clave en el destino YouTube (lo crea si no existe). Tras iniciar sesión, además lo activa.
+/// Pone servidor y clave en el destino YouTube (lo crea si no existe) si aún no
+/// tiene clave. Tras iniciar sesión, además lo activa.
+///
+/// Una clave ya puesta no se toca: es la que decide a qué directo programado va
+/// la señal, y la de la cuenta puede ser la de otro (p. ej. el vertical).
 fn apply_ingest(m: &mut MainView, ingest: api::Ingest, enable: bool) -> bool {
     let primary = m.config.primary_destination(Platform::YouTube).map(|d| d.id);
     let ix = match m.config.destinations.iter().position(|d| Some(d.id) == primary) {
@@ -526,10 +542,18 @@ fn apply_ingest(m: &mut MainView, ingest: api::Ingest, enable: bool) -> bool {
             m.config.destinations.len() - 1
         }
     };
+    // Dos señales con la misma clave se cortarían entre sí.
+    let taken = m.config.destinations.iter().enumerate().any(|(i, d)| {
+        i != ix && d.platform == Platform::YouTube && d.key.trim() == ingest.key
+    });
     let dest = &mut m.config.destinations[ix];
-    let changed = dest.key != ingest.key || dest.server != ingest.server || (enable && !dest.enabled);
-    dest.server = ingest.server;
-    dest.set_key(ingest.key);
+    let fill = dest.key.trim().is_empty() && !taken;
+    let enable = enable && (fill || dest.is_configured());
+    let changed = fill || (enable && !dest.enabled);
+    if fill {
+        dest.server = ingest.server;
+        dest.key = ingest.key;
+    }
     if enable {
         dest.enabled = true;
     }
@@ -548,14 +572,21 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
         let yt = yt.clone();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| yt.update(cx, |t, cx| f(t, cx))
     };
-    if youtube::client_id().is_none() {
-        return div()
-            .text_xs()
-            .text_color(muted)
+    if t.credentials(cx).is_none() {
+        return h_flex()
+            .gap_3()
             .child(
-                "Para iniciar sesión con YouTube hace falta el Client ID de un cliente OAuth «App de escritorio» \
-                 de Google Cloud, en MIDULIVE_YOUTUBE_CLIENT_ID.",
+                Button::new("yt-google-cloud")
+                    .outline()
+                    .small()
+                    .icon(lucide("external-link"))
+                    .label("Abrir Google Cloud")
+                    .on_click(|_, _, cx| cx.open_url("https://console.cloud.google.com/apis/credentials")),
             )
+            .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(
+                "Para ver el chat de YouTube, activa la YouTube Data API v3, crea un cliente OAuth «App de escritorio» \
+                 y pega arriba su Client ID y su secreto.",
+            ))
             .into_any_element();
     }
     let relogging = t.expired && t.login != Login::Idle;
@@ -565,7 +596,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
         } else {
             let detail = match &t.status {
                 Status::Live { title } => format!("En directo: {title}"),
-                Status::Waiting => "La clave de emisión se obtiene de tu canal. El chat aparecerá al empezar el directo.".into(),
+                Status::Waiting => "El chat aparecerá al empezar el directo.".into(),
                 Status::Error(e) => e.clone(),
             };
             (palette::ok(), format!("Conectado como {}", channel.title), detail)
@@ -669,5 +700,33 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
             .child(div().flex_1())
             .child(Button::new("yt-finishing").ghost().small().loading(true).disabled(true))
             .into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    // `gpui_kit::*` también exporta un `test`.
+    use core::prelude::v1::test;
+
+    #[gpui_kit::test]
+    fn account_key_never_replaces_the_chosen_one(cx: &mut TestAppContext) {
+        let ingest = |key: &str| api::Ingest { server: "rtmps://a.rtmps.youtube.com/live2".into(), key: key.into() };
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        main.update(cx, |m, _| {
+            m.config = Config::default();
+            let key = |m: &MainView| m.config.primary_destination(Platform::YouTube).unwrap().key.clone();
+            let vertical = m.config.add_vertical_destination(Platform::YouTube).id;
+            m.config.destinations.iter_mut().find(|d| d.id == vertical).unwrap().key = "vertical".into();
+            // La clave del vertical no sirve para el horizontal.
+            apply_ingest(m, ingest("vertical"), true);
+            assert_eq!(key(m), "");
+            assert!(apply_ingest(m, ingest("horizontal"), true));
+            assert_eq!(key(m), "horizontal");
+            assert!(!apply_ingest(m, ingest("otra"), true));
+            assert_eq!(key(m), "horizontal");
+            m.engine.shutdown();
+        });
     }
 }
