@@ -212,24 +212,28 @@ impl SettingsView {
         self.dests.push(DestInputs { id, name, server, key });
     }
 
-    /// Crea los campos de destinos nuevos y actualiza las claves cambiadas desde fuera.
+    /// Crea los campos de destinos nuevos y actualiza las claves o servidores cambiados desde fuera.
     fn sync_dest_inputs(&mut self, main: &Entity<MainView>, window: &mut Window, cx: &mut Context<Self>) {
         // Se llama con cada cambio de la app: sólo se copia lo que hay que tocar.
-        let (mut missing, mut keys) = (Vec::new(), Vec::new());
+        let (mut missing, mut updates) = (Vec::new(), Vec::new());
         for dest in &main.read(cx).config.destinations {
             match self.dests.iter().find(|d| d.id == dest.id) {
                 None => missing.push(dest.clone()),
-                Some(inputs) if inputs.key.read(cx).value().trim() != dest.key => {
-                    keys.push((inputs.key.clone(), dest.key.clone()));
+                Some(inputs) => {
+                    if inputs.server.read(cx).value().trim() != dest.server {
+                        updates.push((inputs.server.clone(), dest.server.clone()));
+                    }
+                    if inputs.key.read(cx).value().trim() != dest.key {
+                        updates.push((inputs.key.clone(), dest.key.clone()));
+                    }
                 }
-                Some(_) => {}
             }
         }
         for dest in &missing {
             self.add_dest_inputs(dest, window, cx);
         }
-        for (input, key) in keys {
-            input.update(cx, |s, cx| s.set_value(key, window, cx));
+        for (input, value) in updates {
+            input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
     }
 
@@ -830,6 +834,20 @@ impl SettingsView {
                     m.config.audio.mic_device = v;
                     m.audio_changed(cx);
                 }),
+                cx,
+            ))
+            .child(field(
+                "Procesado de voz",
+                Some(
+                    "Filtro de graves (80 Hz) y compresor en el micrófono: evitan los golpes de aire y que la voz \
+                     sature al acercarte o subir el tono. La salida siempre pasa por un limitador a −1 dBFS.",
+                ),
+                Switch::new("voice-processing").checked(audio.voice_processing).disabled(!audio.mic_enabled).on_change(
+                    on(main, |m, on: &bool, _, cx| {
+                        m.config.audio.voice_processing = *on;
+                        m.audio_changed(cx);
+                    }),
+                ),
                 cx,
             ))
             .child(field(

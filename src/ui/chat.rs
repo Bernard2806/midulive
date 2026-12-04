@@ -71,6 +71,9 @@ pub struct Chat {
     pub scroller: Entity<MessageScrollerState>,
     /// Línea que se muestra ahora en el directo.
     pub on_stream: Option<u64>,
+    /// Copia de ese mensaje: en un chat con mucho movimiento la línea sale del
+    /// historial enseguida, pero sigue en el directo (y moderarla debe quitarlo).
+    on_stream_copy: Option<Message>,
 }
 
 impl Chat {
@@ -81,6 +84,7 @@ impl Chat {
             next_key: 1,
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             on_stream: None,
+            on_stream_copy: None,
         }
     }
 
@@ -89,18 +93,37 @@ impl Chat {
     }
 
     pub fn push(&mut self, line: Line, cx: &mut Context<Self>) {
-        let key = self.next_key;
-        self.next_key += 1;
-        self.lines.push_back(ChatLine { key, line, deleted: false });
-        let overflow = self.lines.len() > MAX_LINES;
-        if overflow {
+        self.push_batch(std::iter::once(line), cx);
+    }
+
+    /// Añade varios mensajes en una sola operación sobre la lista virtual y un
+    /// único `notify` (evita O(N) re-mediciones y notificaciones en raids).
+    pub fn push_batch(&mut self, incoming: impl IntoIterator<Item = Line>, cx: &mut Context<Self>) {
+        let mut added = 0usize;
+        for line in incoming {
+            let key = self.next_key;
+            self.next_key += 1;
+            self.lines.push_back(ChatLine { key, line, deleted: false });
+            added += 1;
+        }
+        if added == 0 {
+            return;
+        }
+        // Si entran más de `MAX_LINES` de golpe, parte de los nuevos ya caen por el principio.
+        let prev_len = self.lines.len() - added;
+        let total_overflow = self.lines.len().saturating_sub(MAX_LINES);
+        for _ in 0..total_overflow {
             self.lines.pop_front();
         }
+        let removed_from_prev = total_overflow.min(prev_len);
+        let net_added = self.lines.len() - (prev_len - removed_from_prev);
         self.scroller.update(cx, |s, cx| {
-            if overflow {
-                s.splice(0..1, 0, cx);
+            if removed_from_prev > 0 {
+                s.splice(0..removed_from_prev, 0, cx);
             }
-            s.append(1, cx);
+            if net_added > 0 {
+                s.append(net_added, cx);
+            }
         });
         cx.notify();
     }
@@ -118,7 +141,7 @@ impl Chat {
             }
         }
         // Un mensaje borrado por moderación deja de verse también en el directo.
-        if changed.iter().any(|(_, key)| Some(*key) == self.on_stream) {
+        if changed.iter().any(|(_, key)| Some(*key) == self.on_stream) || self.on_stream_copy.as_ref().is_some_and(&matches) {
             self.hide_on_stream(cx);
         }
         self.scroller.update(cx, |s, cx| {
@@ -134,7 +157,7 @@ impl Chat {
         let before = self.lines.len();
         self.lines.retain(|line| !matches!(&line.line, Line::Message(m) if m.platform == platform));
         if self.lines.len() != before {
-            if self.on_stream.is_some_and(|key| !self.lines.iter().any(|l| l.key == key)) {
+            if self.on_stream_copy.as_ref().is_some_and(|m| m.platform == platform) {
                 self.hide_on_stream(cx);
             }
             let count = self.lines.len();
@@ -154,6 +177,7 @@ impl Chat {
         };
         let highlight = ChatHighlight { name: message.name.clone(), color: rgb_of(name_color(message)), text: message.text.clone() };
         self.on_stream = Some(key);
+        self.on_stream_copy = Some(message.clone());
         if let Some(main) = self.main.upgrade() {
             main.update(cx, |m, cx| m.show_chat_highlight(Some(highlight), cx));
         }
@@ -161,6 +185,7 @@ impl Chat {
     }
 
     pub fn hide_on_stream(&mut self, cx: &mut Context<Self>) {
+        self.on_stream_copy = None;
         if self.on_stream.take().is_some()
             && let Some(main) = self.main.upgrade()
         {
@@ -170,11 +195,7 @@ impl Chat {
     }
 
     pub fn on_stream_message(&self) -> Option<&Message> {
-        let key = self.on_stream?;
-        match &self.lines.iter().find(|l| l.key == key)?.line {
-            Line::Message(message) => Some(message),
-            _ => None,
-        }
+        self.on_stream_copy.as_ref()
     }
 }
 
@@ -243,7 +264,7 @@ fn notice(text: &str, color: Hsla, bg: Hsla) -> AnyElement {
 }
 
 /// Fila del chat. Al pasar el ratón por un mensaje aparece el botón para mostrarlo en el directo.
-pub fn chat_line(ix: usize, line: &ChatLine, on_stream: bool, twitch: &Twitch, chat: WeakEntity<Chat>, cx: &App) -> AnyElement {
+pub fn chat_line(_ix: usize, line: &ChatLine, on_stream: bool, twitch: &Twitch, chat: WeakEntity<Chat>, cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     let message = match &line.line {
         Line::Error(text) => return notice(text, palette::live(), palette::live().opacity(0.12)),
@@ -274,10 +295,12 @@ pub fn chat_line(ix: usize, line: &ChatLine, on_stream: bool, twitch: &Twitch, c
         .px_1()
         .py_0p5()
         .rounded(px(4.))
-        .when(on_stream, |el| el.bg(palette::accent().opacity(0.18)))
+        .when(on_stream, |el| el.bg(palette::accent().opacity(0.18)).debug_selector(|| "chat-line-on-stream".into()))
         .hover(|s| s.bg(palette::row_hover()))
         .child(div().flex_none().mt(px(2.)).child(super::platform_logo_sized(message.platform, 14., muted)))
-        .children(message.badges.iter().enumerate().filter_map(|(n, badge)| badge_element(ix * 16 + n, badge, twitch)))
+        .children(message.badges.iter().enumerate().filter_map(|(n, badge)| {
+            badge_element((key as usize).wrapping_mul(16).wrapping_add(n), badge, twitch)
+        }))
         .child(
             div()
                 .flex_1()
@@ -302,14 +325,18 @@ pub fn chat_line(ix: usize, line: &ChatLine, on_stream: bool, twitch: &Twitch, c
         return row.into_any_element();
     }
     row.child(
-        div()
+        // Centrado en vertical sobre la fila, sea de una línea o de varias.
+        h_flex()
             .absolute()
-            .top(px(-2.))
-            .right_0()
+            .top_0()
+            .bottom_0()
+            .right(px(2.))
+            .items_center()
             .when(!on_stream, |el| el.invisible().group_hover("chat-line", |s| s.visible()))
+            .when(on_stream, |el| el.debug_selector(|| "chat-on-stream-button".into()))
             .child(
                 Button::new(("chat-on-stream", key as usize))
-                    .xsmall()
+                    .with_size(px(22.))
                     .map(|b| if on_stream { b.primary() } else { b.outline() })
                     .icon(AppIcon::MonitorUp.icon())
                     .tooltip(if on_stream { "Quitar del directo" } else { "Mostrar en el directo" })

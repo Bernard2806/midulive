@@ -161,10 +161,10 @@ impl History {
         let Change::ModifiedSource { scene, source } = change else { return false };
         match self.last {
             Some((Change::ModifiedSource { scene: s, source: x }, at)) => {
-                (s, x) == (scene, source) && now.duration_since(at) <= MERGE_WINDOW
+                (s, x) == (scene, source) && now.saturating_duration_since(at) <= MERGE_WINDOW
             }
             Some((Change::AddedSource { scene: s, source: x }, at)) => {
-                (s, x) == (scene, source) && now.duration_since(at) <= FOLLOW_UP_WINDOW
+                (s, x) == (scene, source) && now.saturating_duration_since(at) <= FOLLOW_UP_WINDOW
             }
             _ => false,
         }
@@ -224,11 +224,12 @@ pub fn focus_after(
         .iter()
         .find(|s| !prev.iter().find(|p| p.id == s.id).is_some_and(|p| scene_eq(p, s)))
         .map(|s| s.id);
+    let Some(first_id) = next.first().map(|s| s.id) else { return (current.0, None) };
     let active = changed
         .or(exists(current.0).then_some(current.0))
         .or(exists(step_active).then_some(step_active))
-        .unwrap_or(next[0].id);
-    let scene = next.iter().find(|s| s.id == active).expect("la escena activa existe");
+        .unwrap_or(first_id);
+    let Some(scene) = next.iter().find(|s| s.id == active) else { return (active, None) };
     let Some(before) = prev.iter().find(|s| s.id == active) else { return (active, None) };
     let touched = scene
         .sources

@@ -119,6 +119,8 @@ pub struct Meters {
     pub db: [f32; 6],
     pub mic_live: bool,
     pub system_live: bool,
+    /// El micrófono llega recortado del dispositivo.
+    pub mic_clipping: bool,
     /// Pico retenido de cada barra (dB).
     held: [f32; 6],
     /// Niveles del último repintado.
@@ -156,6 +158,7 @@ impl Meters {
             db: [FLOOR_DB; 6],
             mic_live: false,
             system_live: false,
+            mic_clipping: false,
             held: [FLOOR_DB; 6],
             drawn: [FLOOR_DB; 6],
             last: Instant::now(),
@@ -183,13 +186,16 @@ impl Meters {
     fn tick(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
         // Tras una pausa larga (ventana oculta, sistema cargado) no se anima la caída acumulada.
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
+        let dt = now.saturating_duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         let raw = self.engine.levels();
         let peaks = [raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1];
-        let mut changed = self.mic_live != raw.mic_live || self.system_live != raw.system_live;
+        let mut changed = self.mic_live != raw.mic_live
+            || self.system_live != raw.system_live
+            || self.mic_clipping != raw.mic_clipping;
         self.mic_live = raw.mic_live;
         self.system_live = raw.system_live;
+        self.mic_clipping = raw.mic_clipping;
         for ((shown, held), peak) in self.db.iter_mut().zip(&mut self.held).zip(peaks) {
             *held = hold(*held, to_db(peak), dt);
             *shown = follow(*shown, *held, dt);

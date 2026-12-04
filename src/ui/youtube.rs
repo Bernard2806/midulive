@@ -107,6 +107,35 @@ impl YouTube {
 
     fn begin_session(&mut self, client: Arc<api::Client>, channel: api::Channel, fresh: bool, cx: &mut Context<Self>) {
         self.session += 1;
+        let session = self.session;
+        let (refresh_tx, refresh_rx) = async_channel::bounded::<(String, String)>(8);
+        client.set_on_refresh(move |access, refresh| {
+            let _ = refresh_tx.try_send((access, refresh));
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok((access, refresh)) = refresh_rx.recv().await {
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.session != session {
+                            return false;
+                        }
+                        this.update_main(cx, move |m| match m.config.youtube.as_mut() {
+                            Some(acc) if acc.access_token != access || acc.refresh_token != refresh => {
+                                acc.access_token = access;
+                                acc.refresh_token = refresh;
+                                true
+                            }
+                            _ => false,
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
         self.client = Some(client);
         self.channel = Some(channel);
         self.expired = false;
@@ -280,7 +309,9 @@ impl YouTube {
         if let Some(client) = self.client.take() {
             let (access, refresh) = client.tokens();
             // Revocar el refresh token anula también los de acceso.
-            std::thread::spawn(move || api::revoke(if refresh.is_empty() { &access } else { &refresh }));
+            ::platform::process::spawn_detached("youtube-revoke", move || {
+                api::revoke(if refresh.is_empty() { &access } else { &refresh });
+            });
         }
         self.channel = None;
         self.expired = false;
@@ -302,7 +333,14 @@ impl YouTube {
         }
     }
 
-    fn sync_tokens(&self, cx: &mut App) {
+    /// Empezó una emisión: el chat busca el directo enseguida.
+    pub(super) fn stream_started(&self) {
+        if let Some(poller) = &self.poller {
+            poller.look_now();
+        }
+    }
+
+    pub(super) fn sync_tokens(&self, cx: &mut App) {
         let Some(client) = &self.client else { return };
         let (access, refresh) = client.tokens();
         self.update_main(cx, move |m| match m.config.youtube.as_mut() {
@@ -360,9 +398,7 @@ impl YouTube {
                         if this.session != session {
                             return false;
                         }
-                        for event in batch.drain(..) {
-                            this.on_event(event, cx);
-                        }
+                        this.on_event_batch(batch.drain(..), cx);
                         cx.notify();
                         true
                     })
@@ -371,7 +407,7 @@ impl YouTube {
                     break;
                 }
                 if full {
-                    cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
+                    cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                 }
             }
         })
@@ -382,25 +418,46 @@ impl YouTube {
         self.chat.update(cx, |c, cx| c.push(line, cx));
     }
 
+    #[cfg(test)]
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
-        match event {
-            Event::Status(status) => {
-                if matches!(status, Status::Live { .. }) {
-                    self.sync_tokens(cx);
-                } else {
-                    self.set_viewers(None, cx);
-                }
-                self.status = status;
+        self.on_event_batch(std::iter::once(event), cx);
+    }
+
+    fn on_event_batch(&mut self, events: impl IntoIterator<Item = Event>, cx: &mut Context<Self>) {
+        let mut lines = Vec::new();
+        let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
+            if !lines.is_empty() {
+                let batch = std::mem::take(lines);
+                chat.update(cx, |c, cx| c.push_batch(batch, cx));
             }
-            Event::Viewers(viewers) => self.set_viewers(viewers, cx),
-            Event::Message(message) => self.push(Line::Message(to_message(message)), cx),
-            Event::Notice(text) => self.push(Line::Notice(format!("YouTube · {text}")), cx),
-            Event::Banned(channel_id) => self.chat.update(cx, |c, cx| {
-                c.mark_deleted(|m| m.platform == Platform::YouTube && m.author == channel_id, cx)
-            }),
-            Event::SendFailed(error) => self.push(Line::Error(error), cx),
-            Event::Expired => self.expire(cx),
+        };
+        for event in events {
+            match event {
+                Event::Status(status) => {
+                    if matches!(status, Status::Live { .. }) {
+                        self.sync_tokens(cx);
+                    } else {
+                        self.set_viewers(None, cx);
+                    }
+                    self.status = status;
+                }
+                Event::Viewers(viewers) => self.set_viewers(viewers, cx),
+                Event::Message(message) => lines.push(Line::Message(to_message(message))),
+                Event::Notice(text) => lines.push(Line::Notice(format!("YouTube · {text}"))),
+                Event::Banned(channel_id) => {
+                    flush(&self.chat, &mut lines, cx);
+                    self.chat.update(cx, |c, cx| {
+                        c.mark_deleted(|m| m.platform == Platform::YouTube && m.author == channel_id, cx)
+                    });
+                }
+                Event::SendFailed(error) => lines.push(Line::Error(error)),
+                Event::Expired => {
+                    flush(&self.chat, &mut lines, cx);
+                    self.expire(cx);
+                }
+            }
         }
+        flush(&self.chat, &mut lines, cx);
     }
 
     fn set_viewers(&self, viewers: Option<u64>, cx: &mut App) {

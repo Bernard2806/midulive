@@ -127,11 +127,19 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                 );
                 return;
             }
+            if m.enumerating_devices {
+                return;
+            }
+            m.enumerating_devices = true;
             // La enumeración puede tardar: se hace fuera del hilo de UI.
             let load = cx.background_spawn(async move { Devices::load(kind) });
             cx.spawn_in(window, async move |this, cx| {
                 let found = load.await;
-                this.update_in(cx, |m, window, cx| pick_device(m, kind, found, window, cx)).ok();
+                this.update_in(cx, |m, window, cx| {
+                    m.enumerating_devices = false;
+                    pick_device(m, kind, found, window, cx);
+                })
+                .ok();
             })
             .detach();
         }
@@ -228,7 +236,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
     };
     // Con una sola opción no hace falta preguntar.
     if kind == NewSource::Display && choices.len() == 1 {
-        let choice = choices.into_iter().next().unwrap();
+        let Some(choice) = choices.into_iter().next() else { return };
         let id = m.add_source(choice.name, choice.kind, cx);
         m.fit_to_canvas(id, cx);
         return;
@@ -274,6 +282,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
 }
 
 pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<MainView>) {
+    let scene_id = m.config.active_scene().id;
     let current = m.config.active_scene().name.clone();
     let input = cx.new(|cx| InputState::new(window, cx).default_value(current).placeholder("Nombre de la escena"));
     let main = cx.entity().downgrade();
@@ -291,7 +300,7 @@ pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<Main
             )
             .on_ok(move |_, _, cx| {
                 let name = input2.read(cx).value().to_string();
-                main.update(cx, |m, cx| m.rename_scene(name, cx)).ok();
+                main.update(cx, |m, cx| m.rename_scene_by_id(scene_id, name, cx)).ok();
                 true
             })
     });
@@ -404,8 +413,7 @@ fn parse_duration(fields: [String; 3]) -> Option<u64> {
 }
 
 impl SourceEditor {
-    fn new(m: &MainView, id: u64, main: WeakEntity<MainView>, window: &mut Window, cx: &mut Context<Self>) -> Option<Self> {
-        let source = m.source(id)?.clone();
+    fn new(m: &MainView, id: u64, source: crate::config::Source, main: WeakEntity<MainView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subs = Vec::new();
         // Va cacheado (ver `measured`): se rehace al cambiar la app y una vez por
         // segundo, por el tamaño nativo de la fuente que informa el motor.
@@ -517,7 +525,17 @@ impl SourceEditor {
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_millis(250)).await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    let alive = this.update(cx, |this, cx| {
+                        let running = this
+                            .main
+                            .upgrade()
+                            .and_then(|m| m.read(cx).source(this.source_id))
+                            .is_some_and(|s| matches!(&s.kind, SourceKind::Countdown(c) if c.is_running(now_ms())));
+                        if running {
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
                         break;
                     }
                 }
@@ -535,7 +553,7 @@ impl SourceEditor {
                 .ok();
             })
         });
-        Some(Self {
+        Self {
             main,
             source_id: id,
             name,
@@ -555,21 +573,24 @@ impl SourceEditor {
             cameras_task: matches!(source.kind, SourceKind::Camera { .. }).then(|| Self::load_cameras(cx)),
             _ticker: ticker,
             _subs: subs,
-        })
+        }
     }
 
     /// Vuelca los campos válidos a la fuente; los inválidos se ignoran sin tocar el valor actual.
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let read = |state: &Entity<InputState>, cx: &App| state.read(cx).value().to_string();
-        let number = |state: &Entity<InputState>, cx: &App| read(state, cx).trim().replace(',', ".").parse::<f32>().ok();
+        let number = |state: &Entity<InputState>, cx: &App| {
+            read(state, cx).trim().replace(',', ".").parse::<f32>().ok().filter(|v| v.is_finite())
+        };
         let name = read(&self.name, cx);
         let text = self.text.as_ref().map(|s| read(s, cx));
         let font_size = self.font_size.as_ref().and_then(|s| number(s, cx));
         let color = self.color.as_ref().and_then(|s| parse_hex_color(&read(s, cx)));
         let path = self.path.as_ref().map(|s| read(s, cx));
         let rect: Vec<Option<f32>> = self.rect.iter().map(|s| number(s, cx)).collect();
-        let crop: Option<Vec<Option<f32>>> =
-            self.crop.as_ref().map(|fields| fields.iter().map(|s| number(s, cx).filter(|v| *v >= 0.)).collect());
+        let crop: Option<Vec<Option<f32>>> = self.crop.as_ref().map(|fields| {
+            fields.iter().map(|s| number(s, cx).filter(|v| (0.0..=32768.0).contains(v))).collect()
+        });
         let opacity = self.opacity.read(cx).value().start();
         let effect_fields = self.effects.as_ref().map(|f| {
             (number(&f.radius, cx), number(&f.border_width, cx), parse_hex_color(&read(&f.border_color, cx)))
@@ -591,60 +612,62 @@ impl SourceEditor {
             .update(cx, |m, cx| {
                 // Posición y recorte del lienzo que se edita.
                 let Some(current) = m.edit_source(id, |source| {
-                if !name.trim().is_empty() {
-                    source.name = name.trim().to_string();
-                }
-                match &mut source.kind {
-                    SourceKind::Text { text: t, size, rgb } => {
-                        if let Some(text) = text {
-                            *t = text;
+                    if !name.trim().is_empty() {
+                        source.name = name.trim().to_string();
+                    }
+                    match &mut source.kind {
+                        SourceKind::Text { text: t, size, rgb } => {
+                            if let Some(text) = text {
+                                *t = text;
+                            }
+                            if let Some(v) = font_size.filter(|v| (4.0..=2000.0).contains(v)) {
+                                *size = v;
+                            }
+                            if let Some(c) = color {
+                                *rgb = c;
+                            }
                         }
-                        if let Some(v) = font_size.filter(|v| (4.0..=2000.0).contains(v)) {
-                            *size = v;
+                        SourceKind::Color { rgb } => {
+                            if let Some(c) = color {
+                                *rgb = c;
+                            }
                         }
-                        if let Some(c) = color {
-                            *rgb = c;
+                        SourceKind::Image { path: p } | SourceKind::Video { path: p, .. } => {
+                            if let Some(path) = path {
+                                *p = path;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(v) = rect[0].filter(|v| (-32768.0..=32768.0).contains(v)) {
+                        source.x = v;
+                    }
+                    if let Some(v) = rect[1].filter(|v| (-32768.0..=32768.0).contains(v)) {
+                        source.y = v;
+                    }
+                    if let Some(v) = rect[2].filter(|v| (1.0..=32768.0).contains(v)) {
+                        source.w = v;
+                    }
+                    if let Some(v) = rect[3].filter(|v| (1.0..=32768.0).contains(v)) {
+                        source.h = v;
+                    }
+                    source.opacity = opacity.clamp(0., 1.);
+                    if let Some((radius, border, border_rgb)) = effect_fields {
+                        let fx = &mut source.effects;
+                        if let Some(v) = radius.filter(|v| (0.0..=2000.0).contains(v)) {
+                            fx.radius = v;
+                        }
+                        if let Some(v) = border.filter(|v| (0.0..=500.0).contains(v)) {
+                            fx.border_width = v;
+                        }
+                        if let Some(c) = border_rgb {
+                            fx.border_rgb = c;
                         }
                     }
-                    SourceKind::Color { rgb } => {
-                        if let Some(c) = color {
-                            *rgb = c;
-                        }
-                    }
-                    SourceKind::Image { path: p } | SourceKind::Video { path: p, .. } => {
-                        if let Some(path) = path {
-                            *p = path;
-                        }
-                    }
-                    _ => {}
-                }
-                if let Some(v) = rect[0] {
-                    source.x = v;
-                }
-                if let Some(v) = rect[1] {
-                    source.y = v;
-                }
-                if let Some(v) = rect[2].filter(|v| *v >= 1.) {
-                    source.w = v;
-                }
-                if let Some(v) = rect[3].filter(|v| *v >= 1.) {
-                    source.h = v;
-                }
-                source.opacity = opacity.clamp(0., 1.);
-                if let Some((radius, border, border_rgb)) = effect_fields {
-                    let fx = &mut source.effects;
-                    if let Some(v) = radius.filter(|v| (0.0..=2000.0).contains(v)) {
-                        fx.radius = v;
-                    }
-                    if let Some(v) = border.filter(|v| (0.0..=500.0).contains(v)) {
-                        fx.border_width = v;
-                    }
-                    if let Some(c) = border_rgb {
-                        fx.border_rgb = c;
-                    }
-                }
-                source.crop
-                }) else { return false };
+                    source.crop
+                }) else {
+                    return false;
+                };
                 // Los campos vacíos o inválidos conservan el valor actual.
                 let crop = crop.map(|v| Crop {
                     left: v[0].unwrap_or(current.left),
@@ -653,8 +676,10 @@ impl SourceEditor {
                     bottom: v[3].unwrap_or(current.bottom),
                 });
                 // Cambiar el texto de una cuenta atrás puede redimensionar su caja.
-                let resized = countdown.is_some_and(|input| m.edit_countdown(id, |c| input.apply_to(c), cx));
-                m.scene_changed(cx);
+                let (countdown_changed, resized) = match countdown {
+                    Some(input) => m.edit_countdown_silent(id, |c| input.apply_to(c)),
+                    None => (false, false),
+                };
                 let recropped = match crop.filter(|c| *c != current) {
                     Some(crop) => {
                         m.set_crop(id, crop, cx);
@@ -662,6 +687,10 @@ impl SourceEditor {
                     }
                     None => false,
                 };
+                if !recropped {
+                    let _ = countdown_changed;
+                    m.scene_changed(cx);
+                }
                 recropped || resized
             })
             .unwrap_or(false);
@@ -999,7 +1028,7 @@ impl SourceEditor {
             Some(Some(screen)) => (screen.title.clone(), Some(screen.detail.clone())),
             Some(None) => (
                 "Pantalla no conectada".into(),
-                Some("Mientras no vuelva, se captura la primera disponible.".into()),
+                Some("No se captura otra en su lugar: aparece en cuanto vuelva.".into()),
             ),
         };
         let options = self.screens.clone().unwrap_or_default();
@@ -1467,20 +1496,16 @@ impl Render for SourceEditor {
 
 pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Context<MainView>) {
     let main = cx.entity().downgrade();
-    let Some(title) = m.source(id).map(|s| format!("{} · {}", s.kind.type_label(), s.name)) else { return };
-    let mut editor = None;
-    let entity = cx.new(|cx| {
-        // `new` no puede fallar: la fuente existe (comprobado arriba).
-        editor = SourceEditor::new(m, id, main, window, cx);
-        editor.take().expect("source exists")
-    });
+    let Some(source) = m.source(id) else { return };
+    let title = format!("{} · {}", source.kind.type_label(), source.name);
+    let entity = cx.new(|cx| SourceEditor::new(m, id, source, main, window, cx));
     // Cacheado: la capa de diálogos se rehace con cada frame del preview.
     let body = cx.new(|_| super::measured::Measured::new(entity));
     window.open_dialog(cx, move |dialog, _, cx| {
         dialog
             .title(title.clone())
             .w(px(520.))
-            .child(super::measured::Measured::element(&body, cx))
+            .child(div().max_h(px(560.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label("Hecho"))))
     });
 }

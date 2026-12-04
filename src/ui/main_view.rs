@@ -142,6 +142,15 @@ pub struct MainView {
     pub default_mic: Option<DeviceInfo>,
     drag: Option<Drag>,
     dirty: bool,
+    /// Hay un guardado en segundo plano en curso: el siguiente espera a que
+    /// acabe, para que uno antiguo nunca quede escrito encima de otro más nuevo.
+    saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Micros y predeterminado leídos en segundo plano (ver `tick`), y si hay
+    /// una lectura en curso.
+    device_probe: std::sync::Arc<parking_lot::Mutex<Option<(Vec<DeviceInfo>, Option<DeviceInfo>)>>>,
+    probing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) enumerating_devices: bool,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
     history: History,
@@ -171,6 +180,8 @@ pub struct MainView {
     /// En directo, cada segundo: reloj, kbps y estado de los destinos. Sólo la
     /// observan las vistas que los muestran; el resto de la ventana no se rehace.
     pub live_signal: Entity<Ticker>,
+    /// Al arrastrar el volumen del mezclador: sólo repinta la columna del mezclador.
+    pub audio_signal: Entity<Ticker>,
     /// Cuentas atrás en marcha en el último tick: al terminar una cambia su botón.
     running_countdowns: Vec<u64>,
     _subs: Vec<Subscription>,
@@ -200,15 +211,25 @@ impl MainView {
         let system_slider =
             cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.system_volume));
         let subs = vec![
-            cx.subscribe(&mic_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
-                let (SliderEvent::Change(v) | SliderEvent::Release(v)) = ev;
-                this.config.audio.mic_volume = v.start();
-                this.audio_changed(cx);
+            cx.subscribe(&mic_slider, |this: &mut Self, _, ev: &SliderEvent, cx| match ev {
+                SliderEvent::Change(v) => {
+                    this.config.audio.mic_volume = v.start();
+                    this.audio_volume_dragging(cx);
+                }
+                SliderEvent::Release(v) => {
+                    this.config.audio.mic_volume = v.start();
+                    this.audio_changed(cx);
+                }
             }),
-            cx.subscribe(&system_slider, |this: &mut Self, _, ev: &SliderEvent, cx| {
-                let (SliderEvent::Change(v) | SliderEvent::Release(v)) = ev;
-                this.config.audio.system_volume = v.start();
-                this.audio_changed(cx);
+            cx.subscribe(&system_slider, |this: &mut Self, _, ev: &SliderEvent, cx| match ev {
+                SliderEvent::Change(v) => {
+                    this.config.audio.system_volume = v.start();
+                    this.audio_volume_dragging(cx);
+                }
+                SliderEvent::Release(v) => {
+                    this.config.audio.system_volume = v.start();
+                    this.audio_changed(cx);
+                }
             }),
         ];
 
@@ -237,6 +258,7 @@ impl MainView {
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
         let live_signal = cx.new(|_| Ticker);
+        let audio_signal = cx.new(|_| Ticker);
         let this = Self {
             config,
             engine,
@@ -246,6 +268,11 @@ impl MainView {
             default_mic: devices::default_microphone(),
             drag: None,
             dirty: false,
+            saving: Default::default(),
+            device_probe: Default::default(),
+            probing: Default::default(),
+            save_failed: Default::default(),
+            enumerating_devices: false,
             mic_slider,
             system_slider,
             history,
@@ -261,6 +288,7 @@ impl MainView {
             ticker,
             preview_signal,
             live_signal,
+            audio_signal,
             running_countdowns: Vec::new(),
             _subs: subs,
         };
@@ -270,10 +298,23 @@ impl MainView {
 
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         let stats = self.engine.stats();
-        // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
-        self.engine.check_audio_devices();
-        let mics = devices::list_microphones();
-        let default_mic = devices::default_microphone();
+        // Los dispositivos se consultan en segundo plano: AVFoundation puede
+        // tardar mientras se conecta uno (Bluetooth, USB) y aquí congelaría la
+        // ventana. Lo leído llega en el siguiente tick.
+        let probed = self.device_probe.lock().take();
+        let (mics, default_mic) = probed.unwrap_or_else(|| (self.mics.clone(), self.default_mic.clone()));
+        if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
+            cx.background_spawn(async move {
+                objc2::rc::autoreleasepool(|_| {
+                    // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
+                    engine.check_audio_devices();
+                    *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
+                });
+                probing.store(false, std::sync::atomic::Ordering::Release);
+            })
+            .detach();
+        }
         let running = self.running_countdowns();
         // En directo cambian cada segundo el reloj, los kbps y el estado de los
         // destinos: sólo se rehacen las vistas que los muestran (`live_signal`).
@@ -290,13 +331,21 @@ impl MainView {
         self.mics = mics;
         self.default_mic = default_mic;
         self.running_countdowns = running;
-        if self.dirty {
+        if self.save_failed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.dirty = true;
+        }
+        if self.dirty && !self.saving.swap(true, std::sync::atomic::Ordering::AcqRel) {
             self.dirty = false;
             let config = self.config.clone();
+            let seq = crate::config::next_save_seq();
+            let saving = self.saving.clone();
+            let save_failed = self.save_failed.clone();
             cx.background_spawn(async move {
-                if let Err(e) = config.save() {
+                if let Err(e) = config.save_seq(seq) {
                     log::warn!("No se pudo guardar la configuración: {e}");
+                    save_failed.store(true, std::sync::atomic::Ordering::Release);
                 }
+                saving.store(false, std::sync::atomic::Ordering::Release);
             })
             .detach();
         }
@@ -544,6 +593,7 @@ impl MainView {
     pub fn scene_changed(&mut self, cx: &mut Context<Self>) {
         self.countdowns_on_shown();
         self.history.record(&self.config.scenes, self.config.active_scene, true);
+        self.engine.set_scenes(&self.config.scenes);
         self.engine.set_scene(self.config.active_scene());
         self.dirty = true;
         cx.notify();
@@ -658,18 +708,16 @@ impl MainView {
         cx.notify();
     }
 
-    pub fn set_mics(&mut self, mics: Vec<DeviceInfo>, default: Option<DeviceInfo>, cx: &mut Context<Self>) {
-        if self.mics != mics || self.default_mic != default {
-            self.mics = mics;
-            self.default_mic = default;
-            cx.notify();
-        }
-    }
-
     pub fn audio_changed(&mut self, cx: &mut Context<Self>) {
         self.engine.apply_audio(&self.config.audio);
         self.dirty = true;
         cx.notify();
+    }
+
+    fn audio_volume_dragging(&mut self, cx: &mut Context<Self>) {
+        self.engine.apply_audio(&self.config.audio);
+        self.dirty = true;
+        self.audio_signal.update(cx, |_, cx| cx.notify());
     }
 
     pub fn video_changed(&mut self, cx: &mut Context<Self>) {
@@ -748,16 +796,27 @@ impl MainView {
             return;
         }
         let id = self.config.active_scene;
-        self.config.scenes.retain(|s| s.id != id);
-        self.config.active_scene = self.config.scenes[0].id;
+        if let Some(ix) = self.config.scenes.iter().position(|s| s.id == id) {
+            self.config.scenes.remove(ix);
+        }
+        if let Some(first) = self.config.scenes.first() {
+            self.config.active_scene = first.id;
+        }
         self.selected = None;
         self.scene_changed(cx);
     }
 
+    #[cfg(test)]
     pub fn rename_scene(&mut self, name: String, cx: &mut Context<Self>) {
+        self.rename_scene_by_id(self.config.active_scene, name, cx);
+    }
+
+    pub fn rename_scene_by_id(&mut self, scene_id: u64, name: String, cx: &mut Context<Self>) {
         let name = name.trim();
-        if !name.is_empty() {
-            self.config.active_scene_mut().name = name.to_string();
+        if !name.is_empty()
+            && let Some(scene) = self.config.scenes.iter_mut().find(|s| s.id == scene_id)
+        {
+            scene.name = name.to_string();
             self.scene_changed(cx);
         }
     }
@@ -871,16 +930,15 @@ impl MainView {
 
     // ----- cuenta atrás -----
 
-    /// Modifica una cuenta atrás. Si cambia el tamaño de su texto, la caja se
-    /// redimensiona alrededor de su centro conservando la escala que tuviera.
-    /// Devuelve `true` si la caja ha cambiado.
-    pub fn edit_countdown(&mut self, id: u64, edit: impl FnOnce(&mut Countdown), cx: &mut Context<Self>) -> bool {
-        let Some(source) = self.source_mut(id) else { return false };
-        let SourceKind::Countdown(countdown) = &mut source.kind else { return false };
+    /// Modifica una cuenta atrás sin notificar todavía (`(cambió, redimensionó)`).
+    pub(super) fn edit_countdown_silent(&mut self, id: u64, edit: impl FnOnce(&mut Countdown)) -> (bool, bool) {
+        let editing_canvas = self.editing_canvas();
+        let Some(source) = self.source_mut(id) else { return (false, false) };
+        let SourceKind::Countdown(countdown) = &mut source.kind else { return (false, false) };
         let before = countdown.clone();
         edit(countdown);
         if *countdown == before {
-            return false;
+            return (false, false);
         }
         let after = countdown.clone();
         // La caja se reajusta en cada lienzo que tenga su propia posición.
@@ -889,10 +947,20 @@ impl MainView {
             let mut view = source.view(Canvas::Vertical);
             if relayout_countdown(&mut view, &before, &after) {
                 source.apply_view(Canvas::Vertical, view);
-                resized |= self.editing_canvas() == Canvas::Vertical;
+                resized |= editing_canvas == Canvas::Vertical;
             }
         }
-        self.scene_changed(cx);
+        (true, resized)
+    }
+
+    /// Modifica una cuenta atrás. Si cambia el tamaño de su texto, la caja se
+    /// redimensiona alrededor de su centro conservando la escala que tuviera.
+    /// Devuelve `true` si la caja ha cambiado.
+    pub fn edit_countdown(&mut self, id: u64, edit: impl FnOnce(&mut Countdown), cx: &mut Context<Self>) -> bool {
+        let (changed, resized) = self.edit_countdown_silent(id, edit);
+        if changed {
+            self.scene_changed(cx);
+        }
         resized
     }
 
@@ -1184,6 +1252,8 @@ impl MainView {
                 Notification::error(format!("{error:#}")).title("No se pudo iniciar la transmisión"),
                 cx,
             );
+        } else {
+            self.youtube.read(cx).stream_started();
         }
         self.stats = self.engine.stats();
         cx.notify();
@@ -1346,8 +1416,8 @@ impl Shell {
             });
         });
         cx.on_app_quit(|shell, cx| {
-            shell.shutdown(cx).wait_for_outputs();
-            async {}
+            let engine = shell.shutdown(cx);
+            cx.background_spawn(async move { engine.wait_for_outputs() })
         })
         .detach();
 
@@ -1419,6 +1489,10 @@ impl Shell {
     fn shutdown(&mut self, cx: &mut Context<Self>) -> Engine {
         if self.close_state != CloseState::Stopping {
             self.close_state = CloseState::Stopping;
+            // Los tokens renovados en segundo plano, antes del último guardado.
+            let (twitch, youtube) = self.main.read_with(cx, |m, _| (m.twitch.clone(), m.youtube.clone()));
+            twitch.update(cx, |t, cx| t.sync_tokens(cx));
+            youtube.update(cx, |y, cx| y.sync_tokens(cx));
             self.main.update(cx, |m, _| {
                 m.mark_live_keys_spent();
                 m.save_now();
@@ -1911,7 +1985,7 @@ fn paint_canvas_label(
 /// Rectángulo del vídeo dentro del contenedor (ajuste "contain").
 fn video_rect(container: Bounds<Pixels>, canvas: (u32, u32)) -> Bounds<Pixels> {
     let (cw, ch): (f32, f32) = (container.size.width.into(), container.size.height.into());
-    let aspect = canvas.0 as f32 / canvas.1.max(1) as f32;
+    let aspect = canvas.0.max(1) as f32 / canvas.1.max(1) as f32;
     let (w, h) = if cw / ch.max(1.) > aspect { (ch * aspect, ch) } else { (cw, cw / aspect) };
     Bounds {
         origin: point(container.origin.x + px((cw - w) / 2.), container.origin.y + px((ch - h) / 2.)),
@@ -2120,7 +2194,7 @@ impl Render for PreviewView {
                                 else {
                                     return;
                                 };
-                                let k = f32::from(rect.size.width) / canvas_size.0 as f32;
+                                let k = f32::from(rect.size.width) / canvas_size.0.max(1) as f32;
                                 let color = if locked { palette::warn() } else { accent };
                                 let left = rect.origin.x + px(x * k);
                                 let top = rect.origin.y + px(y * k);
@@ -2176,8 +2250,9 @@ struct Dock {
     meters: Entity<Meters>,
     /// Dónde quedó cada barra de los vúmetros (ver `paint_meter_levels`).
     meter_slots: MeterSlots,
-    /// Señal en el micrófono y en el audio del sistema al último repintado.
-    live: (bool, bool),
+    /// Señal en el micrófono y en el audio del sistema, y si el micro llega
+    /// saturado, al último repintado.
+    live: (bool, bool, bool),
     /// ⌘ pulsado: las escenas muestran su atajo (⌘1…⌘9).
     scene_hints: bool,
     /// Botón de emisión: cuánto lleva pulsado (ver `Hold`).
@@ -2229,6 +2304,10 @@ impl DockColumn {
             // En directo: kbps y estado de cada destino, y lo que muestran los controles.
             let live = main.read(cx).live_signal.clone();
             _subs.push(cx.observe(&live, |_, _, cx| cx.notify()));
+        }
+        if panel == DockPanel::Mixer {
+            let audio = main.read(cx).audio_signal.clone();
+            _subs.push(cx.observe(&audio, |_, _, cx| cx.notify()));
         }
         Self {
             dock,
@@ -2379,7 +2458,7 @@ impl Dock {
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
                 let m = meters.read(cx);
-                let live = (m.mic_live, m.system_live);
+                let live = (m.mic_live, m.system_live, m.mic_clipping);
                 if live != this.live {
                     this.live = live;
                     this.notify_panel(DockPanel::Mixer, cx);
@@ -2403,7 +2482,7 @@ impl Dock {
             panels,
             meters,
             meter_slots,
-            live: (false, false),
+            live: (false, false, false),
             scene_hints: false,
             hold: Hold::Idle,
             hold_hint: false,
@@ -2989,8 +3068,11 @@ impl Dock {
             .dropdown_caret(true)
             .tooltip("Dispositivo de entrada")
             .dropdown_menu(move |mut menu, _, cx| {
-                let (mics, default) = (devices::list_microphones(), devices::default_microphone());
-                let current = weak.read_with(cx, |m, _| m.config.audio.mic_device.clone()).unwrap_or_default();
+                // Usa la caché refrescada cada segundo en segundo plano para no bloquear
+                // el hilo de la UI en CoreAudio al abrir el menú.
+                let (mics, default, current) = weak
+                    .read_with(cx, |m, _| (m.mics.clone(), m.default_mic.clone(), m.config.audio.mic_device.clone()))
+                    .unwrap_or_default();
                 for (label, id) in settings::mic_choices(&mics, default.as_ref(), &current) {
                     let weak = weak.clone();
                     let checked = id == current;
@@ -3002,7 +3084,6 @@ impl Dock {
                         .ok();
                     }));
                 }
-                weak.update(cx, |m, cx| m.set_mics(mics, default, cx)).ok();
                 menu
             })
     }
@@ -3019,6 +3100,7 @@ impl Dock {
                        muted: bool,
                        volume: f32,
                        live: bool,
+                       clipping: bool,
                        slot: usize,
                        slider: &Entity<SliderState>,
                        icons: (Icon, Icon),
@@ -3032,6 +3114,8 @@ impl Dock {
             } else {
                 "sin señal"
             };
+            // Lo que llega recortado del dispositivo no se puede reparar aquí.
+            let clipping = enabled && live && clipping;
             v_flex()
                 .gap_1p5()
                 .px_3()
@@ -3043,7 +3127,24 @@ impl Dock {
                             h_flex()
                                 .gap_2()
                                 .child(div().text_sm().child(name))
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(state)),
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(state))
+                                .when(clipping, |el| {
+                                    el.child(
+                                        div()
+                                            .id((id, 2usize))
+                                            .text_xs()
+                                            .text_color(palette::live())
+                                            .child("satura")
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new(
+                                                    "La señal ya llega recortada del micrófono o de la interfaz. \
+                                                     Baja su ganancia de entrada (o el volumen de entrada en \
+                                                     Ajustes del Sistema → Sonido) hasta que deje de aparecer.",
+                                                )
+                                                .build(window, cx)
+                                            }),
+                                    )
+                                }),
                         )
                         .when(!enabled, |el| {
                             el.child(Button::new((id, 1usize)).xsmall().outline().label("Activar").on_click(on(
@@ -3088,6 +3189,7 @@ impl Dock {
                 audio.mic_muted,
                 audio.mic_volume,
                 meters.mic_live,
+                meters.mic_clipping,
                 0,
                 &m.mic_slider,
                 (Icon::new(IconName::Mic), AppIcon::MicOff.icon()),
@@ -3109,6 +3211,7 @@ impl Dock {
                 audio.system_muted,
                 audio.system_volume,
                 meters.system_live,
+                false,
                 2,
                 &m.system_slider,
                 (AppIcon::Volume.icon(), AppIcon::VolumeOff.icon()),
@@ -3142,9 +3245,8 @@ impl Dock {
             && m.config.output.encoder.is_hevc()
             && !dest.platform.supports_hevc();
         let over_bitrate = !enhanced && m.config.canvas_bitrate(canvas) > dest.platform.max_bitrate_kbps();
-        let (status, status_color, detail): (String, Hsla, Option<String>) = match stat.and_then(|s| s.state.clone()) {
-            Some(DestState::Live) => {
-                let s = stat.unwrap();
+        let (status, status_color, detail): (String, Hsla, Option<String>) = match stat.and_then(|s| Some((s, s.state.clone()?))) {
+            Some((s, DestState::Live)) => {
                 let dropped = if s.dropped_frames > 0 { format!(" · {} perdidos", s.dropped_frames) } else { String::new() };
                 // En modo prueba Twitch recibe la emisión pero no la publica.
                 let on_air = if dest.test_mode() { "Prueba (no público)" } else { "En vivo" };
@@ -3166,15 +3268,15 @@ impl Dock {
                     _ => (live, palette::ok(), None),
                 }
             }
-            Some(DestState::Connecting) if enhanced_state == Some(EnhancedState::Preparing) => {
+            Some((_, DestState::Connecting)) if enhanced_state == Some(EnhancedState::Preparing) => {
                 ("Pidiendo calidades a Twitch…".into(), palette::warn(), None)
             }
-            Some(DestState::Connecting) => ("Conectando…".into(), palette::warn(), None),
-            Some(DestState::Reconnecting { attempt, error }) => {
+            Some((_, DestState::Connecting)) => ("Conectando…".into(), palette::warn(), None),
+            Some((_, DestState::Reconnecting { attempt, error })) => {
                 (format!("Reconectando (intento {attempt})"), palette::warn(), Some(error))
             }
-            Some(DestState::Failed(error)) => ("Error".into(), palette::live(), Some(error)),
-            Some(DestState::Stopped) => ("Detenido".into(), theme.muted_foreground, None),
+            Some((_, DestState::Failed(error))) => ("Error".into(), palette::live(), Some(error)),
+            Some((_, DestState::Stopped)) => ("Detenido".into(), theme.muted_foreground, None),
             None if !dest.is_configured() => ("Falta la clave de emisión".into(), theme.muted_foreground, None),
             None if dest.key_spent() => (
                 "Clave de un directo anterior".into(),

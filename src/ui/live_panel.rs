@@ -363,7 +363,6 @@ impl LivePanel {
         .size_full();
         let send = Button::new("chat-send")
             .primary()
-            .small()
             .icon(AppIcon::Send.icon())
             .tooltip("Enviar (Intro)")
             .disabled(!writable)
@@ -468,7 +467,7 @@ impl LivePanel {
                                     cx.notify();
                                 }
                             }))
-                            .child(Input::new(&self.message).small().disabled(!writable)),
+                            .child(Input::new(&self.message).disabled(!writable)),
                     )
                     .child(send)
                     .when_some(self.command_popup(cx), |el, popup| el.child(popup)),
@@ -989,6 +988,34 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn on_stream_button_is_centered_on_its_line(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let config = config_with_accounts();
+        let (handle, shell) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Shell::new(config, window, cx))
+                })
+            })
+            .expect("open window");
+        let main = shell.read_with(cx, |s, _| s.main().clone());
+        let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
+        twitch.update(cx, |t, cx| t.fake_session(cx));
+        let key = chat.read_with(cx, |c, _| c.lines()[1].key);
+        chat.update(cx, |c, cx| c.toggle_on_stream(key, cx));
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let line = cx.debug_bounds("chat-line-on-stream").expect("línea en el directo");
+        let button = cx.debug_bounds("chat-on-stream-button").expect("botón de la línea");
+        assert_eq!(button.size.height, line.size.height, "la caja del botón ocupa la altura de la línea");
+        assert!(button.right() <= line.right() && button.top() >= line.top(), "{button:?} dentro de {line:?}");
+        main.update(&mut cx, |m, _| m.engine.shutdown());
+    }
+
+    #[gpui_kit::test]
     fn combined_chat_info_on_stream_and_settings(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1038,6 +1065,20 @@ mod tests {
             assert_eq!(m.config.active_scene().sources.iter().filter(|s| matches!(s.kind, SourceKind::Chat(_))).count(), 1);
             assert!(m.chat_highlight.is_none());
         });
+        // Con mucho chat la línea sale del historial, pero sigue en el directo:
+        // el aviso la muestra y moderar a su autor la quita.
+        chat.update(cx, |c, cx| c.toggle_on_stream(key, cx));
+        let author = chat.read_with(cx, |c, _| c.on_stream_message().map(|m| m.author.clone())).unwrap();
+        chat.update(cx, |c, cx| {
+            for i in 0..600 {
+                c.push(super::chat::Line::Notice(format!("línea {i}")), cx);
+            }
+        });
+        assert!(chat.read_with(cx, |c, _| c.lines().iter().all(|l| l.key != key)));
+        assert!(chat.read_with(cx, |c, _| c.on_stream_message().is_some()));
+        chat.update(cx, |c, cx| c.mark_deleted(|m| m.author == author, cx));
+        assert!(chat.read_with(cx, |c, _| c.on_stream.is_none() && c.on_stream_message().is_none()));
+        assert!(main.read_with(cx, |m, _| m.chat_highlight.is_none()));
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
 
         // El formulario se rellena con la información del canal de Twitch.

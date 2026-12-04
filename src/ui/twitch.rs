@@ -54,6 +54,27 @@ pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> +
     rx.recv().await.map_err(|_| anyhow!("La petición a Twitch se interrumpió"))?
 }
 
+/// Cola compartida con 2 hilos dedicados para descargar insignias sin abrir
+/// decenas de hilos del SO durante una raid.
+async fn download_badge(url: String) -> anyhow::Result<Vec<u8>> {
+    type Job = (String, async_channel::Sender<anyhow::Result<Vec<u8>>>);
+    static POOL: std::sync::LazyLock<crossbeam_channel::Sender<Job>> = std::sync::LazyLock::new(|| {
+        let (tx, rx) = crossbeam_channel::bounded::<Job>(256);
+        for n in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new().name(format!("twitch-badge-{n}")).spawn(move || {
+                while let Ok((url, reply)) = rx.recv() {
+                    let _ = reply.send_blocking(twitch::http::download(&url));
+                }
+            });
+        }
+        tx
+    });
+    let (reply_tx, reply_rx) = async_channel::bounded(1);
+    POOL.try_send((url, reply_tx)).map_err(|_| anyhow!("Cola de insignias llena"))?;
+    reply_rx.recv().await.map_err(|_| anyhow!("Descarga de insignia interrumpida"))?
+}
+
 // =====================================================================
 // Sesión
 // =====================================================================
@@ -99,6 +120,7 @@ pub struct Twitch {
     badge_info: Option<HashMap<BadgeKey, (String, String)>>,
     badge_images: HashMap<BadgeKey, Arc<Image>>,
     badge_pending: HashSet<BadgeKey>,
+    badge_failed: HashMap<BadgeKey, Instant>,
     /// El token no tiene todos los permisos (sesión de una versión anterior).
     pub missing_scopes: bool,
     pub channel: Option<api::ChannelInfo>,
@@ -126,6 +148,7 @@ impl Twitch {
             badge_info: None,
             badge_images: HashMap::new(),
             badge_pending: HashSet::new(),
+            badge_failed: HashMap::new(),
             missing_scopes: false,
             channel: None,
             channel_revision: 0,
@@ -184,6 +207,35 @@ impl Twitch {
 
     fn begin_session(&mut self, client: Arc<api::Client>, user: api::User, fresh: bool, cx: &mut Context<Self>) {
         self.session += 1;
+        let session = self.session;
+        let (refresh_tx, refresh_rx) = async_channel::bounded::<(String, String)>(8);
+        client.set_on_refresh(move |access, refresh| {
+            let _ = refresh_tx.try_send((access, refresh));
+        });
+        cx.spawn(async move |this, cx| {
+            while let Ok((access, refresh)) = refresh_rx.recv().await {
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.session != session {
+                            return false;
+                        }
+                        this.update_main(cx, move |m| match m.config.twitch.as_mut() {
+                            Some(acc) if acc.access_token != access || acc.refresh_token != refresh => {
+                                acc.access_token = access;
+                                acc.refresh_token = refresh;
+                                true
+                            }
+                            _ => false,
+                        });
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
         self.client = Some(client);
         self.user = Some(user);
         self.expired = false;
@@ -191,6 +243,8 @@ impl Twitch {
         self.badge_info = None;
         self.badge_images.clear();
         self.badge_pending.clear();
+        self.badge_failed.clear();
+        self.badge_failed.clear();
         self.chat.update(cx, |c, cx| c.remove_platform(Platform::Twitch, cx));
         self.start_chat(cx);
         self.load_channel(cx);
@@ -202,7 +256,6 @@ impl Twitch {
         if !fresh {
             self.revalidate(true, cx);
         }
-        let session = self.session;
         // Espectadores: sólo se preguntan mientras Midulive emite.
         cx.spawn(async move |this, cx| {
             loop {
@@ -224,6 +277,9 @@ impl Twitch {
                 };
                 let alive = this
                     .update(cx, |this, cx| {
+                        // La consulta puede haber renovado el token (el refresh de
+                        // Twitch es de un solo uso): se guarda ya, no al cerrar.
+                        this.sync_tokens(cx);
                         if let Some(main) = this.main.upgrade() {
                             main.update(cx, |m, cx| m.set_viewers(Platform::Twitch, viewers, cx));
                         }
@@ -360,7 +416,7 @@ impl Twitch {
         if let Some(client) = self.client.take() {
             let (access, _) = client.tokens();
             let client_id = client.client_id.clone();
-            std::thread::spawn(move || api::revoke(&client_id, &access));
+            ::platform::process::spawn_detached("twitch-revoke", move || api::revoke(&client_id, &access));
         }
         self.user = None;
         self.expired = false;
@@ -368,6 +424,7 @@ impl Twitch {
         self.badge_info = None;
         self.badge_images.clear();
         self.badge_pending.clear();
+        self.badge_failed.clear();
         self.channel = None;
         self.channel_busy = false;
         self.channel_error = None;
@@ -390,7 +447,7 @@ impl Twitch {
     }
 
     /// Guarda en la configuración los tokens renovados.
-    fn sync_tokens(&self, cx: &mut App) {
+    pub(super) fn sync_tokens(&self, cx: &mut App) {
         let Some(client) = &self.client else { return };
         let (access, refresh) = client.tokens();
         self.update_main(cx, move |m| match m.config.twitch.as_mut() {
@@ -444,9 +501,7 @@ impl Twitch {
                         if this.session != session {
                             return false;
                         }
-                        for event in batch.drain(..) {
-                            this.on_chat_event(event, cx);
-                        }
+                        this.on_chat_batch(batch.drain(..), cx);
                         cx.notify();
                         true
                     })
@@ -455,43 +510,67 @@ impl Twitch {
                     break;
                 }
                 if full {
-                    cx.background_executor().timer(std::time::Duration::from_millis(1)).await;
+                    cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                 }
             }
         })
         .detach();
     }
 
+    #[cfg(test)]
     fn on_chat_event(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
-        match event {
-            ChatEvent::Status(status) => {
-                if status == ChatStatus::Connected {
-                    // El hilo del chat puede haber renovado el token.
-                    self.sync_tokens(cx);
+        self.on_chat_batch(std::iter::once(event), cx);
+    }
+
+    fn on_chat_batch(&mut self, events: impl IntoIterator<Item = ChatEvent>, cx: &mut Context<Self>) {
+        let mut lines = Vec::new();
+        let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
+            if !lines.is_empty() {
+                let batch = std::mem::take(lines);
+                chat.update(cx, |c, cx| c.push_batch(batch, cx));
+            }
+        };
+        for event in events {
+            match event {
+                ChatEvent::Status(status) => {
+                    if status == ChatStatus::Connected {
+                        self.sync_tokens(cx);
+                    }
+                    self.chat_status = status;
                 }
-                self.chat_status = status;
-            }
-            ChatEvent::Message(message) => {
-                for badge in &message.badges {
-                    self.ensure_badge(badge, cx);
+                ChatEvent::Message(message) => {
+                    for badge in &message.badges {
+                        self.ensure_badge(badge, cx);
+                    }
+                    lines.push(Line::Message(to_message(message)));
                 }
-                self.push(Line::Message(to_message(message)), cx)
-            }
-            ChatEvent::Notice(text) => self.push(Line::Notice(text), cx),
-            ChatEvent::Clear(Some(login)) => self.mark_deleted(move |m| m.author == login, cx),
-            ChatEvent::Clear(None) => {
-                self.mark_deleted(|_| true, cx);
-                self.push(Line::Notice("Un moderador ha vaciado el chat de Twitch".into()), cx);
-            }
-            ChatEvent::Delete(id) => self.mark_deleted(move |m| m.id == id, cx),
-            ChatEvent::Me { display_name, color, badges } => {
-                for badge in &badges {
-                    self.ensure_badge(badge, cx);
+                ChatEvent::Notice(text) => lines.push(Line::Notice(text)),
+                ChatEvent::Clear(Some(login)) => {
+                    flush(&self.chat, &mut lines, cx);
+                    self.mark_deleted(move |m| m.author == login, cx);
                 }
-                self.me = Some(Me { display_name, color, badges });
+                ChatEvent::Clear(None) => {
+                    flush(&self.chat, &mut lines, cx);
+                    self.mark_deleted(|_| true, cx);
+                    lines.push(Line::Notice("Un moderador ha vaciado el chat de Twitch".into()));
+                }
+                ChatEvent::Delete(id) => {
+                    flush(&self.chat, &mut lines, cx);
+                    self.mark_deleted(move |m| m.id == id, cx);
+                }
+                ChatEvent::Me { display_name, color, badges } => {
+                    for badge in &badges {
+                        self.ensure_badge(badge, cx);
+                    }
+                    self.me = Some(Me { display_name, color, badges });
+                }
+                ChatEvent::Expired => {
+                    flush(&self.chat, &mut lines, cx);
+                    self.api_error(api::NeedsLogin.into(), cx);
+                }
             }
-            ChatEvent::Expired => self.api_error(api::NeedsLogin.into(), cx),
         }
+        flush(&self.chat, &mut lines, cx);
     }
 
     fn push(&mut self, line: Line, cx: &mut Context<Self>) {
@@ -639,24 +718,30 @@ impl Twitch {
         if self.badge_images.contains_key(key) || self.badge_pending.contains(key) {
             return;
         }
+        if self.badge_failed.get(key).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
         let Some((_, url)) = self.badge_info.as_ref().and_then(|info| info.get(key)).cloned() else { return };
         self.badge_pending.insert(key.clone());
         let key = key.clone();
         let session = self.session;
         cx.spawn(async move |this, cx| {
-            let result = blocking(move || twitch::http::download(&url)).await;
+            let result = download_badge(url).await;
             this.update(cx, |this, cx| {
                 if this.session != session {
                     return;
                 }
+                this.badge_pending.remove(&key);
                 match result {
                     Ok(bytes) => {
-                        this.badge_pending.remove(&key);
+                        this.badge_failed.remove(&key);
                         this.badge_images.insert(key, Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
                         cx.notify();
                     }
-                    // Se queda «pendiente» para no reintentar en cada mensaje.
-                    Err(e) => log::warn!("Insignia de Twitch: {e:#}"),
+                    Err(e) => {
+                        this.badge_failed.insert(key, Instant::now());
+                        log::warn!("Insignia de Twitch: {e:#}");
+                    }
                 }
             })
             .ok();

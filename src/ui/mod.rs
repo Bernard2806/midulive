@@ -184,6 +184,7 @@ pub mod palette {
     pub fn panel() -> Hsla {
         rgb(0x15171C).into()
     }
+    #[allow(dead_code)]
     pub fn panel_header() -> Hsla {
         rgb(0x1A1D23).into()
     }
