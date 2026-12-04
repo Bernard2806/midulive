@@ -191,19 +191,23 @@ const PAGE: &str = "<!doctype html><meta charset=utf-8><title>Midulive</title>\
 fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let read_deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+        if Instant::now() >= read_deadline {
+            break;
+        }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
     let request = String::from_utf8_lossy(&buf);
-    let target = request.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("/");
-    let params = query_params(target);
-    let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let request_line = request.lines().next().unwrap_or_default();
     let respond = |stream: &mut TcpStream, status: &str, title: &str, detail: &str| {
         let body = PAGE.replace("{title}", title).replace("{detail}", detail);
         let _ = write!(
@@ -212,14 +216,23 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
             body.len()
         );
     };
+    let mut parts = request_line.split_whitespace();
+    if parts.next() != Some("GET") {
+        respond(&mut stream, "405 Method Not Allowed", "Midulive", "");
+        return Ok(None);
+    }
+    let target = parts.next().unwrap_or("/");
+    let params = query_params(target);
+    let param = |name: &str| params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let (code, error) = (param("code"), param("error"));
     if code.is_none() && error.is_none() {
         respond(&mut stream, "404 Not Found", "Midulive", "");
         return Ok(None);
     }
     if param("state").as_deref() != Some(state) {
+        // Una pestaña antigua o petición ajena al puerto local no debe abortar el login activo.
         respond(&mut stream, "400 Bad Request", "Petición no válida", "Vuelve a Midulive e inténtalo de nuevo.");
-        bail!("La respuesta de Google no corresponde a este inicio de sesión");
+        return Ok(None);
     }
     if let Some(error) = error {
         respond(&mut stream, "200 OK", "No se ha conectado YouTube", "Puedes cerrar esta pestaña.");
@@ -364,15 +377,31 @@ struct Session {
     generation: u64,
 }
 
+type RefreshCallback = Box<dyn Fn(String, String) + Send + Sync>;
+
 pub struct Client {
     pub client_id: String,
     client_secret: Option<String>,
     session: Mutex<Session>,
+    /// Un solo refresco a la vez, con la petición fuera del cerrojo de `session`
+    /// (la interfaz lo toma para leer los tokens).
+    refreshing: Mutex<()>,
+    on_refresh: Mutex<Option<RefreshCallback>>,
 }
 
 impl Client {
     pub fn new(client_id: String, client_secret: Option<String>, access: String, refresh: String) -> Self {
-        Self { client_id, client_secret, session: Mutex::new(Session { access, refresh, generation: 0 }) }
+        Self {
+            client_id,
+            client_secret,
+            session: Mutex::new(Session { access, refresh, generation: 0 }),
+            refreshing: Mutex::new(()),
+            on_refresh: Mutex::new(None),
+        }
+    }
+
+    pub fn set_on_refresh(&self, callback: impl Fn(String, String) + Send + Sync + 'static) {
+        *self.on_refresh.lock() = Some(Box::new(callback));
     }
 
     pub fn tokens(&self) -> (String, String) {
@@ -381,25 +410,36 @@ impl Client {
     }
 
     fn refresh(&self, generation: u64) -> Result<()> {
-        let mut s = self.session.lock();
-        if s.generation != generation {
-            return Ok(());
-        }
-        if s.refresh.is_empty() {
+        let _one = self.refreshing.lock();
+        let refresh = {
+            let s = self.session.lock();
+            if s.generation != generation {
+                return Ok(());
+            }
+            s.refresh.clone()
+        };
+        if refresh.is_empty() {
             return Err(NeedsLogin.into());
         }
         let fields = vec![
             ("client_id", self.client_id.as_str()),
             ("grant_type", "refresh_token"),
-            ("refresh_token", s.refresh.as_str()),
+            ("refresh_token", refresh.as_str()),
         ];
         let tokens = token_request(&with_secret(fields, self.client_secret.as_deref()))?;
-        s.access = tokens.access_token;
-        // Google sólo devuelve un refresh token nuevo de vez en cuando.
-        if !tokens.refresh_token.is_empty() {
-            s.refresh = tokens.refresh_token;
+        let (access, refresh) = {
+            let mut s = self.session.lock();
+            s.access = tokens.access_token;
+            // Google sólo devuelve un refresh token nuevo de vez en cuando.
+            if !tokens.refresh_token.is_empty() {
+                s.refresh = tokens.refresh_token;
+            }
+            s.generation += 1;
+            (s.access.clone(), s.refresh.clone())
+        };
+        if let Some(cb) = self.on_refresh.lock().as_ref() {
+            cb(access, refresh);
         }
-        s.generation += 1;
         Ok(())
     }
 
@@ -466,7 +506,8 @@ impl Client {
         }
         let mut data = self.call("GET", &path, None)?;
         Ok(ChatPage {
-            items: match data["items"].take() {
+            // `data["items"]` como destino haría un pánico si la respuesta no es un objeto.
+            items: match data.get_mut("items").map(Value::take).unwrap_or_default() {
                 Value::Array(items) => items,
                 _ => Vec::new(),
             },
@@ -478,11 +519,12 @@ impl Client {
 
     /// Envía un mensaje; devuelve el mensaje creado (para mostrarlo sin esperar al siguiente sondeo).
     pub fn send_message(&self, live_chat_id: &str, text: &str) -> Result<Value> {
+        let truncated: String = text.chars().take(200).collect();
         let body = serde_json::json!({
             "snippet": {
                 "liveChatId": live_chat_id,
                 "type": "textMessageEvent",
-                "textMessageDetails": { "messageText": text },
+                "textMessageDetails": { "messageText": truncated },
             }
         });
         self.call("POST", "/liveChat/messages?part=snippet,authorDetails", Some(&body))
