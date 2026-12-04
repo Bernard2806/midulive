@@ -643,10 +643,7 @@ impl LivePanel {
         let busy = t.channel_busy;
         let error = self.form_error.clone().or_else(|| t.channel_error.clone());
         let loaded = t.channel.is_some();
-        // El mismo editor que OBS integra en su panel «Información del stream».
-        let notification_url = t.user.as_ref().map(|u| {
-            format!("https://dashboard.twitch.tv/popout/u/{}/stream-manager/edit-stream-info", u.login)
-        });
+        let notification_url = t.user.as_ref().map(|u| u.edit_stream_info_url());
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let label = |text: &'static str| div().text_xs().font_semibold().text_color(muted).child(text);

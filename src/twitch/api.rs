@@ -123,6 +123,13 @@ pub struct User {
     pub display_name: String,
 }
 
+impl User {
+    /// Editor de título y notificación: el que OBS integra en su panel «Información del stream».
+    pub fn edit_stream_info_url(&self) -> String {
+        format!("https://dashboard.twitch.tv/popout/u/{}/stream-manager/edit-stream-info", self.login)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct ChannelInfo {
     pub title: String,

@@ -82,6 +82,21 @@ impl Platform {
         }
     }
 
+    /// Página web donde se prepara el directo.
+    pub fn live_page(self) -> Option<&'static str> {
+        match self {
+            Platform::YouTube => Some("https://studio.youtube.com/channel/UC8LeXCWOalN8SxlrPcG-PaQ/livestreaming"),
+            // Con sesión iniciada se usa `User::edit_stream_info_url`.
+            Platform::Twitch => Some("https://dashboard.twitch.tv/stream-manager"),
+            Platform::Kick => Some("https://dashboard.kick.com/stream"),
+            // Sin enlace directo a Live Producer: Crear → Vídeo en directo.
+            Platform::Instagram => Some("https://www.instagram.com/"),
+            Platform::TikTok => Some("https://livecenter.tiktok.com/producer"),
+            Platform::X => Some("https://x.com/i/live-studio"),
+            Platform::Custom => None,
+        }
+    }
+
     /// Bitrate de vídeo máximo recomendado (kbps).
     pub fn max_bitrate_kbps(self) -> u32 {
         match self {

@@ -1179,6 +1179,44 @@ impl MainView {
         cx.notify();
     }
 
+    /// Páginas donde se prepara el directo de los destinos activos, sin repetir
+    /// (YouTube puede tener dos señales).
+    fn live_pages(&self, cx: &App) -> Vec<String> {
+        let mut pages = Vec::new();
+        for dest in self.config.destinations.iter().filter(|d| d.enabled) {
+            let page = match (dest.platform, &self.twitch.read(cx).user) {
+                (Platform::Twitch, Some(user)) => Some(user.edit_stream_info_url()),
+                (platform, _) => platform.live_page().map(String::from),
+            };
+            pages.extend(page.filter(|p| !pages.contains(p)));
+        }
+        pages
+    }
+
+    /// Abre `live_pages` en una ventana nueva de Helium.
+    fn open_live_pages(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let pages = self.live_pages(cx);
+        if pages.is_empty() {
+            return;
+        }
+        let mut open = std::process::Command::new("/usr/bin/open");
+        // `-n`: con Helium ya abierto, `open` ignoraría los argumentos; Helium los pasa a su instancia.
+        open.args(["-n", "-a", "Helium", "--args", "--new-window"]).args(pages);
+        let opened = cx.background_spawn(async move { open.output() });
+        cx.spawn_in(window, async move |this, cx| {
+            let error = match opened.await {
+                Ok(out) if out.status.success() => return,
+                Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            this.update_in(cx, |_, window, cx| {
+                window.push_notification(Notification::error(error).title("No se pudo abrir Helium"), cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Lo que conviene revisar antes de emitir: micrófono silenciado o sin
     /// señal, fuentes en negro o sin imagen y destinos activos sin clave.
     pub fn preflight(&self) -> Vec<String> {
@@ -3263,8 +3301,16 @@ impl Dock {
 
     fn destinations_panel(&self, m: &MainView, cx: &App) -> Div {
         let main = &self.main;
-        let actions = tool("dest-config", IconName::Settings2, "Configurar destinos")
-            .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx)));
+        let actions = h_flex()
+            .child(
+                tool("dest-pages", lucide("globe"), "Abrir las páginas de los destinos activos")
+                    .disabled(m.live_pages(cx).is_empty())
+                    .on_click(on(main, |m, _: &ClickEvent, window, cx| m.open_live_pages(window, cx))),
+            )
+            .child(
+                tool("dest-config", IconName::Settings2, "Configurar destinos")
+                    .on_click(on(main, |m, _: &ClickEvent, window, cx| settings::open(m, window, cx))),
+            );
         let rows: Vec<_> =
             m.config.destinations.iter().enumerate().map(|(ix, d)| self.destination_row(ix, d, m, cx)).collect();
         panel("Destinos", actions, v_flex().size_full().p_1().overflow_y_scrollbar().children(rows), cx)
