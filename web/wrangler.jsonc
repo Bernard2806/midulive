@@ -1,0 +1,16 @@
+// La web de midu.live: un Worker sólo con estáticos. Se publica con
+// `npx wrangler deploy` desde esta carpeta.
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "midu-live",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": ".",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  },
+  "routes": [
+    { "pattern": "midu.live", "custom_domain": true },
+    { "pattern": "www.midu.live", "custom_domain": true }
+  ]
+}

@@ -1,0 +1,11 @@
+# Fuentes e imágenes no cambian de nombre al cambiar: caché de un día.
+# HTML, CSS y JS se revalidan en cada visita para que un despliegue se vea al momento.
+/fonts/*
+  Cache-Control: public, max-age=86400
+
+/img/*
+  Cache-Control: public, max-age=86400
+
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
