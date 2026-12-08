@@ -1,5 +1,6 @@
 //! Interfaz GPUI: arranque de la app, tema, recursos y utilidades compartidas.
 
+mod about;
 mod clipboard;
 mod dialogs;
 mod gpu;
@@ -18,6 +19,7 @@ mod mouse_tests;
 mod ui_tests;
 
 use crate::config::{Config, Platform};
+use crate::i18n::tr;
 use gpui_kit::component::{Icon, Sizable as _, Theme, ThemeMode, TitleBar};
 use gpui_kit::*;
 use std::borrow::Cow;
@@ -25,14 +27,14 @@ use std::borrow::Cow;
 actions!(
     midulive,
     [
-        Quit, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
+        Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
-        ToggleChatPanel
+        ToggleChatPanel, ChatZoomIn, ChatZoomOut
     ]
 );
 
 /// Iconos propios (SVG estilo Lucide) que complementan el set incluido en gpui-kit.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppIcon {
     Monitor,
     Window,
@@ -54,6 +56,7 @@ pub enum AppIcon {
     RotateCcw,
     Film,
     MessageSquare,
+    MessagesSquare,
     Send,
     LogIn,
     Wrench,
@@ -61,6 +64,12 @@ pub enum AppIcon {
     MonitorUp,
     Blend,
     Smartphone,
+    Megaphone,
+    Gift,
+    Users,
+    Flame,
+    Sparkles,
+    Star,
 }
 
 impl AppIcon {
@@ -86,6 +95,7 @@ impl AppIcon {
             AppIcon::RotateCcw => "midulive/rotate-ccw.svg",
             AppIcon::Film => "midulive/film.svg",
             AppIcon::MessageSquare => "midulive/message-square.svg",
+            AppIcon::MessagesSquare => "midulive/messages-square.svg",
             AppIcon::Send => "midulive/send.svg",
             AppIcon::LogIn => "midulive/log-in.svg",
             AppIcon::Wrench => "midulive/wrench.svg",
@@ -93,6 +103,12 @@ impl AppIcon {
             AppIcon::MonitorUp => "midulive/monitor-up.svg",
             AppIcon::Blend => "midulive/blend.svg",
             AppIcon::Smartphone => "midulive/smartphone.svg",
+            AppIcon::Megaphone => "midulive/megaphone.svg",
+            AppIcon::Gift => "midulive/gift.svg",
+            AppIcon::Users => "midulive/users.svg",
+            AppIcon::Flame => "midulive/flame.svg",
+            AppIcon::Sparkles => "midulive/sparkles.svg",
+            AppIcon::Star => "midulive/star.svg",
         }
     }
 
@@ -111,7 +127,8 @@ macro_rules! embedded_icons {
 const ICONS: &[(&str, &[u8])] = embedded_icons![
     "monitor", "window", "camera", "image", "type", "lock", "unlock", "volume", "volume-off", "mic-off",
     "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
-    "film", "message-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
+    "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
+    "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch",
 ];
 
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que
@@ -124,6 +141,15 @@ const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
     ("midulive/platforms/tiktok.svg", include_bytes!("../../resources/platforms/tiktok.svg")),
     ("midulive/platforms/x.svg", include_bytes!("../../resources/platforms/x.svg")),
 ];
+
+/// Morado de Twitch.
+pub const TWITCH_PURPLE: u32 = 0x9146FF;
+
+/// Logo de Twitch de un solo color (el del texto), como los demás iconos: el
+/// contorno con los ojos (el logo a color, como máscara, sale macizo).
+pub fn twitch_glyph() -> Icon {
+    Icon::default().path("midulive/twitch.svg")
+}
 
 /// Logo de la plataforma a 18 px. RTMP personalizado usa un icono genérico.
 pub fn platform_logo(platform: Platform, muted: Hsla) -> AnyElement {
@@ -240,61 +266,79 @@ fn apply_theme(cx: &mut App) {
     });
 }
 
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-s", ToggleStream, None),
+        KeyBinding::new("cmd-shift-r", ToggleRecord, None),
+        KeyBinding::new("cmd-1", Scene1, None),
+        KeyBinding::new("cmd-2", Scene2, None),
+        KeyBinding::new("cmd-3", Scene3, None),
+        KeyBinding::new("cmd-4", Scene4, None),
+        KeyBinding::new("cmd-5", Scene5, None),
+        KeyBinding::new("cmd-6", Scene6, None),
+        KeyBinding::new("cmd-7", Scene7, None),
+        KeyBinding::new("cmd-8", Scene8, None),
+        KeyBinding::new("cmd-9", Scene9, None),
+        // En teclados donde «+» va con mayúsculas, ⌘= también agranda.
+        KeyBinding::new("cmd-+", ChatZoomIn, None),
+        KeyBinding::new("cmd-=", ChatZoomIn, None),
+        KeyBinding::new("cmd--", ChatZoomOut, None),
+        KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
+        KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
+        KeyBinding::new("left", NudgeLeft, Some("Midulive")),
+        KeyBinding::new("right", NudgeRight, Some("Midulive")),
+        KeyBinding::new("up", NudgeUp, Some("Midulive")),
+        KeyBinding::new("down", NudgeDown, Some("Midulive")),
+        // En el contexto de la ventana principal: dentro de un campo de texto
+        // ganan los atajos propios del campo (deshacer texto, copiar texto).
+        KeyBinding::new("cmd-z", Undo, Some("Midulive")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("Midulive")),
+        KeyBinding::new("cmd-y", Redo, Some("Midulive")),
+        KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
+        KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
+    ]);
+}
+
+/// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
+pub fn set_menus(cx: &mut App) {
+    cx.set_menus([
+        Menu::new("Midulive").items([
+            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
+            MenuItem::separator(),
+            MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+        ]),
+        Menu::new(tr("Edición", "Edit")).items([
+            MenuItem::action(tr("Deshacer", "Undo"), Undo),
+            MenuItem::action(tr("Rehacer", "Redo"), Redo),
+            MenuItem::separator(),
+            MenuItem::action(tr("Copiar escena o fuente", "Copy Scene or Source"), CopyItem),
+            MenuItem::action(tr("Pegar", "Paste"), PasteItem),
+        ]),
+        Menu::new(tr("Emisión", "Stream")).items([
+            MenuItem::action(tr("Iniciar / detener transmisión", "Start / Stop Streaming"), ToggleStream),
+            MenuItem::action(tr("Iniciar / detener grabación", "Start / Stop Recording"), ToggleRecord),
+            MenuItem::separator(),
+            MenuItem::action(tr("Mostrar / ocultar panel de chat", "Show / Hide Chat Panel"), ToggleChatPanel),
+        ]),
+    ]);
+}
+
 pub fn run() {
     gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::LastWindowClosed).run(
         |cx: &mut App| {
             gpui_kit::init(cx);
             apply_theme(cx);
-            cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-,", OpenSettings, None),
-                KeyBinding::new("cmd-shift-s", ToggleStream, None),
-                KeyBinding::new("cmd-shift-r", ToggleRecord, None),
-                KeyBinding::new("cmd-1", Scene1, None),
-                KeyBinding::new("cmd-2", Scene2, None),
-                KeyBinding::new("cmd-3", Scene3, None),
-                KeyBinding::new("cmd-4", Scene4, None),
-                KeyBinding::new("cmd-5", Scene5, None),
-                KeyBinding::new("cmd-6", Scene6, None),
-                KeyBinding::new("cmd-7", Scene7, None),
-                KeyBinding::new("cmd-8", Scene8, None),
-                KeyBinding::new("cmd-9", Scene9, None),
-                KeyBinding::new("backspace", DeleteSelected, Some("Midulive")),
-                KeyBinding::new("delete", DeleteSelected, Some("Midulive")),
-                KeyBinding::new("left", NudgeLeft, Some("Midulive")),
-                KeyBinding::new("right", NudgeRight, Some("Midulive")),
-                KeyBinding::new("up", NudgeUp, Some("Midulive")),
-                KeyBinding::new("down", NudgeDown, Some("Midulive")),
-                // En el contexto de la ventana principal: dentro de un campo de texto
-                // ganan los atajos propios del campo (deshacer texto, copiar texto).
-                KeyBinding::new("cmd-z", Undo, Some("Midulive")),
-                KeyBinding::new("cmd-shift-z", Redo, Some("Midulive")),
-                KeyBinding::new("cmd-y", Redo, Some("Midulive")),
-                KeyBinding::new("cmd-c", CopyItem, Some("Midulive")),
-                KeyBinding::new("cmd-v", PasteItem, Some("Midulive")),
-            ]);
-            cx.set_menus([
-                Menu::new("Midulive").items([
-                    MenuItem::action("Ajustes…", OpenSettings),
-                    MenuItem::separator(),
-                    MenuItem::action("Salir de Midulive", Quit),
-                ]),
-                Menu::new("Edición").items([
-                    MenuItem::action("Deshacer", Undo),
-                    MenuItem::action("Rehacer", Redo),
-                    MenuItem::separator(),
-                    MenuItem::action("Copiar escena o fuente", CopyItem),
-                    MenuItem::action("Pegar", PasteItem),
-                ]),
-                Menu::new("Emisión").items([
-                    MenuItem::action("Iniciar / detener transmisión", ToggleStream),
-                    MenuItem::action("Iniciar / detener grabación", ToggleRecord),
-                    MenuItem::separator(),
-                    MenuItem::action("Mostrar / ocultar panel de chat", ToggleChatPanel),
-                ]),
-            ]);
-
+            bind_keys(cx);
+            // El idioma del sistema antes de cargar: una configuración nueva crea
+            // su escena por defecto con el nombre en ese idioma.
+            crate::i18n::apply(crate::i18n::Language::System);
             let config = Config::load();
+            crate::i18n::apply(config.ui.language);
+            set_menus(cx);
             let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
             let opened = gpui_kit::open_window(
                 WindowOptions {
@@ -312,7 +356,7 @@ pub fn run() {
                 |window, cx| cx.new(|cx| main_view::Shell::new(config, window, cx)),
             );
             if let Err(error) = opened {
-                eprintln!("No se pudo abrir la ventana: {error:#}");
+                eprintln!("{}", trf!("No se pudo abrir la ventana: {error:#}", "Could not open the window: {error:#}"));
                 cx.quit();
                 return;
             }

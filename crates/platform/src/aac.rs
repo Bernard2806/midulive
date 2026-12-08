@@ -73,8 +73,16 @@ unsafe extern "C-unwind" fn input_proc(
 
 impl AacEncoder {
     /// `frames_per_packet` es el tamaño de bloque de `encode` (1024 en AAC-LC).
-    pub fn new(sample_rate: u32, channels: u32, frames_per_packet: u32, bitrate_bps: u32) -> Result<Self, i32> {
+    /// Si `output_rate` no es `sample_rate`, AudioToolbox convierte la frecuencia.
+    pub fn new(
+        sample_rate: u32,
+        output_rate: u32,
+        channels: u32,
+        frames_per_packet: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, i32> {
         if !(8_000..=384_000).contains(&sample_rate)
+            || !(8_000..=96_000).contains(&output_rate)
             || !(1..=8).contains(&channels)
             || !(1..=4096).contains(&frames_per_packet)
         {
@@ -93,7 +101,7 @@ impl AacEncoder {
             mReserved: 0,
         };
         let mut output = AudioStreamBasicDescription {
-            mSampleRate: sample_rate as f64,
+            mSampleRate: output_rate as f64,
             mFormatID: kAudioFormatMPEG4AAC,
             mFormatFlags: 2, // kMPEG4Object_AAC_LC
             mBytesPerPacket: 0,

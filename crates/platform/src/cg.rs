@@ -1,9 +1,12 @@
 //! CoreGraphics: espacios de color, contextos de mapa de bits, trazados y pantallas.
 
+use objc2_app_kit::NSBitmapImageRep;
 use objc2_core_foundation::{CFRetained, CFString, CGRect};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGPath, kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceSRGB,
+    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColorSpace, CGContext, CGImage, CGPath,
+    kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceSRGB,
 };
+use objc2_foundation::NSData;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::LazyLock;
@@ -48,6 +51,56 @@ pub fn bitmap_context(
     unsafe {
         CGBitmapContextCreate(std::ptr::null_mut(), width, height, bits_per_component, 0, Some(color_space), bitmap_info)
     }
+}
+
+/// Imagen BGRA premultiplicada en sRGB, en memoria normal.
+pub struct Bitmap {
+    width: usize,
+    height: usize,
+    data: Vec<u8>,
+}
+
+impl Bitmap {
+    /// La imagen que dibuje `paint`, sobre fondo transparente.
+    pub fn draw(width: usize, height: usize, paint: impl FnOnce(&CGContext)) -> Option<Self> {
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return None;
+        }
+        // kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little = BGRA premultiplicado.
+        let ctx = bitmap_context(width, height, 8, &*srgb()?, 2 | (2 << 12))?;
+        paint(&ctx);
+        CGContext::flush(Some(&ctx));
+        let (base, stride) = (CGBitmapContextGetData(Some(&ctx)).cast::<u8>(), CGBitmapContextGetBytesPerRow(Some(&ctx)));
+        let row = width * 4;
+        if base.is_null() || stride < row {
+            return None;
+        }
+        let mut data = Vec::with_capacity(row * height);
+        for y in 0..height {
+            // SAFETY: CoreGraphics reserva `stride` × alto bytes para el contexto, que
+            // sigue vivo y en el que ya no dibuja nadie.
+            data.extend_from_slice(unsafe { std::slice::from_raw_parts(base.add(y * stride), row) });
+        }
+        Some(Self { width, height, data })
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Los píxeles de la fila `y`, contando desde arriba.
+    pub fn row(&self, y: usize) -> Option<&[u8]> {
+        self.data.chunks_exact(self.width * 4).nth(y)
+    }
+}
+
+/// Imagen a partir de los bytes de un archivo (PNG, JPEG, WebP, GIF…).
+pub fn decode_image(bytes: &[u8]) -> Option<CFRetained<CGImage>> {
+    objc2::rc::autoreleasepool(|_| NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(bytes))?.CGImage().map(Into::into))
 }
 
 /// Rectángulo con las esquinas redondeadas (el radio se limita a media caja).

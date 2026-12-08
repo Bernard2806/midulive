@@ -3,6 +3,7 @@
 //! está haciendo de verdad en la GPU o, sin avisar, en la CPU.
 
 use crate::config::EncoderKind;
+use crate::i18n::tr;
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
@@ -145,21 +146,38 @@ pub fn diagnose(
     if gpu.renderer == Renderer::Failed {
         out.push(Finding {
             level: Level::Bad,
-            title: "La composición no tiene GPU".into(),
-            why: "No se pudo crear el dispositivo Metal del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.".into(),
-            fix: "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).".into(),
+            title: tr("La composición no tiene GPU", "Compositing has no GPU").into(),
+            why: tr(
+                "No se pudo crear el dispositivo Metal del compositor: la escena no se compone y el preview, la emisión y la grabación se quedan sin imagen.",
+                "Could not create the compositor's Metal device: the scene is not composited and the preview, stream and recording get no picture.",
+            )
+            .into(),
+            fix: tr(
+                "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
+                "Restart Midulive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
+            )
+            .into(),
             action: None,
         });
     }
     for e in encoders.iter().filter(|e| e.kind != EncoderKind::H264Software && e.hardware == Some(false)) {
         out.push(Finding {
             level: Level::Bad,
-            title: format!("El codificador del lienzo {} va por CPU", e.canvas.label().to_lowercase()),
-            why: format!(
+            title: trf!(
+                "El codificador del lienzo {} va por CPU",
+                "The {} canvas encoder is running on the CPU",
+                e.canvas.label().to_lowercase()
+            ),
+            why: trf!(
                 "Se pidió {} pero VideoToolbox informa de que no usa el codificador del chip: la CPU hace el trabajo.",
+                "{} was requested but VideoToolbox reports it is not using the chip's encoder: the CPU is doing the work.",
                 e.kind.label()
             ),
-            fix: "Detén y vuelve a iniciar la emisión. Si se repite, cierra otras apps que codifiquen vídeo (videollamadas, otra app de streaming o grabación): el chip admite pocas sesiones a la vez.".into(),
+            fix: tr(
+                "Detén y vuelve a iniciar la emisión. Si se repite, cierra otras apps que codifiquen vídeo (videollamadas, otra app de streaming o grabación): el chip admite pocas sesiones a la vez.",
+                "Stop and restart the stream. If it happens again, close other apps that encode video (video calls, another streaming or recording app): the chip only supports a few sessions at once.",
+            )
+            .into(),
             action: None,
         });
     }
@@ -167,15 +185,20 @@ pub fn diagnose(
     if software_live || (encoders.is_empty() && configured == EncoderKind::H264Software) {
         out.push(Finding {
             level: Level::Warn,
-            title: "Codificación por software".into(),
-            why: format!(
+            title: tr("Codificación por software", "Software encoding").into(),
+            why: trf!(
                 "{} codifica en la CPU: más carga y más calor que el codificador por hardware, que deja la CPU libre.",
+                "{} encodes on the CPU: more load and more heat than the hardware encoder, which leaves the CPU free.",
                 EncoderKind::H264Software.label()
             ),
             fix: if software_live {
-                "Cambia a H.264 por hardware; se aplicará en la próxima emisión.".into()
+                tr(
+                    "Cambia a H.264 por hardware; se aplicará en la próxima emisión.",
+                    "Switch to hardware H.264; it will apply on the next stream.",
+                )
+                .into()
             } else {
-                "Cambia a H.264 por hardware antes de emitir.".into()
+                tr("Cambia a H.264 por hardware antes de emitir.", "Switch to hardware H.264 before going live.").into()
             },
             action: (configured == EncoderKind::H264Software).then_some(Fix::UseHardwareEncoder),
         });
@@ -184,37 +207,65 @@ pub fn diagnose(
         let critical = gpu.thermal == Thermal::Critical;
         out.push(Finding {
             level: if critical { Level::Bad } else { Level::Warn },
-            title: "El Mac se está calentando".into(),
-            why: format!(
-                "Estado térmico {}: macOS baja la frecuencia de la GPU y la CPU para enfriarse y pueden perderse frames.",
-                if critical { "crítico" } else { "alto" }
-            ),
-            fix: "Deja espacio para la ventilación, cierra apps pesadas o baja los fps o la resolución.".into(),
+            title: tr("El Mac se está calentando", "The Mac is heating up").into(),
+            why: if critical {
+                tr(
+                    "Estado térmico crítico: macOS baja la frecuencia de la GPU y la CPU para enfriarse y pueden perderse frames.",
+                    "Critical thermal state: macOS lowers the GPU and CPU clock speeds to cool down and frames may be dropped.",
+                )
+            } else {
+                tr(
+                    "Estado térmico alto: macOS baja la frecuencia de la GPU y la CPU para enfriarse y pueden perderse frames.",
+                    "High thermal state: macOS lowers the GPU and CPU clock speeds to cool down and frames may be dropped.",
+                )
+            }
+            .into(),
+            fix: tr(
+                "Deja espacio para la ventilación, cierra apps pesadas o baja los fps o la resolución.",
+                "Leave room for ventilation, close heavy apps or lower the fps or resolution.",
+            )
+            .into(),
             action: Some(Fix::OpenVideoSettings),
         });
     }
     if gpu.low_power_mode {
         out.push(Finding {
             level: Level::Warn,
-            title: "Modo de bajo consumo activado".into(),
-            why: "macOS limita el rendimiento de la GPU y la CPU para ahorrar batería.".into(),
-            fix: "Desactívalo en Ajustes del Sistema → Batería (o conecta el cargador si sólo se activa con batería).".into(),
+            title: tr("Modo de bajo consumo activado", "Low Power Mode is on").into(),
+            why: tr(
+                "macOS limita el rendimiento de la GPU y la CPU para ahorrar batería.",
+                "macOS limits GPU and CPU performance to save battery.",
+            )
+            .into(),
+            fix: tr(
+                "Desactívalo en Ajustes del Sistema → Batería (o conecta el cargador si sólo se activa con batería).",
+                "Turn it off in System Settings → Battery (or plug in the charger if it only turns on while on battery).",
+            )
+            .into(),
             action: Some(Fix::OpenBatterySettings),
         });
     }
     if let Some(avg) = gpu.utilization_avg.filter(|u| *u >= BUSY_PERCENT) {
         let lagged = if frames_lagged > 0 {
-            format!(" Ya se han perdido {frames_lagged} frames por retraso de renderizado.")
+            trf!(
+                " Ya se han perdido {frames_lagged} frames por retraso de renderizado.",
+                " {frames_lagged} frames have already been dropped due to rendering lag."
+            )
         } else {
             String::new()
         };
         out.push(Finding {
             level: Level::Warn,
-            title: format!("GPU casi al límite ({avg:.0} %)"),
-            why: format!(
-                "La GPU de todo el sistema está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}"
+            title: trf!("GPU casi al límite ({avg:.0} %)", "GPU almost maxed out ({avg:.0}%)"),
+            why: trf!(
+                "La GPU de todo el sistema está ocupada: la composición puede no llegar a tiempo a cada frame.{lagged}",
+                "The system-wide GPU is busy: compositing may not make it in time for every frame.{lagged}"
             ),
-            fix: "Cierra apps que usen la GPU (juegos, vídeo en el navegador), quita fuentes de navegador o vídeo que no se vean, o baja los fps o la resolución.".into(),
+            fix: tr(
+                "Cierra apps que usen la GPU (juegos, vídeo en el navegador), quita fuentes de navegador o vídeo que no se vean, o baja los fps o la resolución.",
+                "Close apps that use the GPU (games, video in the browser), remove browser or video sources that are not visible, or lower the fps or resolution.",
+            )
+            .into(),
             action: Some(Fix::OpenVideoSettings),
         });
     }

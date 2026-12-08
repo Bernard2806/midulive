@@ -1,5 +1,6 @@
 //! Tablas MP4 en su representación final, con un bloque en RAM por tabla.
 //! Los bloques completos se vuelcan a un archivo anónimo que se libera al cerrar.
+use crate::i18n::tr;
 use std::fs::File;
 use std::io::{self, Seek, Write};
 
@@ -100,7 +101,10 @@ impl<'a> Boxes<'a> {
     pub fn write_to(&self, out: &mut impl Write) -> io::Result<()> {
         // El escritor usa cabeceras de caja de 32 bits, incluso para moov.
         if self.len() > u64::from(u32::MAX) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Índice MP4 demasiado grande"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                tr("Índice MP4 demasiado grande", "MP4 index too large"),
+            ));
         }
         let mut start = 0;
         for &(end, table) in &self.tables {

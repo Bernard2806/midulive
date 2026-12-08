@@ -2,9 +2,11 @@
 //! conexión que lee y escribe; se reconecta solo con espera creciente.
 
 use super::api::Client;
+use crate::i18n::tr;
 use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
+use std::ops::Range;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -34,6 +36,20 @@ pub enum ChatStatus {
     Disconnected(String),
 }
 
+/// De qué avisa Twitch en el chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    Announcement,
+    /// `renewal`: la renueva (resub).
+    Subscription { renewal: bool },
+    /// `bundled`: una de las suscripciones de un regalo múltiple, que ya avisa
+    /// por su cuenta con el total.
+    Gift { bundled: bool },
+    Raid,
+    Streak,
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatMessage {
     pub id: String,
@@ -45,13 +61,17 @@ pub struct ChatMessage {
     pub action: bool,
     /// Insignias en orden: (set_id, versión), p. ej. ("subscriber", "12").
     pub badges: Vec<(String, String)>,
+    /// Emotes en orden: qué parte de `text` ocupan (en bytes) y su id.
+    pub emotes: Vec<(Range<usize>, String)>,
+    /// Suscripción, raid, anuncio… (el texto puede estar vacío).
+    pub notice: Option<(NoticeKind, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatEvent {
     Status(ChatStatus),
     Message(ChatMessage),
-    /// Avisos del canal o del sistema (suscripciones, raids, «modo lento»…).
+    /// Avisos del sistema («modo lento»…).
     Notice(String),
     /// CLEARCHAT: mensajes de un usuario borrados (baneo o timeout); `None` = todo el chat.
     Clear(Option<String>),
@@ -157,7 +177,7 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
         });
     if let Err(e) = spawned {
         log::error!("Chat de Twitch: no se pudo crear su hilo: {e}");
-        let _ = report.try_send(ChatEvent::Status(ChatStatus::Disconnected(format!("sin hilo para el chat: {e}"))));
+        let _ = report.try_send(ChatEvent::Status(ChatStatus::Disconnected(trf!("sin hilo para el chat: {e}", "could not start the chat thread: {e}"))));
     }
     handle
 }
@@ -198,7 +218,7 @@ fn session(
             sent = true;
         }
         match ping_sent {
-            Some(at) if at.elapsed() >= PONG_WAIT => bail!("El chat dejó de responder"),
+            Some(at) if at.elapsed() >= PONG_WAIT => bail!("{}", tr("El chat dejó de responder", "The chat stopped responding")),
             Some(_) => {}
             None if last_data.elapsed() >= PING_AFTER || (sent && last_data.elapsed() >= PING_AFTER_SEND) => {
                 stream.write_all(b"PING :midulive\r\n")?;
@@ -212,7 +232,7 @@ fn session(
             let buffered = stream
                 .conn
                 .process_new_packets()
-                .map_err(|e| anyhow!(e).context("Conexión del chat perdida"))?
+                .map_err(|e| anyhow!(e).context(tr("Conexión del chat perdida", "Chat connection lost")))?
                 .plaintext_bytes_to_read()
                 > 0;
             let left = match ping_sent {
@@ -225,7 +245,7 @@ fn session(
             }
         }
         match stream.read(&mut buf) {
-            Ok(0) => bail!("El servidor de chat cerró la conexión"),
+            Ok(0) => bail!("{}", tr("El servidor de chat cerró la conexión", "The chat server closed the connection")),
             Ok(n) => {
                 last_data = Instant::now();
                 ping_sent = None;
@@ -234,7 +254,7 @@ fn session(
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
                 continue;
             }
-            Err(e) => return Err(anyhow!(e).context("Conexión del chat perdida")),
+            Err(e) => return Err(anyhow!(e).context(tr("Conexión del chat perdida", "Chat connection lost"))),
         }
         let mut consumed = 0;
         let mut action_result = Ok(());
@@ -261,7 +281,12 @@ fn session(
                     if text.to_lowercase().contains("auth") {
                         action_result = client
                             .refresh(generation)
-                            .and_then(|()| Err(anyhow!("Autenticación del chat rechazada; se reintenta con un token nuevo")));
+                            .and_then(|()| {
+                                Err(anyhow!(tr(
+                                    "Autenticación del chat rechazada; se reintenta con un token nuevo",
+                                    "Chat authentication rejected; retrying with a new token",
+                                )))
+                            });
                         break;
                     }
                     let _ = events.send_blocking(ChatEvent::Notice(text));
@@ -281,7 +306,7 @@ fn session(
             return Ok(());
         }
         if pending.len() > 64 * 1024 {
-            bail!("Línea IRC demasiado larga");
+            bail!("{}", tr("Línea IRC demasiado larga", "IRC line too long"));
         }
     }
 }
@@ -389,6 +414,78 @@ fn badges(tag: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `25:0-4,12-16/1902:6-10`: posiciones en caracteres, con el final incluido.
+fn emotes(tag: Option<&str>, text: &str) -> Vec<(Range<usize>, String)> {
+    let Some(tag) = tag else { return Vec::new() };
+    let mut offsets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    offsets.push(text.len());
+    let mut found: Vec<_> = tag
+        .split('/')
+        .filter_map(|emote| emote.split_once(':'))
+        .flat_map(|(id, places)| places.split(',').map(move |place| (id, place)))
+        .filter_map(|(id, place)| {
+            let (first, last) = place.split_once('-')?;
+            let (first, last) = (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?);
+            let range = *offsets.get(first)?..*offsets.get(last.checked_add(1)?)?;
+            (!range.is_empty()).then(|| (range, id.to_string()))
+        })
+        .collect();
+    found.sort_by_key(|(range, _)| range.start);
+    found
+}
+
+/// Qué cuenta un USERNOTICE, sin el nombre de su autor.
+fn notice(msg: &IrcMessage) -> (NoticeKind, String) {
+    let param = |name: &str| msg.tag(&format!("msg-param-{name}"));
+    let count = |name: &str| param(name).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    match msg.tag("msg-id").unwrap_or_default() {
+        "announcement" => (NoticeKind::Announcement, tr("Anuncio", "Announcement").into()),
+        id @ ("sub" | "resub") => {
+            let plan = match param("sub-plan") {
+                Some("Prime") => tr("Suscripción con Prime", "Prime subscription"),
+                Some("2000") => tr("Suscripción de nivel 2", "Tier 2 subscription"),
+                Some("3000") => tr("Suscripción de nivel 3", "Tier 3 subscription"),
+                _ => tr("Suscripción", "Subscription"),
+            };
+            let months = count("cumulative-months");
+            let text = if months > 1 { trf!("{plan} · {months} meses", "{plan} · {months} months") } else { plan.into() };
+            (NoticeKind::Subscription { renewal: id == "resub" }, text)
+        }
+        "subgift" => {
+            let to = param("recipient-display-name").or_else(|| param("recipient-user-name"));
+            let bundled = param("community-gift-id").is_some();
+            let text = match to {
+                Some(to) => trf!("Regala una suscripción a {to}", "Gifts a subscription to {to}"),
+                None => tr("Regala una suscripción", "Gifts a subscription").into(),
+            };
+            (NoticeKind::Gift { bundled }, text)
+        }
+        "submysterygift" => {
+            let text = match count("mass-gift-count") {
+                1 => tr("Regala 1 suscripción", "Gifts 1 subscription").into(),
+                n => trf!("Regala {n} suscripciones", "Gifts {n} subscriptions"),
+            };
+            (NoticeKind::Gift { bundled: false }, text)
+        }
+        "raid" => {
+            let text = match count("viewerCount") {
+                1 => tr("Raid con 1 espectador", "Raid with 1 viewer").into(),
+                n => trf!("Raid con {n} espectadores", "Raid with {n} viewers"),
+            };
+            (NoticeKind::Raid, text)
+        }
+        "viewermilestone" if param("category") == Some("watch-streak") => {
+            let text = match count("value") {
+                1 => tr("Racha de 1 directo", "1-stream watch streak").into(),
+                n => trf!("Racha de {n} directos", "{n}-stream watch streak"),
+            };
+            (NoticeKind::Streak, text)
+        }
+        // El resto, como lo cuenta Twitch (en inglés).
+        _ => (NoticeKind::Other, msg.tag("system-msg").unwrap_or(tr("Aviso", "Notice")).to_string()),
+    }
+}
+
 fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
     let display_name = |msg: &IrcMessage| {
         msg.tag("display-name").map(str::to_string).or_else(|| msg.nick.clone()).unwrap_or_default()
@@ -406,20 +503,27 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
                 login: msg.nick.clone().unwrap_or_default(),
                 display_name: display_name(msg),
                 color: parse_color(msg.tag("color")),
+                emotes: emotes(msg.tag("emotes"), &text),
                 text,
                 action,
                 badges: badges(msg.tag("badges")),
+                notice: None,
             }))
         }
         // Suscripciones, regalos, raids, anuncios…
         "USERNOTICE" => {
-            let system = msg.tag("system-msg").unwrap_or_default().to_string();
-            let text = match msg.trailing.as_deref() {
-                Some(user_text) if !system.is_empty() => format!("{system} — {user_text}"),
-                Some(user_text) => format!("{}: {user_text}", display_name(msg)),
-                None => system,
-            };
-            (!text.is_empty()).then_some(ChatEvent::Notice(text))
+            let text = msg.trailing.clone().unwrap_or_default();
+            Some(ChatEvent::Message(ChatMessage {
+                id: msg.tag("id").unwrap_or_default().to_string(),
+                login: msg.tag("login").unwrap_or_default().to_string(),
+                display_name: display_name(msg),
+                color: parse_color(msg.tag("color")),
+                emotes: emotes(msg.tag("emotes"), &text),
+                text,
+                action: false,
+                badges: badges(msg.tag("badges")),
+                notice: Some(notice(msg)),
+            }))
         }
         "NOTICE" => msg.trailing.clone().map(ChatEvent::Notice),
         "CLEARCHAT" => Some(ChatEvent::Clear(msg.trailing.clone())),
@@ -470,6 +574,16 @@ mod tests {
     }
 
     #[test]
+    fn locates_emotes_in_bytes() {
+        let text = "¡Qué Kappa! 🚀 Kappa LUL";
+        let found = emotes(Some("25:5-9,14-18/425618:20-22"), text);
+        let names: Vec<_> = found.iter().map(|(r, id)| (&text[r.clone()], id.as_str())).collect();
+        assert_eq!(names, [("Kappa", "25"), ("Kappa", "25"), ("LUL", "425618")]);
+        // Posiciones imposibles: se ignoran.
+        assert!(emotes(Some("25:90-95/1:5-2/2:x-y/3"), text).is_empty());
+    }
+
+    #[test]
     fn parses_privmsg_with_tags() {
         let line = "@badge-info=;badges=broadcaster/1,premium/1;color=#FF4500;display-name=Midu\\sDev;id=abc-1 \
                     :midudev!midudev@midudev.tmi.twitch.tv PRIVMSG #midudev :hola: qué tal";
@@ -508,9 +622,36 @@ mod tests {
 
     #[test]
     fn usernotice() {
-        let line = "@display-name=Fan;system-msg=Fan\\ssubscribed\\sat\\sTier\\s1. :tmi.twitch.tv USERNOTICE #midudev :gracias!";
-        let msg = parse(line).unwrap();
-        assert_eq!(to_event(&msg, "midudev"), Some(ChatEvent::Notice("Fan subscribed at Tier 1. — gracias!".into())));
+        let event = |tags: &str, text: &str| {
+            let line = format!("@display-name=Fan;login=fan;{tags} :tmi.twitch.tv USERNOTICE #midudev{text}");
+            let Some(ChatEvent::Message(m)) = to_event(&parse(&line).unwrap(), "midudev") else { panic!("{line}") };
+            assert_eq!((m.login.as_str(), m.display_name.as_str()), ("fan", "Fan"));
+            let (kind, notice) = m.notice.unwrap();
+            (kind, notice, m.text)
+        };
+        let expect = |kind, notice: &str, text: &str| (kind, notice.to_string(), text.to_string());
+        assert_eq!(
+            event("msg-id=resub;msg-param-cumulative-months=5;msg-param-sub-plan=Prime;system-msg=Fan\\ssubscribed", " :gracias!"),
+            expect(NoticeKind::Subscription { renewal: true }, "Suscripción con Prime · 5 meses", "gracias!")
+        );
+        assert_eq!(
+            event("msg-id=sub;msg-param-cumulative-months=1;msg-param-sub-plan=1000", ""),
+            expect(NoticeKind::Subscription { renewal: false }, "Suscripción", "")
+        );
+        assert_eq!(event("msg-id=announcement", " :mira midu.dev"), expect(NoticeKind::Announcement, "Anuncio", "mira midu.dev"));
+        assert_eq!(event("msg-id=raid;msg-param-viewerCount=120", ""), expect(NoticeKind::Raid, "Raid con 120 espectadores", ""));
+        let gift = NoticeKind::Gift { bundled: false };
+        assert_eq!(
+            event("msg-id=submysterygift;msg-param-mass-gift-count=1;msg-param-community-gift-id=42", ""),
+            expect(gift, "Regala 1 suscripción", "")
+        );
+        assert_eq!(event("msg-id=subgift;msg-param-recipient-display-name=Ana", ""), expect(gift, "Regala una suscripción a Ana", ""));
+        // Las de un regalo múltiple llevan su id: el total ya ha avisado.
+        assert_eq!(
+            event("msg-id=subgift;msg-param-recipient-display-name=Ana;msg-param-community-gift-id=42", ""),
+            expect(NoticeKind::Gift { bundled: true }, "Regala una suscripción a Ana", "")
+        );
+        assert_eq!(event("msg-id=otro;system-msg=Algo\\snuevo", ""), expect(NoticeKind::Other, "Algo nuevo", ""));
     }
 
     #[test]

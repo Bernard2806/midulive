@@ -3,10 +3,11 @@
 //! Cada destino tiene su hilo y su cola acotada; un destino lento o caído
 //! descarta frames por su cuenta sin afectar al resto.
 
-use super::flv::{MediaPacket, PacketKind};
+use super::flv::{self, MediaPacket, PacketKind};
 use super::rtmp::RtmpClient;
 use super::video_encoder::{KeyframeNeed, KeyframeRequester};
 use crate::config::Destination;
+use crate::i18n::tr;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, unbounded};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
@@ -140,6 +141,8 @@ struct Output {
     stop: Arc<AtomicBool>,
     /// Paquetes de vídeo que admite la cola (el audio no tiene límite: ver `push`).
     capacity: usize,
+    /// Audio que recibe (ver `flv::audio_track`).
+    audio_track: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -250,6 +253,7 @@ impl Broadcaster {
             hevc: self.options.hevc,
             auto_reconnect: self.options.auto_reconnect,
             max_attempts: self.options.max_reconnect_attempts,
+            audio_rate: dest.platform.audio_rate(),
             capacity,
             rx: rx.clone(),
             status: status.clone(),
@@ -270,10 +274,10 @@ impl Broadcaster {
             // Sin hilos libres (el sistema al límite): el destino figura como fallido.
             Err(e) => {
                 log::error!("[{}] no se pudo crear su hilo de envío: {e}", dest.name);
-                status.set(DestState::Failed(format!("No se pudo iniciar el envío: {e}")));
+                status.set(DestState::Failed(trf!("No se pudo iniciar el envío: {e}", "Could not start sending: {e}")));
             }
         }
-        self.outputs.push(Output { tx, rx, status, stop, capacity });
+        self.outputs.push(Output { tx, rx, status, stop, capacity, audio_track: flv::audio_track(dest.platform.audio_rate()) });
     }
 
     /// Deja de enviar a un destino (el cierre de red sigue en segundo plano).
@@ -344,7 +348,11 @@ impl Broadcaster {
             self.headers.lock().update(pkt);
         }
         let is_video_frame = pkt.kind == PacketKind::Video && !pkt.header;
+        let is_audio_frame = pkt.kind == PacketKind::Audio && !pkt.header;
         for out in &self.outputs {
+            if is_audio_frame && pkt.track != out.audio_track {
+                continue;
+            }
             let mut delivery = out.status.delivery.lock();
             if delivery.state != DestState::Live {
                 continue;
@@ -359,7 +367,7 @@ impl Broadcaster {
                 }
                 continue;
             }
-            // El límite es sólo para el vídeo, como en OBS: en un atasco se
+            // El límite es sólo para el vídeo: en un atasco se
             // congela la imagen, pero el audio sigue entrando y llega entero
             // cuando la red se recupera (un corte de sonido se nota más). Está
             // acotado: un envío atascado se corta a los 15 s y, al reconectar,
@@ -446,6 +454,7 @@ struct Worker {
     hevc: bool,
     auto_reconnect: bool,
     max_attempts: Option<u32>,
+    audio_rate: u32,
     capacity: usize,
     rx: Receiver<Msg>,
     status: Arc<DestStatus>,
@@ -613,7 +622,7 @@ impl Worker {
         };
         let all = headers.metadata.iter().chain(&headers.video).chain(&headers.audio);
         for pkt in all {
-            client.queue_media(pkt);
+            client.queue_media(&flv::header_at_rate(pkt.clone(), self.audio_rate));
         }
         if let Err(e) = client.flush_pending() {
             return Exit::Error(friendly_io_error(&e));
@@ -641,7 +650,7 @@ impl Worker {
                     let mut video_bytes = 0u64;
                     for msg in std::iter::once(first).chain(self.rx.try_iter()).take(16) {
                         let mut pkt = match msg {
-                            Msg::Packet(pkt) => pkt,
+                            Msg::Packet(pkt) => flv::header_at_rate(pkt, self.audio_rate),
                             Msg::Resync(cutoff_ms) => {
                                 clock.resync(cutoff_ms);
                                 continue;
@@ -712,8 +721,12 @@ fn retry_delay(attempt: u32) -> Duration {
 fn friendly_io_error(e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
     match e.kind() {
-        WouldBlock | TimedOut => "Tiempo de espera agotado al enviar (red saturada)".into(),
-        BrokenPipe | ConnectionReset | ConnectionAborted => "El servidor cerró la conexión".into(),
+        WouldBlock | TimedOut => {
+            tr("Tiempo de espera agotado al enviar (red saturada)", "Timed out while sending (network congested)").into()
+        }
+        BrokenPipe | ConnectionReset | ConnectionAborted => {
+            tr("El servidor cerró la conexión", "The server closed the connection").into()
+        }
         _ => e.to_string(),
     }
 }
@@ -750,6 +763,44 @@ mod tests {
         workers.wait();
         let times: Vec<_> = received.iter().filter(|m| m.type_id == 9).map(|m| m.timestamp).collect();
         assert_eq!(times, (0..32).map(|frame| frame * 17).collect::<Vec<_>>());
+    }
+
+    /// Instagram recibe el audio a 44,1 kHz, con sus cabeceras; los demás, a 48.
+    #[test]
+    fn each_destination_gets_audio_at_its_rate() {
+        for (platform, rate, asc, frame) in
+            [(Platform::Custom, 48_000., [0x11, 0x90], 48), (Platform::Instagram, 44_100., [0x12, 0x10], 44)]
+        {
+            let (port, received) = crate::engine::core::fake_server();
+            let mut dest = Destination::new(platform);
+            dest.server = format!("rtmp://127.0.0.1:{port}/live");
+            dest.key = "local".into();
+            let (ready, live) = bounded(1);
+            let timeout = Duration::from_secs(3);
+            let workers = OutputWorkers::default();
+            let info = flv::StreamInfo { width: 1080, height: 1920, fps: 30, video_kbps: 6000, audio_kbps: 160, hevc: false };
+            let mut headers = Headers::default();
+            headers.update(&flv::metadata_packet(&info));
+            let broadcaster = Broadcaster::start(
+                workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
+                headers, Arc::new(move |_, _| { ready.try_send(()).ok(); }),
+            );
+            live.recv_timeout(timeout).unwrap();
+            // La cabecera AAC llega con la emisión ya en marcha.
+            broadcaster.push(&flv::audio_sequence_header());
+            broadcaster.push(&flv::video_frame(&[1], true, 0, 0, false));
+            broadcaster.push(&flv::audio_frame_track(&[48], 10, flv::audio_track(48_000)));
+            broadcaster.push(&flv::audio_frame_track(&[44], 10, flv::audio_track(44_100)));
+            broadcaster.stop();
+            workers.wait();
+            let messages: Vec<_> = received.iter().collect();
+            let audio: Vec<_> = messages.iter().filter(|m| m.type_id == 8).map(|m| m.payload.to_vec()).collect();
+            assert_eq!(audio, [vec![0xAF, 0, asc[0], asc[1]], vec![0xAF, 1, frame]], "{platform:?}");
+            let meta = messages.iter().find(|m| m.type_id == 18).expect("metadatos");
+            let values = flv::amf_decode_all(&meta.payload);
+            let get = |key| values.iter().find_map(|v| v.get(key)).and_then(flv::Amf::as_f64);
+            assert_eq!((get("audiosamplerate"), get("height")), (Some(rate), Some(1920.)), "{platform:?}");
+        }
     }
 
     #[test]
@@ -807,7 +858,7 @@ mod tests {
         );
         let status = Arc::new(DestStatus::new(&Destination::new(Platform::Twitch)));
         let (tx, rx) = bounded(1);
-        broadcaster.outputs.push(Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 1 });
+        broadcaster.outputs.push(Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 1, audio_track: 0 });
         (broadcaster, status, rx)
     }
 
@@ -894,7 +945,7 @@ mod tests {
         use crate::engine::flv::{audio_frame, video_frame};
         let (mut broadcaster, status, _) = output_with_one_slot();
         let (tx, rx) = unbounded();
-        broadcaster.outputs[0] = Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 64 };
+        broadcaster.outputs[0] = Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 64, audio_track: 0 };
         status.set(DestState::Live);
         // Nadie lee (red atascada): el vídeo para al llenarse su parte de la cola.
         broadcaster.push(&video_frame(&[], true, 0, 0, false));

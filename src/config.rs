@@ -1,5 +1,6 @@
 //! Configuración persistente: escenas, fuentes, destinos y ajustes de salida.
 
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,7 +54,7 @@ impl Platform {
             Platform::Instagram => "Instagram",
             Platform::TikTok => "TikTok",
             Platform::X => "X",
-            Platform::Custom => "RTMP personalizado",
+            Platform::Custom => tr("RTMP personalizado", "Custom RTMP"),
         }
     }
 
@@ -72,20 +73,36 @@ impl Platform {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Platform::YouTube => "YouTube Studio → Emitir en directo → Clave de emisión",
-            Platform::Twitch => "Panel de control del creador → Configuración → Emisión",
+            Platform::YouTube => tr(
+                "YouTube Studio → Emitir en directo → Clave de emisión",
+                "YouTube Studio → Go live → Stream key",
+            ),
+            Platform::Twitch => tr(
+                "Panel de control del creador → Configuración → Emisión",
+                "Creator Dashboard → Settings → Stream",
+            ),
             Platform::Kick => "Dashboard → Settings → Stream URL & Key",
-            Platform::Instagram => "Instagram web → Crear → Vídeo en directo → Clave de stream",
-            Platform::TikTok => "TikTok LIVE Studio / LIVE Producer → URL del servidor y clave (requiere acceso RTMP)",
-            Platform::X => "Media Studio → Producer → Sources → RTMP (requiere Premium)",
-            Platform::Custom => "Cualquier servidor RTMP o RTMPS",
+            Platform::Instagram => tr(
+                "Instagram web → Crear → Vídeo en directo → Clave de stream",
+                "Instagram web → Create → Live video → Stream key",
+            ),
+            Platform::TikTok => tr(
+                "TikTok LIVE Studio / LIVE Producer → URL del servidor y clave (requiere acceso RTMP)",
+                "TikTok LIVE Studio / LIVE Producer → Server URL and key (requires RTMP access)",
+            ),
+            Platform::X => tr(
+                "Media Studio → Producer → Sources → RTMP (requiere Premium)",
+                "Media Studio → Producer → Sources → RTMP (requires Premium)",
+            ),
+            Platform::Custom => tr("Cualquier servidor RTMP o RTMPS", "Any RTMP or RTMPS server"),
         }
     }
 
     /// Página web donde se prepara el directo.
     pub fn live_page(self) -> Option<&'static str> {
         match self {
-            Platform::YouTube => Some("https://studio.youtube.com/channel/UC8LeXCWOalN8SxlrPcG-PaQ/livestreaming"),
+            // Con sesión iniciada se usa `YouTubeAccount::live_page`.
+            Platform::YouTube => Some("https://studio.youtube.com/"),
             // Con sesión iniciada se usa `User::edit_stream_info_url`.
             Platform::Twitch => Some("https://dashboard.twitch.tv/stream-manager"),
             Platform::Kick => Some("https://dashboard.kick.com/stream"),
@@ -107,6 +124,15 @@ impl Platform {
             Platform::TikTok => 6_000,
             Platform::X => 12_000,
             Platform::Custom => u32::MAX,
+        }
+    }
+
+    /// Frecuencia del audio (Hz) que espera la plataforma. Instagram documenta
+    /// 44,1 kHz; a 48 kHz la voz puede sonar más grave y lenta.
+    pub fn audio_rate(self) -> u32 {
+        match self {
+            Platform::Instagram => 44_100,
+            _ => 48_000,
         }
     }
 
@@ -186,7 +212,7 @@ impl Destination {
     }
 
     /// El destino tal como se conecta: en modo prueba, la clave lleva
-    /// `bandwidthtest=true` (como OBS; con Enhanced Broadcasting se conserva).
+    /// `bandwidthtest=true` (también con Enhanced Broadcasting).
     pub fn for_stream(&self) -> Destination {
         let mut dest = self.clone();
         let key = dest.key.trim();
@@ -271,8 +297,8 @@ impl RateControl {
     pub const ALL: [RateControl; 2] = [RateControl::Cbr, RateControl::Abr];
     pub fn label(self) -> &'static str {
         match self {
-            RateControl::Cbr => "CBR (constante)",
-            RateControl::Abr => "ABR (medio)",
+            RateControl::Cbr => tr("CBR (constante)", "CBR (constant)"),
+            RateControl::Abr => tr("ABR (medio)", "ABR (average)"),
         }
     }
 }
@@ -294,9 +320,9 @@ impl RecordQuality {
 
     pub fn label(self) -> &'static str {
         match self {
-            RecordQuality::SameAsStream => "Igual que la emisión",
-            RecordQuality::High => "Alta calidad (recomendado)",
-            RecordQuality::Indistinguishable => "Calidad muy alta (archivos grandes)",
+            RecordQuality::SameAsStream => tr("Igual que la emisión", "Same as stream"),
+            RecordQuality::High => tr("Alta calidad (recomendado)", "High quality (recommended)"),
+            RecordQuality::Indistinguishable => tr("Calidad muy alta (archivos grandes)", "Very high quality (large files)"),
         }
     }
 
@@ -340,8 +366,8 @@ impl RecordCodec {
 
     pub fn label(self) -> &'static str {
         match self {
-            RecordCodec::Hevc => "HEVC (H.265, recomendado)",
-            RecordCodec::H264 => "H.264 (máxima compatibilidad)",
+            RecordCodec::Hevc => tr("HEVC (H.265, recomendado)", "HEVC (H.265, recommended)"),
+            RecordCodec::H264 => tr("H.264 (máxima compatibilidad)", "H.264 (maximum compatibility)"),
         }
     }
 
@@ -369,15 +395,26 @@ impl Default for VideoSettings {
     }
 }
 
-pub const RESOLUTIONS: [(u32, u32, &str); 7] = [
-    (1280, 720, "1280×720 (720p)"),
-    (1920, 1080, "1920×1080 (1080p)"),
-    (2560, 1440, "2560×1440 (1440p)"),
-    (3840, 2160, "3840×2160 (4K)"),
-    (720, 1280, "720×1280 (vertical 720p)"),
-    (1080, 1920, "1080×1920 (vertical 1080p)"),
-    (1080, 1080, "1080×1080 (cuadrado)"),
-];
+/// Resoluciones del lienzo con su nombre en español y en inglés. `iter()` da
+/// `(ancho, alto, nombre)` con el nombre en el idioma actual.
+#[derive(Clone, Copy)]
+pub struct Resolutions(&'static [(u32, u32, &'static str, &'static str)]);
+
+impl Resolutions {
+    pub fn iter(self) -> impl Iterator<Item = (&'static u32, &'static u32, &'static str)> {
+        self.0.iter().map(|(w, h, es, en)| (w, h, tr(es, en)))
+    }
+}
+
+pub const RESOLUTIONS: Resolutions = Resolutions(&[
+    (1280, 720, "1280×720 (720p)", "1280×720 (720p)"),
+    (1920, 1080, "1920×1080 (1080p)", "1920×1080 (1080p)"),
+    (2560, 1440, "2560×1440 (1440p)", "2560×1440 (1440p)"),
+    (3840, 2160, "3840×2160 (4K)", "3840×2160 (4K)"),
+    (720, 1280, "720×1280 (vertical 720p)", "720×1280 (vertical 720p)"),
+    (1080, 1920, "1080×1920 (vertical 1080p)", "1080×1920 (vertical 1080p)"),
+    (1080, 1080, "1080×1080 (cuadrado)", "1080×1080 (square)"),
+]);
 
 pub const FRAME_RATES: [u32; 5] = [24, 25, 30, 50, 60];
 
@@ -419,9 +456,9 @@ impl TransitionKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            TransitionKind::Cut => "Corte",
-            TransitionKind::Fade => "Fundido",
-            TransitionKind::FadeToBlack => "Fundido a negro",
+            TransitionKind::Cut => tr("Corte", "Cut"),
+            TransitionKind::Fade => tr("Fundido", "Fade"),
+            TransitionKind::FadeToBlack => tr("Fundido a negro", "Fade to black"),
         }
     }
 }
@@ -557,10 +594,10 @@ impl CountdownFont {
         [CountdownFont::System, CountdownFont::Rounded, CountdownFont::Serif, CountdownFont::Mono];
     pub fn label(self) -> &'static str {
         match self {
-            CountdownFont::System => "Sistema",
-            CountdownFont::Rounded => "Redondeada",
+            CountdownFont::System => tr("Sistema", "System"),
+            CountdownFont::Rounded => tr("Redondeada", "Rounded"),
             CountdownFont::Serif => "Serif",
-            CountdownFont::Mono => "Monoespaciada",
+            CountdownFont::Mono => tr("Monoespaciada", "Monospaced"),
         }
     }
 }
@@ -579,10 +616,10 @@ impl CountdownWeight {
         [CountdownWeight::Regular, CountdownWeight::Semibold, CountdownWeight::Bold, CountdownWeight::Black];
     pub fn label(self) -> &'static str {
         match self {
-            CountdownWeight::Regular => "Normal",
-            CountdownWeight::Semibold => "Seminegrita",
-            CountdownWeight::Bold => "Negrita",
-            CountdownWeight::Black => "Extra negrita",
+            CountdownWeight::Regular => tr("Normal", "Regular"),
+            CountdownWeight::Semibold => tr("Seminegrita", "Semibold"),
+            CountdownWeight::Bold => tr("Negrita", "Bold"),
+            CountdownWeight::Black => tr("Extra negrita", "Black"),
         }
     }
 }
@@ -606,10 +643,10 @@ impl CountdownFormat {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            CountdownFormat::Auto => "Automático",
+            CountdownFormat::Auto => tr("Automático", "Automatic"),
             CountdownFormat::HoursMinutesSeconds => "HH:MM:SS",
             CountdownFormat::MinutesSeconds => "MM:SS",
-            CountdownFormat::Seconds => "Segundos",
+            CountdownFormat::Seconds => tr("Segundos", "Seconds"),
         }
     }
 
@@ -791,7 +828,14 @@ impl Countdown {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
-    Display { display_id: u32, show_cursor: bool },
+    Display {
+        display_id: u32,
+        show_cursor: bool,
+        /// UUID de la pantalla. El id cambia si se apaga y vuelve (un monitor que
+        /// se suspende, otro cable): con el UUID se vuelve a encontrar.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uuid: Option<String>,
+    },
     Window { window_id: u32, title: String },
     Camera { device_id: String },
     Image { path: String },
@@ -806,10 +850,14 @@ pub enum SourceKind {
     Color { rgb: u32 },
     Text { text: String, size: f32, rgb: u32 },
     Countdown(Countdown),
-    /// Mensaje del chat elegido en el panel de chat para mostrarlo en el directo.
+    /// «Chat individual»: el mensaje elegido en el panel de chat para mostrarlo en el directo.
     Chat(ChatOverlayStyle),
+    /// «Chat»: los últimos mensajes de las plataformas elegidas.
+    ChatFeed(ChatFeed),
     /// Página web (overlays, alertas). Sólo se carga mientras se ve.
     Browser(BrowserSource),
+    /// Suscripciones y regalos de Twitch: sólo salen en la emisión de Twitch.
+    TwitchAlerts(TwitchAlertStyle),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -871,9 +919,9 @@ impl Mask {
 
     pub fn label(self) -> &'static str {
         match self {
-            Mask::None => "Rectangular",
-            Mask::Rounded => "Esquinas redondeadas",
-            Mask::Circle => "Círculo",
+            Mask::None => tr("Rectangular", "Rectangle"),
+            Mask::Rounded => tr("Esquinas redondeadas", "Rounded corners"),
+            Mask::Circle => tr("Círculo", "Circle"),
         }
     }
 }
@@ -966,20 +1014,248 @@ impl Default for ChatOverlayStyle {
     }
 }
 
+/// Qué chats muestra una fuente «Chat».
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatPlatforms {
+    #[default]
+    Both,
+    Twitch,
+    YouTube,
+}
+
+impl ChatPlatforms {
+    pub const ALL: [ChatPlatforms; 3] = [ChatPlatforms::Both, ChatPlatforms::Twitch, ChatPlatforms::YouTube];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatPlatforms::Both => tr("Ambos", "Both"),
+            ChatPlatforms::Twitch => "Twitch",
+            ChatPlatforms::YouTube => "YouTube",
+        }
+    }
+
+    pub fn includes(self, platform: Platform) -> bool {
+        match self {
+            ChatPlatforms::Both => true,
+            ChatPlatforms::Twitch => platform == Platform::Twitch,
+            ChatPlatforms::YouTube => platform == Platform::YouTube,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatBackground {
+    None,
+    /// Una caja por mensaje.
+    #[default]
+    Bubbles,
+    /// Una sola caja del tamaño de la fuente.
+    Panel,
+}
+
+impl ChatBackground {
+    pub const ALL: [ChatBackground; 3] = [ChatBackground::Bubbles, ChatBackground::Panel, ChatBackground::None];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatBackground::None => tr("Sin fondo", "No background"),
+            ChatBackground::Bubbles => tr("Burbujas", "Bubbles"),
+            ChatBackground::Panel => "Panel",
+        }
+    }
+}
+
+/// Fuente «Chat». Las medidas van en píxeles de lienzo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatFeed {
+    pub platforms: ChatPlatforms,
+    /// Tamaño de letra.
+    pub size: f32,
+    pub font: CountdownFont,
+    pub rgb: u32,
+    /// Color de los nombres; sin él, el de cada autor.
+    pub name_rgb: Option<u32>,
+    /// Logo de la plataforma delante de cada mensaje.
+    pub logos: bool,
+    /// Sombra del texto, para que se lea sin fondo.
+    pub shadow: bool,
+    pub background: ChatBackground,
+    pub bg_rgb: u32,
+    pub bg_opacity: f32,
+    pub bg_radius: f32,
+    /// Separación entre mensajes.
+    pub gap: f32,
+}
+
+impl Default for ChatFeed {
+    fn default() -> Self {
+        Self {
+            platforms: ChatPlatforms::default(),
+            size: 28.0,
+            font: CountdownFont::default(),
+            rgb: 0xFFFFFF,
+            name_rgb: None,
+            logos: true,
+            shadow: false,
+            background: ChatBackground::default(),
+            bg_rgb: 0x101116,
+            bg_opacity: 0.8,
+            bg_radius: 14.0,
+            gap: 8.0,
+        }
+    }
+}
+
+/// Lo que cambia un estilo respecto al de por defecto.
+pub type ChatPreset = fn(ChatFeed) -> ChatFeed;
+
+impl ChatFeed {
+    /// Estilos listos para usar, con su nombre.
+    pub const PRESETS: [(&'static str, ChatPreset); 4] = [
+        ("Burbujas", |base| base),
+        ("Panel", |base| ChatFeed { background: ChatBackground::Panel, bg_opacity: 0.65, bg_radius: 20.0, gap: 10.0, ..base }),
+        ("Transparente", |base| ChatFeed { background: ChatBackground::None, shadow: true, gap: 4.0, ..base }),
+        ("Claro", |base| ChatFeed {
+            rgb: 0x1B1C22,
+            name_rgb: Some(0x6D28D9),
+            bg_rgb: 0xFFFFFF,
+            bg_opacity: 0.94,
+            bg_radius: 18.0,
+            ..base
+        }),
+    ];
+
+    /// La fuente con un estilo de `PRESETS`. Conserva las plataformas, el tamaño
+    /// de letra y los logos.
+    pub fn with_preset(&self, preset: ChatPreset) -> ChatFeed {
+        preset(ChatFeed { platforms: self.platforms, size: self.size, logos: self.logos, ..ChatFeed::default() })
+    }
+}
+
+/// Mensaje para las fuentes «Chat». Es estado de la sesión: no se guarda.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub platform: Platform,
+    pub content: ChatHighlight,
+}
+
 /// Mensaje del chat que se está mostrando en el directo. Es estado de la
 /// sesión: no se guarda ni entra en deshacer.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatHighlight {
+    /// Identifica el mensaje: si sólo cambia lo demás (llega el avatar), no
+    /// vuelve a animarse.
+    pub key: u64,
     pub name: String,
     pub color: u32,
+    /// Super Chat: su color de fondo; todo el texto va entonces en `color`.
+    pub background: Option<u32>,
     pub text: String,
+    /// Foto del autor (los bytes del archivo).
+    pub avatar: Option<std::sync::Arc<[u8]>>,
+    /// Emojis con imagen: qué parte de `text` sustituyen (en bytes) y su archivo.
+    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<[u8]>)>,
+}
+
+/// De qué avisa una alerta de Twitch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TwitchAlertEvent {
+    #[default]
+    Subscription,
+    /// Renueva su suscripción.
+    Resubscription,
+    /// Regala una o varias suscripciones.
+    Gift,
+}
+
+/// Fuente «Alertas de Twitch»: las suscripciones y los regalos, sólo en la
+/// emisión de Twitch. Las medidas van en píxeles de lienzo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TwitchAlertStyle {
+    /// Tamaño de letra del nombre (el resto va en proporción).
+    pub size: f32,
+    pub font: CountdownFont,
+    pub rgb: u32,
+    pub bg_rgb: u32,
+    pub bg_opacity: f32,
+    /// Lo que se queda cada alerta a la vista.
+    pub duration_secs: u32,
+    /// El mensaje que escribe quien se suscribe.
+    pub message: bool,
+    pub subscriptions: bool,
+    pub resubscriptions: bool,
+    pub gifts: bool,
+}
+
+impl Default for TwitchAlertStyle {
+    fn default() -> Self {
+        Self {
+            size: 40.0,
+            font: CountdownFont::default(),
+            rgb: 0xFFFFFF,
+            bg_rgb: 0x9146FF,
+            bg_opacity: 1.0,
+            duration_secs: 8,
+            message: true,
+            subscriptions: true,
+            resubscriptions: true,
+            gifts: true,
+        }
+    }
+}
+
+impl TwitchAlertStyle {
+    pub const DURATION_SECS: std::ops::RangeInclusive<u32> = 2..=60;
+
+    pub fn shows(&self, event: TwitchAlertEvent) -> bool {
+        match event {
+            TwitchAlertEvent::Subscription => self.subscriptions,
+            TwitchAlertEvent::Resubscription => self.resubscriptions,
+            TwitchAlertEvent::Gift => self.gifts,
+        }
+    }
+}
+
+/// Alerta de Twitch que se está mostrando. Es estado de la sesión: no se guarda.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TwitchAlert {
+    /// Identifica la alerta: si sólo cambia lo demás (llega el avatar), no
+    /// vuelve a animarse.
+    pub key: u64,
+    pub event: TwitchAlertEvent,
+    pub name: String,
+    /// El del autor en el chat: su círculo, si no hay foto.
+    pub color: u32,
+    /// «Suscripción de nivel 1 · 5 meses», «Regala 5 suscripciones»…
+    pub title: String,
+    /// Lo que ha escrito (puede estar vacío).
+    pub text: String,
+    pub avatar: Option<std::sync::Arc<[u8]>>,
+    /// Emojis con imagen: qué parte de `text` sustituyen (en bytes) y su archivo.
+    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<[u8]>)>,
+    /// Prueba desde el editor de la fuente: se ve en el preview, pero no se emite.
+    pub test: bool,
 }
 
 impl SourceKind {
+    /// Sólo sale en la emisión de Twitch (y en el preview, marcada).
+    pub fn twitch_only(&self) -> bool {
+        matches!(self, SourceKind::TwitchAlerts(_))
+    }
+
     /// Las fuentes con contenido propio admiten recorte. El color sólido no tiene
     /// imagen y la cuenta atrás cambia de tamaño según el texto que muestra.
     pub fn supports_crop(&self) -> bool {
-        !matches!(self, SourceKind::Color { .. } | SourceKind::Countdown(_) | SourceKind::Chat(_))
+        !matches!(
+            self,
+            SourceKind::Color { .. }
+                | SourceKind::Countdown(_)
+                | SourceKind::Chat(_)
+                | SourceKind::ChatFeed(_)
+                | SourceKind::TwitchAlerts(_)
+        )
     }
 
     /// Fuentes con imagen propia: admiten máscara, borde y sombra.
@@ -1002,16 +1278,18 @@ impl SourceKind {
 
     pub fn type_label(&self) -> &'static str {
         match self {
-            SourceKind::Display { .. } => "Pantalla",
-            SourceKind::Window { .. } => "Ventana",
-            SourceKind::Camera { .. } => "Cámara",
-            SourceKind::Image { .. } => "Imagen",
-            SourceKind::Video { .. } => "Vídeo",
+            SourceKind::Display { .. } => tr("Pantalla", "Screen"),
+            SourceKind::Window { .. } => tr("Ventana", "Window"),
+            SourceKind::Camera { .. } => tr("Cámara", "Camera"),
+            SourceKind::Image { .. } => tr("Imagen", "Image"),
+            SourceKind::Video { .. } => tr("Vídeo", "Video"),
             SourceKind::Color { .. } => "Color",
-            SourceKind::Text { .. } => "Texto",
-            SourceKind::Countdown(_) => "Cuenta atrás",
-            SourceKind::Chat(_) => "Mensaje del chat",
-            SourceKind::Browser(_) => "Navegador",
+            SourceKind::Text { .. } => tr("Texto", "Text"),
+            SourceKind::Countdown(_) => tr("Cuenta atrás", "Countdown"),
+            SourceKind::Chat(_) => tr("Chat individual", "Chat message"),
+            SourceKind::ChatFeed(_) => "Chat",
+            SourceKind::Browser(_) => tr("Navegador", "Browser"),
+            SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts"),
         }
     }
 }
@@ -1055,6 +1333,24 @@ fn chat_rect(cw: f32, ch: f32) -> Rect {
         let (w, h) = ((cw * 0.5).round(), (ch * 0.42).round());
         ((cw * 0.03).round(), (ch - h - ch * 0.06).round(), w, h)
     }
+}
+
+/// Caja por defecto de la fuente «Chat»: en horizontal, una columna arriba a la
+/// derecha (encima de donde se pone la cámara); en vertical, sobre la zona que
+/// tapan los botones de cada plataforma.
+fn chat_feed_rect(cw: f32, ch: f32) -> Rect {
+    if ch > cw {
+        ((cw * 0.05).round(), (ch * 0.5).round(), (cw * 0.72).round(), (ch * 0.28).round())
+    } else {
+        let w = (cw * 0.28).round();
+        (cw - w - 32.0, 32.0, w, (ch * 0.6).round())
+    }
+}
+
+/// Caja por defecto de la fuente «Alertas de Twitch»: arriba, centrada.
+fn twitch_alerts_rect(cw: f32, ch: f32) -> Rect {
+    let (w, h) = if ch > cw { ((cw * 0.9).round(), (ch * 0.2).round()) } else { ((cw * 0.42).round(), (ch * 0.3).round()) };
+    (((cw - w) / 2.0).round(), (ch * 0.06).round(), w, h)
 }
 
 /// La caja que se le daba antes en cualquier lienzo: un tercio del ancho, abajo
@@ -1125,7 +1421,7 @@ impl Crop {
     }
 
     /// Caja que corresponde a pasar de este recorte a `to` sin cambiar la escala
-    /// ni la posición en el lienzo de lo que ya se veía (como el recorte de OBS).
+    /// ni la posición en el lienzo de lo que ya se veía.
     pub fn recrop_rect(&self, to: Crop, rect: Rect, native: (f32, f32)) -> Rect {
         let from = self.clamped(native);
         let to = to.clamped(native);
@@ -1205,6 +1501,29 @@ impl Source {
     }
 
     /// Aplica un recorte manteniendo en su sitio y a su escala lo que ya se veía.
+    /// Pone al día la pantalla de una captura con las conectadas (`(id, uuid)`):
+    /// con UUID, el id que tiene ahora; sin él, el UUID de la que tiene su id.
+    /// Devuelve si ha cambiado algo.
+    pub fn sync_display(&mut self, displays: &[(u32, String)]) -> bool {
+        let SourceKind::Display { display_id, uuid, .. } = &mut self.kind else { return false };
+        match uuid {
+            Some(known) => match displays.iter().find(|(_, u)| u.eq_ignore_ascii_case(known)) {
+                Some((id, _)) if id != display_id => {
+                    *display_id = *id;
+                    true
+                }
+                _ => false,
+            },
+            None => match displays.iter().find(|(id, u)| id == display_id && !u.is_empty()) {
+                Some((_, u)) => {
+                    *uuid = Some(u.clone());
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
     /// Sin tamaño original conocido sólo se guarda el recorte.
     pub fn set_crop(&mut self, crop: Crop, native: Option<(f32, f32)>) {
         match native {
@@ -1244,6 +1563,8 @@ impl Source {
                 (((cw - w) / 2.0).round(), ((ch - h) / 2.0).round(), w.round(), h.round())
             }
             SourceKind::Chat(_) => chat_rect(cw, ch),
+            SourceKind::ChatFeed(_) => chat_feed_rect(cw, ch),
+            SourceKind::TwitchAlerts(_) => twitch_alerts_rect(cw, ch),
             _ => (0.0, 0.0, cw, ch),
         };
         Self {
@@ -1275,6 +1596,19 @@ pub struct Scene {
 impl Scene {
     pub fn new(name: impl Into<String>) -> Self {
         Self { id: new_id(), name: name.into(), sources: Vec::new() }
+    }
+
+    /// Pone la fuente `id` en el sitio de `onto`: delante de ella si venía de
+    /// detrás y detrás si venía de delante. Devuelve si se ha movido.
+    pub fn move_source(&mut self, id: u64, onto: u64) -> bool {
+        let find = |id| self.sources.iter().position(|s| s.id == id);
+        let (Some(from), Some(to)) = (find(id), find(onto)) else { return false };
+        if from == to {
+            return false;
+        }
+        let source = self.sources.remove(from);
+        self.sources.insert(to, source);
+        true
     }
 
     /// La escena tal como se ve en `canvas` (ver [`Source::view`]).
@@ -1309,6 +1643,33 @@ pub struct Config {
     pub youtube: Option<YouTubeAccount>,
     /// Cliente OAuth de Google con el que se inicia sesión en YouTube.
     pub youtube_client: YouTubeClient,
+    /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
+    /// la app esté en segundo plano (con el permiso de Accesibilidad).
+    pub mouse_buttons: Vec<MouseBinding>,
+}
+
+/// Un botón extra del ratón y lo que hace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseBinding {
+    /// `buttonNumber` de macOS: 2 es la rueda, 3 y 4 los laterales.
+    pub button: i64,
+    pub action: MouseAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseAction {
+    NextScene,
+    PreviousScene,
+    /// La escena que estaba en pantalla antes de la actual: pulsando otra vez, se alterna.
+    LastScene,
+    /// Una escena concreta, por su id.
+    Scene(u64),
+    ToggleMic,
+    ToggleSystemAudio,
+    /// Inicia o pausa las cuentas atrás de la escena activa.
+    ToggleCountdowns,
+    ClearChatHighlight,
 }
 
 /// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
@@ -1326,6 +1687,14 @@ pub struct YouTubeAccount {
     pub title: String,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+impl YouTubeAccount {
+    /// Página de YouTube Studio donde se prepara el directo de este canal.
+    pub fn live_page(&self) -> Option<String> {
+        let id = self.channel_id.trim();
+        (!id.is_empty()).then(|| format!("https://studio.youtube.com/channel/{id}/livestreaming"))
+    }
 }
 
 /// Sesión de Twitch (OAuth, flujo de código de dispositivo). Se guarda con el
@@ -1350,13 +1719,19 @@ pub struct UiSettings {
     pub dock_height: f32,
     /// Panel lateral de Twitch (chat e información del stream) visible.
     pub twitch_panel: bool,
+    /// Pasos del 10 % que se ha agrandado (o reducido) la letra del chat.
+    pub chat_zoom: i32,
+    /// Insignias de Twitch (suscriptor, moderador…) junto a cada mensaje del chat.
+    pub twitch_badges: bool,
     /// Lienzos ocultos en el preview cuando hay lienzo vertical (siempre se ve alguno).
     pub hidden_canvases: Vec<Canvas>,
+    /// Idioma de la interfaz.
+    pub language: crate::i18n::Language,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        let scene = Scene::new("Escena");
+        let scene = Scene::new(tr("Escena", "Scene"));
         let active_scene = scene.id;
         Self {
             video: VideoSettings::default(),
@@ -1375,6 +1750,7 @@ impl Default for Config {
             twitch: None,
             youtube: None,
             youtube_client: YouTubeClient::default(),
+            mouse_buttons: Vec::new(),
         }
     }
 }
@@ -1460,7 +1836,7 @@ impl Config {
             crop.bottom = finite_clamp(crop.bottom, 0.0, 0.0, 32768.0);
         }
         if self.scenes.is_empty() {
-            self.scenes.push(Scene::new("Escena"));
+            self.scenes.push(Scene::new(tr("Escena", "Scene")));
         }
         self.video.fps = self.video.fps.clamp(1, 120);
         self.video.width = self.video.width.clamp(160, 7680) & !1;
@@ -1530,10 +1906,24 @@ impl Config {
                 match &mut source.kind {
                     SourceKind::Text { size, .. } => *size = finite_clamp(*size, 48.0, 4.0, 2000.0),
                     SourceKind::Chat(style) => style.size = finite_clamp(style.size, ChatOverlayStyle::SIZE, 8.0, 500.0),
+                    SourceKind::ChatFeed(feed) => {
+                        let default = ChatFeed::default();
+                        feed.size = finite_clamp(feed.size, default.size, 8.0, 400.0);
+                        feed.bg_opacity = finite_clamp(feed.bg_opacity, default.bg_opacity, 0.0, 1.0);
+                        feed.bg_radius = finite_clamp(feed.bg_radius, default.bg_radius, 0.0, 1000.0);
+                        feed.gap = finite_clamp(feed.gap, default.gap, 0.0, 500.0);
+                    }
                     SourceKind::Browser(b) => {
                         b.width = b.width.clamp(1, 8192);
                         b.height = b.height.clamp(1, 8192);
                         b.fps = b.fps.clamp(1, 60);
+                    }
+                    SourceKind::TwitchAlerts(style) => {
+                        let default = TwitchAlertStyle::default();
+                        style.size = finite_clamp(style.size, default.size, 8.0, 400.0);
+                        style.bg_opacity = finite_clamp(style.bg_opacity, default.bg_opacity, 0.0, 1.0);
+                        let durations = TwitchAlertStyle::DURATION_SECS;
+                        style.duration_secs = style.duration_secs.clamp(*durations.start(), *durations.end());
                     }
                     SourceKind::Countdown(c) => {
                         c.duration_secs = c.duration_secs.clamp(1, COUNTDOWN_MAX_SECS);
@@ -1665,6 +2055,10 @@ impl Config {
         });
         for source in self.scenes.iter_mut().flat_map(|scene| scene.sources.iter_mut()) {
             let SourceKind::Chat(style) = &mut source.kind else { continue };
+            // El nombre que se le ponía antes.
+            if source.name == "Mensaje del chat" {
+                source.name = tr("Chat individual", "Chat message").into();
+            }
             if style.size == ChatOverlayStyle::OLD_SIZE {
                 style.size = ChatOverlayStyle::SIZE;
             }
@@ -1695,6 +2089,11 @@ impl Config {
         }
     }
 
+    /// Alguna escena tiene fuentes que sólo salen en Twitch.
+    pub fn has_twitch_only_sources(&self) -> bool {
+        self.scenes.iter().flat_map(|s| &s.sources).any(|s| s.kind.twitch_only())
+    }
+
     /// Fuente nueva con su disposición por defecto en cada lienzo.
     pub fn new_source(&self, name: impl Into<String>, kind: SourceKind) -> Source {
         let mut source = Source::new(name, kind.clone(), self.canvas_size(Canvas::Main));
@@ -1708,6 +2107,20 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn youtube_live_page_is_the_connected_channel() {
+        assert_eq!(Platform::YouTube.live_page(), Some("https://studio.youtube.com/"), "sin sesión, ningún canal fijo");
+        let mut account = YouTubeAccount {
+            channel_id: "UCcanal".into(),
+            title: "Canal".into(),
+            access_token: String::new(),
+            refresh_token: String::new(),
+        };
+        assert_eq!(account.live_page().as_deref(), Some("https://studio.youtube.com/channel/UCcanal/livestreaming"));
+        account.channel_id.clear();
+        assert_eq!(account.live_page(), None);
+    }
 
     #[test]
     fn stream_bitrate_respects_every_active_destination() {
@@ -1843,8 +2256,62 @@ mod tests {
     }
 
     #[test]
+    fn sources_move_onto_the_place_of_another() {
+        let mut scene = Scene::new("Escena");
+        scene.sources = (1..=4)
+            .map(|id| {
+                let mut s = Source::new("Color", SourceKind::Color { rgb: 0 }, (1920, 1080));
+                s.id = id;
+                s
+            })
+            .collect();
+        let order = |scene: &Scene| scene.sources.iter().map(|s| s.id).collect::<Vec<_>>();
+        // De detrás hacia delante: queda justo delante de la de destino.
+        assert!(scene.move_source(1, 3));
+        assert_eq!(order(&scene), [2, 3, 1, 4]);
+        // De delante hacia detrás: queda justo detrás.
+        assert!(scene.move_source(4, 2));
+        assert_eq!(order(&scene), [4, 2, 3, 1]);
+        assert!(!scene.move_source(3, 3));
+        assert!(!scene.move_source(9, 3));
+        assert_eq!(order(&scene), [4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn screen_sources_follow_their_display_uuid() {
+        let screen = |display_id, uuid: Option<&str>| {
+            let kind = SourceKind::Display { display_id, show_cursor: true, uuid: uuid.map(Into::into) };
+            Source::new("Pantalla", kind, (1920, 1080))
+        };
+        let displays = [(1, "MAIN".to_string()), (9, "AAAA-MSI".to_string()), (3, "BBBB-MSI".to_string())];
+
+        let mut moved = screen(2, Some("aaaa-msi"));
+        assert!(moved.sync_display(&displays));
+        assert_eq!(moved.kind, screen(9, Some("aaaa-msi")).kind, "toma el id nuevo y conserva el UUID");
+        assert!(!moved.sync_display(&displays), "ya al día");
+
+        let mut gone = screen(5, Some("CCCC"));
+        assert!(!gone.sync_display(&displays), "desconectada: se queda como estaba");
+
+        let mut legacy = screen(3, None);
+        assert!(legacy.sync_display(&displays));
+        assert_eq!(legacy.kind, screen(3, Some("BBBB-MSI")).kind, "las antiguas toman el UUID de su pantalla");
+        let mut legacy_gone = screen(2, None);
+        assert!(!legacy_gone.sync_display(&displays), "sin su pantalla no se adivina cuál era");
+
+        // Las configuraciones de antes no tienen `uuid`.
+        let mut json = serde_json::to_value(screen(2, None)).unwrap();
+        assert!(json["kind"].to_string().contains("display_id") && !json["kind"].to_string().contains("uuid"));
+        json["kind"].as_object_mut().unwrap().values_mut().for_each(|v| {
+            v.as_object_mut().map(|o| o.remove("uuid"));
+        });
+        let loaded: Source = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.kind, screen(2, None).kind);
+    }
+
+    #[test]
     fn old_configs_load_without_crop() {
-        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true }, (1920, 1080));
+        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
         source.crop = Crop { left: 4.0, ..Crop::default() };
         let mut json = serde_json::to_value(&source).unwrap();
         json.as_object_mut().unwrap().remove("crop");
@@ -1877,7 +2344,7 @@ mod canvas_tests {
     #[test]
     fn vertical_layouts_fit_the_main_canvas() {
         let mut config = Config::default();
-        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true }, (1920, 1080));
+        let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
         source.set_rect((960.0, 540.0, 960.0, 540.0));
         config.scenes[0].sources.push(source);
         config.ensure_vertical_layouts();
@@ -1924,7 +2391,7 @@ mod canvas_tests {
 
     #[test]
     fn old_configs_load_without_new_fields() {
-        let source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true }, (1920, 1080));
+        let source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: true, uuid: None }, (1920, 1080));
         let json = serde_json::to_value(&source).unwrap();
         assert!(json.get("vertical").is_none() && json.get("effects").is_none(), "no se guardan si no se usan");
         let loaded: Source = serde_json::from_value(json).unwrap();

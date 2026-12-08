@@ -1,7 +1,7 @@
 //! Deshacer y rehacer, copiar y pegar, y columnas redimensionables del panel inferior.
 
 use super::{frame, open, test_config};
-use crate::config::SourceKind;
+use crate::config::{MouseAction, MouseBinding, SourceKind};
 use crate::ui::main_view::Shell;
 use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
 
@@ -132,4 +132,94 @@ fn dock_columns_resize_and_are_remembered(cx: &mut TestAppContext) {
     let saved = main.read_with(cx, |m, _| m.config.ui.dock_columns.clone());
     assert_eq!(saved[0], 140., "{saved:?}");
     main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn mouse_buttons_are_learned_and_run_their_action(cx: &mut TestAppContext) {
+    let (_, main) = open(cx);
+    main.update(cx, |m, cx| {
+        let first = m.config.active_scene;
+        // Sin asignar, un botón no hace nada.
+        m.mouse_button_pressed(4, cx);
+        assert!(m.config.mouse_buttons.is_empty());
+
+        m.learn_mouse_button(true, cx);
+        m.mouse_button_pressed(4, cx);
+        assert!(!m.mouse_learning, "se asigna el primer botón que se pulsa");
+        assert_eq!(m.config.mouse_buttons, vec![MouseBinding { button: 4, action: MouseAction::NextScene }]);
+        assert_eq!(m.config.active_scene, first, "asignarlo no lo ejecuta");
+
+        m.mouse_button_pressed(4, cx);
+        assert_eq!(m.config.active_scene, first, "con una sola escena no cambia");
+        m.add_scene(cx);
+        let second = m.config.active_scene;
+        m.add_scene(cx);
+        let third = m.config.active_scene;
+        m.mouse_button_pressed(4, cx);
+        assert_eq!(m.config.active_scene, first, "de la última vuelve a la primera");
+
+        m.set_mouse_action(4, MouseAction::PreviousScene, cx);
+        m.mouse_button_pressed(4, cx);
+        assert_eq!(m.config.active_scene, third, "de la primera va a la última");
+
+        m.set_mouse_action(4, MouseAction::LastScene, cx);
+        m.run_mouse_action(MouseAction::Scene(second), cx);
+        m.mouse_button_pressed(4, cx);
+        assert_eq!(m.config.active_scene, third, "vuelve a la de antes");
+        m.mouse_button_pressed(4, cx);
+        assert_eq!(m.config.active_scene, second, "y otra vez alterna");
+
+        let muted = m.config.audio.mic_muted;
+        m.set_mouse_action(4, MouseAction::ToggleMic, cx);
+        m.mouse_button_pressed(4, cx);
+        assert_eq!(m.config.audio.mic_muted, !muted);
+
+        // Un botón ya asignado no se duplica al volver a asignarlo.
+        m.learn_mouse_button(true, cx);
+        m.mouse_button_pressed(4, cx);
+        assert_eq!(m.config.mouse_buttons.len(), 1);
+        assert_eq!(m.config.audio.mic_muted, !muted, "mientras se asigna, no ejecuta su acción");
+
+        m.remove_mouse_button(4, cx);
+        assert!(m.config.mouse_buttons.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn sources_reorder_by_dragging_them_in_the_list(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let ids = main.update(cx, |m, cx| {
+        ["Fondo", "Cámara", "Título"].map(|name| m.add_source(name.into(), SourceKind::Color { rgb: 0 }, cx))
+    });
+    let order = |main: &gpui_kit::Entity<crate::ui::main_view::MainView>, cx: &mut gpui_kit::VisualTestContext| {
+        main.read_with(cx, |m, _| m.config.active_scene().sources.iter().map(|s| s.id).collect::<Vec<_>>())
+    };
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let drag = |cx: &mut gpui_kit::VisualTestContext, from: usize, to: usize| {
+        cx.update(frame);
+        let row = |cx: &mut gpui_kit::VisualTestContext, ix: usize| {
+            cx.debug_bounds(format!("source-row-{ix}").leak()).expect("fila de la fuente").center()
+        };
+        let (start, end) = (row(cx, from), row(cx, to));
+        let none = gpui_kit::Modifiers::none();
+        cx.simulate_mouse_down(start, gpui_kit::MouseButton::Left, none);
+        for step in 1..=4 {
+            let t = step as f32 / 4.;
+            let at = gpui_kit::point(start.x, start.y + (end.y - start.y) * t);
+            cx.simulate_mouse_move(at, gpui_kit::MouseButton::Left, none);
+        }
+        cx.simulate_mouse_up(end, gpui_kit::MouseButton::Left, none);
+    };
+    let [fondo, camara, titulo] = ids;
+    // La lista muestra delante lo último: «Título», «Cámara», «Fondo».
+    drag(&mut cx, 2, 0);
+    assert_eq!(order(&main, &mut cx), [camara, titulo, fondo], "«Fondo» sube y queda delante");
+    drag(&mut cx, 0, 1);
+    assert_eq!(order(&main, &mut cx), [camara, fondo, titulo], "y baja un puesto");
+    main.update(&mut cx, |m, cx| {
+        assert_eq!(m.selected, Some(fondo), "queda elegida la que se arrastra");
+        m.undo(cx);
+        assert_eq!(m.config.active_scene().sources.iter().map(|s| s.id).collect::<Vec<_>>(), [camara, titulo, fondo]);
+        m.engine.shutdown();
+    });
 }

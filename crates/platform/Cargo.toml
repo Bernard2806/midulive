@@ -2,6 +2,7 @@
 name = "midulive-platform"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-only"
 description = "Capa segura sobre los frameworks de macOS que usa Midulive (todo el FFI `unsafe` vive aquí)."
 publish = false
 
@@ -22,6 +23,7 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-core-image = "0.3"
 objc2-core-media = "0.3"
+objc2-core-text = "0.3"
 objc2-core-video = { version = "0.3", features = ["objc2-io-surface", "objc2-metal"] }
 objc2-foundation = "0.3"
 objc2-io-surface = "0.3"

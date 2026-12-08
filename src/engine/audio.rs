@@ -556,21 +556,20 @@ fn soft_clip(s: f32) -> f32 {
 
 // ---------- AAC ----------
 
-/// Muestras que van por detrás del reloj al empezar a codificar: las que
-/// retiene AudioToolbox y la anticipación del limitador. El PTS se adelanta
-/// en esa cantidad para que el audio siga en sincronía con el vídeo.
-fn pending_at_start(encoder: &AacEncoder) -> i64 {
-    i64::from(encoder.leading_frames()) + LIMITER_LOOKAHEAD as i64
-}
-
 pub use platform::aac::AacEncoder;
 
-/// Codificador AAC-LC para bloques de `BLOCK_FRAMES` frames estéreo a 48 kHz.
-fn aac_encoder(bitrate_kbps: u32) -> Result<AacEncoder> {
+/// Codificador AAC-LC a `rate` Hz para bloques de `BLOCK_FRAMES` frames estéreo a 48 kHz.
+fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
     let bitrate = bitrate_kbps.clamp(64, 320) * 1000;
-    match AacEncoder::new(SAMPLE_RATE, CHANNELS as u32, BLOCK_FRAMES as u32, bitrate) {
+    match AacEncoder::new(SAMPLE_RATE, rate, CHANNELS as u32, BLOCK_FRAMES as u32, bitrate) {
         Ok(encoder) => Ok(encoder),
-        Err(status) => bail!("No se pudo crear el codificador AAC (AudioToolbox {status})"),
+        Err(status) => bail!(
+            "{}",
+            trf!(
+                "No se pudo crear el codificador AAC (AudioToolbox {status})",
+                "Could not create the AAC encoder (AudioToolbox {status})"
+            )
+        ),
     }
 }
 
@@ -582,14 +581,108 @@ struct Encoding {
     encoder: AacEncoder,
     sink: AudioSinkFn,
     started: Instant,
+    /// Frecuencia del AAC. Las posiciones de abajo van en muestras a esta frecuencia.
+    rate: u32,
     next_sample: Option<i64>,
     resync_at: Option<Instant>,
-    /// Muestras que separan el siguiente bloque PCM del siguiente paquete AAC.
-    pending_samples: i64,
+    /// Bloques PCM entregados y paquetes AAC recibidos desde que el codificador
+    /// empezó de cero: lo que falta por salir.
+    blocks: u64,
+    packets: u64,
     sent_header: bool,
     bitrate_kbps: u32,
     /// Errores seguidos del codificador.
     failures: u32,
+}
+
+impl Encoding {
+    fn new(rate: u32, bitrate_kbps: u32, started: Instant, sink: AudioSinkFn) -> Result<Self> {
+        Ok(Self {
+            encoder: aac_encoder(rate, bitrate_kbps)?,
+            sink, started, rate, next_sample: None, resync_at: None, blocks: 0, packets: 0,
+            // Sólo se emite la cabecera de 48 kHz; cada destino la adapta (`flv::header_at_rate`).
+            sent_header: flv::audio_track(rate) != 0,
+            bitrate_kbps, failures: 0,
+        })
+    }
+
+    /// El codificador empieza de cero (lo que retenía se pierde).
+    fn restart(&mut self) {
+        self.encoder.reset();
+        self.next_sample = None;
+        (self.blocks, self.packets) = (0, 0);
+    }
+
+    /// Muestras que separan el siguiente bloque PCM del siguiente paquete AAC:
+    /// las que retiene AudioToolbox y la anticipación del limitador. El PTS se
+    /// adelanta en esa cantidad para que el audio siga en sincronía con el vídeo.
+    fn pending_samples(&self) -> i64 {
+        let at_rate = |samples: u64| (samples * u64::from(self.rate) / u64::from(SAMPLE_RATE)) as i64;
+        i64::from(self.encoder.leading_frames())
+            + at_rate(LIMITER_LOOKAHEAD as u64 + self.blocks * BLOCK_FRAMES as u64)
+            - (self.packets * BLOCK_FRAMES as u64) as i64
+    }
+
+    fn encode(&mut self, mix: &[f32], block_time: Instant, discontinuity: bool) {
+        if block_time < self.started {
+            return;
+        }
+        if discontinuity {
+            // El PCM retenido por AAC pertenece al tramo anterior a la pausa.
+            self.restart();
+        }
+        if self.resync_at.is_some_and(|at| block_time >= at) {
+            // Reancla el reloj manteniendo el retardo del codificador. La grabación
+            // comparte estos paquetes AAC y necesita que sigan siendo contiguos.
+            self.resync_at = None;
+            self.next_sample = None;
+        }
+        if !self.sent_header {
+            (self.sink)(flv::audio_sequence_header());
+            self.sent_header = true;
+        }
+        let next = match self.next_sample {
+            Some(next) => next,
+            None => {
+                let elapsed = block_time.saturating_duration_since(self.started);
+                let sample = (elapsed.as_nanos() * u128::from(self.rate) / 1_000_000_000) as i64;
+                sample - self.pending_samples()
+            }
+        };
+        self.next_sample = Some(next);
+        self.blocks += 1;
+        // AudioToolbox puede consumir varios bloques antes de devolver el primero.
+        // El PTS sigue a la primera muestra del paquete, no a la llamada al codificador.
+        match self.encoder.encode(mix) {
+            Ok(Some(aac)) => {
+                self.failures = 0;
+                if next >= 0 {
+                    let ts_ms = next as u64 * 1000 / u64::from(self.rate);
+                    (self.sink)(flv::audio_frame_track(aac, ts_ms as u32, flv::audio_track(self.rate)));
+                }
+                self.packets += 1;
+                self.next_sample = Some(next + BLOCK_FRAMES as i64);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.failures += 1;
+                if self.failures.is_power_of_two() {
+                    log::warn!("Error del codificador AAC ({} seguidos): {e:#}", self.failures);
+                }
+                // Si reiniciarlo no basta, uno nuevo (si no, el directo sigue sin audio).
+                if self.failures % 8 == 0 {
+                    match aac_encoder(self.rate, self.bitrate_kbps) {
+                        Ok(fresh) => {
+                            self.encoder = fresh;
+                            log::info!("Codificador AAC recreado");
+                        }
+                        Err(e) => log::error!("No se pudo recrear el codificador AAC: {e:#}"),
+                    }
+                }
+                self.restart();
+            }
+        }
+    }
 }
 
 pub struct Mixer {
@@ -598,7 +691,8 @@ pub struct Mixer {
     /// Entradas que van y vienen (audio de las fuentes de vídeo). Se sueltan
     /// solas cuando su dueño desaparece.
     media: Mutex<Vec<Weak<AudioInput>>>,
-    encoding: Mutex<Option<Encoding>>,
+    /// A 48 kHz (la primera) y, si algún destino lo pide, a otra frecuencia.
+    encodings: Mutex<Vec<Encoding>>,
     /// Limitador del máster (ver `voice::Limiter`); sólo lo usa el hilo de audio.
     limiter: Mutex<Limiter>,
     master_peak: [AtomicU32; 2],
@@ -611,7 +705,7 @@ impl Mixer {
             mic: Arc::new(AudioInput::microphone()),
             system: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
-            encoding: Mutex::new(None),
+            encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(true),
@@ -687,62 +781,8 @@ impl Mixer {
                 store_f32(&self.master_peak[ch], peak[ch]);
             }
         }
-        let mut guard = self.encoding.lock();
-        if let Some(enc) = guard.as_mut() {
-            if block_time < enc.started { return; }
-            if discontinuity {
-                // El PCM retenido por AAC pertenece al tramo anterior a la pausa.
-                enc.encoder.reset();
-                enc.next_sample = None;
-                enc.pending_samples = pending_at_start(&enc.encoder);
-            }
-            if enc.resync_at.is_some_and(|at| block_time >= at) {
-                // Reancla el reloj manteniendo el retardo del codificador. La grabación
-                // comparte estos paquetes AAC y necesita que sigan siendo contiguos.
-                enc.resync_at = None;
-                enc.next_sample = None;
-            }
-            if !enc.sent_header {
-                (enc.sink)(flv::audio_sequence_header());
-                enc.sent_header = true;
-            }
-            let next = enc.next_sample.get_or_insert_with(|| {
-                let elapsed = block_time.saturating_duration_since(enc.started);
-                let sample = (elapsed.as_nanos() * u128::from(SAMPLE_RATE) / 1_000_000_000) as i64;
-                sample - enc.pending_samples
-            });
-            // AudioToolbox puede consumir varios bloques antes de devolver el primero.
-            // El PTS sigue a la primera muestra del paquete, no a la llamada al codificador.
-            match enc.encoder.encode(mix) {
-                Ok(Some(aac)) => {
-                    enc.failures = 0;
-                    if *next >= 0 {
-                        let ts_ms = *next as u64 * 1000 / u64::from(SAMPLE_RATE);
-                        (enc.sink)(flv::audio_frame(aac, ts_ms as u32));
-                    }
-                    *next += BLOCK_FRAMES as i64;
-                }
-                Ok(None) => enc.pending_samples += BLOCK_FRAMES as i64,
-                Err(e) => {
-                    enc.failures += 1;
-                    if enc.failures.is_power_of_two() {
-                        log::warn!("Error del codificador AAC ({} seguidos): {e:#}", enc.failures);
-                    }
-                    enc.encoder.reset();
-                    // Si reiniciarlo no basta, uno nuevo (si no, el directo sigue sin audio).
-                    if enc.failures % 8 == 0 {
-                        match aac_encoder(enc.bitrate_kbps) {
-                            Ok(fresh) => {
-                                enc.encoder = fresh;
-                                log::info!("Codificador AAC recreado");
-                            }
-                            Err(e) => log::error!("No se pudo recrear el codificador AAC: {e:#}"),
-                        }
-                    }
-                    enc.next_sample = None;
-                    enc.pending_samples = pending_at_start(&enc.encoder);
-                }
-            }
+        for encoding in self.encodings.lock().iter_mut() {
+            encoding.encode(mix, block_time, discontinuity);
         }
     }
 
@@ -759,18 +799,35 @@ impl Mixer {
     }
 
     pub fn start_encoding(&self, bitrate_kbps: u32, sink: AudioSinkFn) -> Result<Instant> {
-        let encoder = aac_encoder(bitrate_kbps)?;
+        let mut encoding = Encoding::new(SAMPLE_RATE, bitrate_kbps, Instant::now(), sink)?;
+        // Crear el codificador lleva unos ms: el reloj empieza después.
         let started = Instant::now();
-        let pending_samples = pending_at_start(&encoder);
-        *self.encoding.lock() = Some(Encoding {
-            encoder, sink, started, next_sample: None, resync_at: None, pending_samples, sent_header: false,
-            bitrate_kbps, failures: 0,
-        });
+        encoding.started = started;
+        *self.encodings.lock() = vec![encoding];
         Ok(started)
     }
 
+    /// Codifica el mismo audio también a `rate` Hz, con el mismo reloj, hasta
+    /// `stop_encoding`. No hace nada si ya se codifica a esa frecuencia.
+    pub fn add_rate(&self, rate: u32, bitrate_kbps: u32, sink: AudioSinkFn) -> Result<()> {
+        let started = {
+            let encodings = self.encodings.lock();
+            match encodings.first() {
+                Some(first) if encodings.iter().all(|e| e.rate != rate) => first.started,
+                _ => return Ok(()),
+            }
+        };
+        let encoding = Encoding::new(rate, bitrate_kbps, started, sink)?;
+        let mut encodings = self.encodings.lock();
+        // Puede haber cambiado mientras se creaba el codificador.
+        if encodings.first().is_some_and(|e| e.started == started) && encodings.iter().all(|e| e.rate != rate) {
+            encodings.push(encoding);
+        }
+        Ok(())
+    }
+
     pub(super) fn resync(&self, at: Instant) {
-        if let Some(enc) = self.encoding.lock().as_mut() {
+        for enc in self.encodings.lock().iter_mut() {
             // mix_into descarta las muestras vencidas por su PTS. Las futuras
             // ya están alineadas y pueden cruzar la resincronización sin un corte.
             enc.resync_at = Some(at);
@@ -778,7 +835,7 @@ impl Mixer {
     }
 
     pub fn stop_encoding(&self) {
-        *self.encoding.lock() = None;
+        self.encodings.lock().clear();
     }
 
     pub fn shutdown(&self) {
@@ -791,7 +848,7 @@ mod tests {
     use super::*;
 
     fn encode_noise(bitrate_kbps: u32) -> (usize, usize) {
-        let mut enc = aac_encoder(bitrate_kbps).expect("encoder");
+        let mut enc = aac_encoder(SAMPLE_RATE, bitrate_kbps).expect("encoder");
         let (mut produced, mut bytes) = (0, 0);
         let mut seed = 0x2545_F491u32;
         for _ in 0..60 {
@@ -825,7 +882,7 @@ mod tests {
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
         let mixer = Mixer {
             mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-            encoding: Mutex::new(None), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -850,12 +907,42 @@ mod tests {
         }
     }
 
+    /// Instagram recibe el audio a 44,1 kHz: el mismo, con el mismo reloj.
+    #[test]
+    fn a_second_rate_keeps_the_clock_of_the_first() {
+        let mixer = Mixer {
+            mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
+            encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        let epoch = mixer.start_encoding(160, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
+        for _ in 0..2 {
+            let tx = tx2.clone();
+            mixer.add_rate(44_100, 160, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
+        }
+        assert_eq!(mixer.encodings.lock().len(), 2, "una sola vez por frecuencia");
+        let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
+        for i in 0..60 * u64::from(SAMPLE_RATE) / BLOCK_FRAMES as u64 {
+            mixer.process(&mut mix, epoch + sample_duration_u64(i * BLOCK_FRAMES as u64), false);
+        }
+        let packets: Vec<_> = rx.try_iter().collect();
+        assert_eq!(packets.iter().filter(|p| p.header).count(), 1, "la cabecera es la de 48 kHz");
+        let last = [0, 1].map(|track| {
+            let pts: Vec<_> = packets.iter().filter(|p| !p.header && p.track == track).map(|p| p.ts_ms).collect();
+            let steps = if track == 0 { [21, 22] } else { [23, 24] };
+            assert!(pts.windows(2).all(|w| steps.contains(&(w[1] - w[0]))), "sin huecos ni solapes");
+            *pts.last().unwrap()
+        });
+        assert!(last[0].abs_diff(last[1]) < 60, "{last:?}");
+    }
+
     #[test]
     fn manual_resync_keeps_shared_aac_continuous_for_recording() {
         let encode = |resync: bool| {
             let mixer = Mixer {
                 mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
-                encoding: Mutex::new(None), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
             };
             let (tx, rx) = std::sync::mpsc::channel();
             let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
@@ -1049,7 +1136,7 @@ mod tests {
             mic: Arc::new(AudioInput::default()),
             system: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
-            encoding: Mutex::new(None),
+            encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(false),
@@ -1073,7 +1160,7 @@ mod tests {
             mic: Arc::new(AudioInput::default()),
             system: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
-            encoding: Mutex::new(None),
+            encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(false),
@@ -1106,7 +1193,7 @@ mod tests {
             mic: Arc::new(AudioInput::microphone()),
             system: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
-            encoding: Mutex::new(None),
+            encodings: Mutex::default(),
             limiter: Mutex::default(),
             master_peak: [AtomicU32::new(0), AtomicU32::new(0)],
             running: AtomicBool::new(false),

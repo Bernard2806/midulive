@@ -7,6 +7,7 @@
 //! se suman.
 
 use super::api::{self, Client};
+use crate::i18n::tr;
 use crossbeam_channel::{Receiver, Sender};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
@@ -106,10 +107,14 @@ pub struct Message {
     pub text: String,
     /// Super Chat / Super Sticker: importe ya formateado («5,00 €»).
     pub amount: Option<String>,
+    /// Nivel del importe (de 1 a 11): decide su color.
+    pub tier: u64,
     pub owner: bool,
     pub moderator: bool,
     pub member: bool,
     pub verified: bool,
+    /// URL de la foto del autor.
+    pub avatar: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,7 +169,7 @@ pub fn connect(client: Arc<Client>, events: async_channel::Sender<Event>) -> Cha
         });
     if let Err(e) = spawned {
         log::error!("Chat de YouTube: no se pudo crear su hilo: {e}");
-        let _ = report.try_send(Event::Status(Status::Error(format!("sin hilo para el chat: {e}"))));
+        let _ = report.try_send(Event::Status(Status::Error(trf!("sin hilo para el chat: {e}", "could not start the chat thread: {e}"))));
     }
     handle
 }
@@ -275,7 +280,7 @@ impl Poller {
     /// Envía a todos los chats; el mensaje propio se muestra una sola vez.
     fn send(&mut self, live_chat_ids: &[String], text: &str) {
         if live_chat_ids.is_empty() {
-            self.emit(Event::SendFailed("No hay ningún directo activo en YouTube".into()));
+            self.emit(Event::SendFailed(tr("No hay ningún directo activo en YouTube", "There is no active stream on YouTube").into()));
             return;
         }
         let mut shown = false;
@@ -469,7 +474,7 @@ impl Poller {
             }
         }
         if page.offline {
-            self.emit(Event::Notice("El directo de YouTube ha terminado".into()));
+            self.emit(Event::Notice(tr("El directo de YouTube ha terminado", "The YouTube stream has ended").into()));
             return Poll::Ended;
         }
         chat.page_token = page.next_page_token.or(chat.page_token.take());
@@ -483,7 +488,8 @@ impl Poller {
         let Some(first) = chats.first() else { return };
         let title = match chats.len() {
             1 => first.broadcast.title.clone(),
-            n => format!("{} (+{} directo{})", first.broadcast.title, n - 1, if n > 2 { "s" } else { "" }),
+            2 => trf!("{} (+1 directo)", "{} (+1 stream)", first.broadcast.title),
+            n => trf!("{} (+{} directos)", "{} (+{} streams)", first.broadcast.title, n - 1),
         };
         self.emit(Event::Status(Status::Live { title }));
     }
@@ -513,17 +519,21 @@ pub fn parse_item(item: &Value) -> Option<Event> {
     let author = &item["authorDetails"];
     let name = text(&author["displayName"]);
     let display = text(&snippet["displayMessage"]);
-    let message = |text: String, amount: Option<String>| {
+    let paid = |details: &Value| Some((text(&details["amountDisplayString"]), details["tier"].as_u64().unwrap_or(1)));
+    let message = |text: String, paid: Option<(String, u64)>| {
+        let (amount, tier) = paid.unzip();
         Event::Message(Message {
             id: self::text(&item["id"]),
             channel_id: self::text(&author["channelId"]),
             name: name.clone(),
             text,
             amount,
+            tier: tier.unwrap_or(0),
             owner: author["isChatOwner"].as_bool().unwrap_or(false),
             moderator: author["isChatModerator"].as_bool().unwrap_or(false),
             member: author["isChatSponsor"].as_bool().unwrap_or(false),
             verified: author["isVerified"].as_bool().unwrap_or(false),
+            avatar: self::text(&author["profileImageUrl"]),
         })
     };
     match snippet["type"].as_str()? {
@@ -533,12 +543,12 @@ pub fn parse_item(item: &Value) -> Option<Event> {
         }
         "superChatEvent" => {
             let details = &snippet["superChatDetails"];
-            Some(message(text(&details["userComment"]), Some(text(&details["amountDisplayString"]))))
+            Some(message(text(&details["userComment"]), paid(details)))
         }
         "superStickerEvent" => {
             let details = &snippet["superStickerDetails"];
             let alt = text(&details["superStickerMetadata"]["altText"]);
-            Some(message(alt, Some(text(&details["amountDisplayString"]))))
+            Some(message(alt, paid(details)))
         }
         "memberMilestoneChatEvent" => {
             let comment = text(&snippet["memberMilestoneChatDetails"]["userComment"]);
@@ -551,7 +561,7 @@ pub fn parse_item(item: &Value) -> Option<Event> {
             let banned = text(&snippet["userBannedDetails"]["bannedUserDetails"]["channelId"]);
             (!banned.is_empty()).then_some(Event::Banned(banned))
         }
-        "chatEndedEvent" => Some(Event::Notice("El chat de YouTube ha terminado".into())),
+        "chatEndedEvent" => Some(Event::Notice(tr("El chat de YouTube ha terminado", "The YouTube chat has ended").into())),
         _ => None,
     }
 }
@@ -601,9 +611,9 @@ mod tests {
         assert_eq!((m.id.as_str(), m.text.as_str(), m.owner, m.member), ("m1", "hola", true, true));
 
         let item = json!({ "id": "m2", "snippet": { "type": "superChatEvent", "displayMessage": "",
-            "superChatDetails": { "amountDisplayString": "5,00 €", "userComment": "¡Gracias!" } }, "authorDetails": author(false) });
+            "superChatDetails": { "amountDisplayString": "5,00 €", "userComment": "¡Gracias!", "tier": 3 } }, "authorDetails": author(false) });
         let Some(Event::Message(m)) = parse_item(&item) else { panic!() };
-        assert_eq!((m.amount.as_deref(), m.text.as_str()), (Some("5,00 €"), "¡Gracias!"));
+        assert_eq!((m.amount.as_deref(), m.tier, m.text.as_str()), (Some("5,00 €"), 3, "¡Gracias!"));
 
         let item = json!({ "snippet": { "type": "userBannedEvent", "userBannedDetails": { "bannedUserDetails": { "channelId": "UCtroll" } } },
             "authorDetails": author(true) });

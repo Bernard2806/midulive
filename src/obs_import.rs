@@ -686,7 +686,8 @@ impl Importer<'_> {
                         let pixels = (display.pixels.0 as f32, display.pixels.1 as f32);
                         let fit = capture_fit(pixels, self.canvas);
                         let opacity = self.opacity(source);
-                        let kind = SourceKind::Display { display_id: display.id, show_cursor };
+                        let uuid = (!display.uuid.is_empty()).then(|| display.uuid.clone());
+                        let kind = SourceKind::Display { display_id: display.id, show_cursor, uuid };
                         visual(kind, Some(pixels), (fit, fit), opacity)
                     }
                     1 => {
@@ -1378,7 +1379,14 @@ mod tests {
         assert_eq!((page.url.as_str(), page.width, page.height), ("http://localhost:4321/chat", 800, 600));
         assert!(!chat.visible, "oculta como en OBS");
         let screen = &pantalla.sources[0];
-        assert_eq!(screen.kind, SourceKind::Display { display_id: 7, show_cursor: true });
+        assert_eq!(
+            screen.kind,
+            SourceKind::Display {
+                display_id: 7,
+                show_cursor: true,
+                uuid: Some("00D24A4D-6E2A-4563-8F8E-C9F8EE692AA8".into()),
+            }
+        );
         assert_eq!(screen.rect(), (0.0, 0.0, 1920.0, 1080.0));
         let cam = &pantalla.sources[2];
         assert_eq!(cam.kind, SourceKind::Camera { device_id: "0xcam".into() });

@@ -42,8 +42,8 @@ pub fn start_capture(
 ) -> Arc<dyn Any + Send + Sync> {
     use devices::{AvCapture, ScreenCapture, ScreenTarget};
     match key {
-        CaptureKey::Display { id, cursor } => {
-            let target = ScreenTarget::Display { id: *id, cursor: *cursor };
+        CaptureKey::Display { display, cursor } => {
+            let target = ScreenTarget::Display { display: display.clone(), cursor: *cursor };
             Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
         }
         CaptureKey::Window(id) => {

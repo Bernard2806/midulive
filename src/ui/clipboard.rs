@@ -1,6 +1,6 @@
 //! Portapapeles interno de escenas y fuentes.
 //!
-//! Vive dentro de la app (como en OBS): copiar una fuente no pisa el texto
+//! Vive dentro de la app: copiar una fuente no pisa el texto
 //! que el usuario tenga en el portapapeles del sistema.
 
 use crate::config::{Scene, Source, new_id};
@@ -14,8 +14,8 @@ pub enum Clip {
 impl Clip {
     pub fn label(&self) -> String {
         match self {
-            Clip::Scene(scene) => format!("Escena «{}»", scene.name),
-            Clip::Source(source) => format!("Fuente «{}»", source.name),
+            Clip::Scene(scene) => trf!("Escena «{}»", "Scene “{}”", scene.name),
+            Clip::Source(source) => trf!("Fuente «{}»", "Source “{}”", source.name),
         }
     }
 }
@@ -30,16 +30,22 @@ pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     }
     let base = strip_copy_suffix(name);
     (1..)
-        .map(|n| if n == 1 { format!("{base} (copia)") } else { format!("{base} (copia {n})") })
+        .map(|n| if n == 1 { trf!("{base} (copia)", "{base} (copy)") } else { trf!("{base} (copia {n})", "{base} (copy {n})") })
         .find(|candidate| !taken(candidate))
         .expect("siempre hay un nombre libre")
 }
 
+/// Quita el sufijo de copia, en cualquiera de los dos idiomas.
 fn strip_copy_suffix(name: &str) -> &str {
     let Some(rest) = name.strip_suffix(')') else { return name };
-    let Some(open) = rest.rfind(" (copia") else { return name };
-    let tail = &rest[open + " (copia".len()..];
-    if tail.is_empty() || (tail.starts_with(' ') && tail[1..].parse::<u32>().is_ok()) { &name[..open] } else { name }
+    for marker in [" (copia", " (copy"] {
+        let Some(open) = rest.rfind(marker) else { continue };
+        let tail = &rest[open + marker.len()..];
+        if tail.is_empty() || (tail.starts_with(' ') && tail[1..].parse::<u32>().is_ok()) {
+            return &name[..open];
+        }
+    }
+    name
 }
 
 /// Copia de `source` lista para `scene`: id nuevo, nombre libre y, si su

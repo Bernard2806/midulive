@@ -6,6 +6,7 @@ use super::main_view::MainView;
 use super::twitch::{blocking, lucide, status_box};
 use super::{AppIcon, palette};
 use crate::config::{Destination, Platform, YouTubeAccount};
+use crate::i18n::tr;
 use crate::youtube::chat::{self as yt_chat, Event, Status};
 use crate::youtube::{self, api};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -84,7 +85,7 @@ impl YouTube {
         let Some(credentials) = self.credentials(cx) else {
             self.channel = Some(channel);
             self.expired = true;
-            self.status = Status::Error("falta el Client ID de YouTube".into());
+            self.status = Status::Error(tr("falta el Client ID de YouTube", "YouTube Client ID missing").into());
             cx.notify();
             return;
         };
@@ -106,10 +107,12 @@ impl YouTube {
                 name: name.into(),
                 text: text.into(),
                 amount: amount.map(str::to_string),
+                tier: 3,
                 owner: false,
                 moderator,
                 member: !moderator,
                 verified: false,
+                avatar: String::new(),
             })
         };
         self.on_event(message("y1", "Laura", "¡Hola desde YouTube!", None, true), cx);
@@ -187,7 +190,7 @@ impl YouTube {
 
     pub fn begin_login(&mut self, cx: &mut Context<Self>) {
         let Some(youtube::Credentials { id: client_id, secret: client_secret }) = self.credentials(cx) else {
-            self.login = Login::Failed("Falta el Client ID de YouTube.".into());
+            self.login = Login::Failed(tr("Falta el Client ID de YouTube.", "YouTube Client ID missing.").into());
             cx.notify();
             return;
         };
@@ -303,9 +306,15 @@ impl YouTube {
         let name = channel.title.clone();
         self.begin_session(client, channel, true, cx);
         let notification = if key_ok {
-            Notification::success(format!("Conectado como {name}. El chat aparecerá al empezar el directo."))
+            Notification::success(trf!(
+                "Conectado como {name}. El chat aparecerá al empezar el directo.",
+                "Connected as {name}. The chat will appear when the stream starts."
+            ))
         } else {
-            Notification::warning(format!("Conectado como {name}, pero no se pudo leer la clave de emisión."))
+            Notification::warning(trf!(
+                "Conectado como {name}, pero no se pudo leer la clave de emisión.",
+                "Connected as {name}, but the stream key couldn't be read."
+            ))
         };
         self.toast(notification.title("YouTube"), cx);
     }
@@ -488,12 +497,12 @@ impl YouTube {
             (Some(poller), true) => {
                 let sent = poller.send(text.to_string());
                 if !sent {
-                    self.push(Line::Error("YouTube: no se pudo encolar el mensaje".into()), cx);
+                    self.push(Line::Error(tr("YouTube: no se pudo encolar el mensaje", "YouTube: couldn't queue the message").into()), cx);
                 }
                 sent
             }
             _ => {
-                self.push(Line::Error("YouTube: no hay ningún directo activo con chat".into()), cx);
+                self.push(Line::Error(tr("YouTube: no hay ningún directo activo con chat", "YouTube: there's no active live stream with chat").into()), cx);
                 false
             }
         }
@@ -521,10 +530,28 @@ fn to_message(m: yt_chat::Message) -> combined::Message {
         author: m.channel_id,
         name: m.name,
         color: None,
+        emotes: crate::youtube::emojis::find(&m.text)
+            .into_iter()
+            .map(|(range, url)| combined::Emote { range, url })
+            .collect(),
         text: m.text,
         action: false,
         badges,
-        amount: m.amount,
+        label: None,
+        super_chat: m.amount.map(|amount| {
+            // Los colores de YouTube para cada nivel, con el del texto que se lee encima.
+            let (background, color) = match m.tier {
+                0 | 1 => (0x1565C0, 0xFFFFFF),
+                2 => (0x00E5FF, 0x101116),
+                3 => (0x1DE9B6, 0x101116),
+                4 => (0xFFCA28, 0x101116),
+                5 => (0xE65100, 0xFFFFFF),
+                6 => (0xC2185B, 0xFFFFFF),
+                _ => (0xD00000, 0xFFFFFF),
+            };
+            combined::SuperChat { amount, background, color }
+        }),
+        avatar: Some(m.avatar).filter(|url| !url.is_empty()),
     }
 }
 
@@ -580,26 +607,32 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                     .outline()
                     .small()
                     .icon(lucide("external-link"))
-                    .label("Abrir Google Cloud")
+                    .label(tr("Abrir Google Cloud", "Open Google Cloud"))
                     .on_click(|_, _, cx| cx.open_url("https://console.cloud.google.com/apis/credentials")),
             )
-            .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(
+            .child(div().flex_1().min_w_0().text_xs().text_color(muted).child(tr(
                 "Para ver el chat de YouTube, activa la YouTube Data API v3, crea un cliente OAuth «App de escritorio» \
                  y pega arriba su Client ID y su secreto.",
-            ))
+                "To see the YouTube chat, enable the YouTube Data API v3, create a “Desktop app” OAuth client \
+                 and paste its Client ID and secret above.",
+            )))
             .into_any_element();
     }
     let relogging = t.expired && t.login != Login::Idle;
     if let Some(channel) = t.channel.as_ref().filter(|_| !relogging) {
         let (color, title, detail) = if t.expired {
-            (palette::warn(), format!("La sesión de {} ha caducado", channel.title), "Vuelve a conectar para usar el chat de YouTube.".to_string())
+            (
+                palette::warn(),
+                trf!("La sesión de {} ha caducado", "{}'s session has expired", channel.title),
+                tr("Vuelve a conectar para usar el chat de YouTube.", "Reconnect to use the YouTube chat.").to_string(),
+            )
         } else {
             let detail = match &t.status {
-                Status::Live { title } => format!("En directo: {title}"),
-                Status::Waiting => "El chat aparecerá al empezar el directo.".into(),
+                Status::Live { title } => trf!("En directo: {title}", "Live: {title}"),
+                Status::Waiting => tr("El chat aparecerá al empezar el directo.", "The chat will appear when the stream starts.").into(),
                 Status::Error(e) => e.clone(),
             };
-            (palette::ok(), format!("Conectado como {}", channel.title), detail)
+            (palette::ok(), trf!("Conectado como {}", "Connected as {}", channel.title), detail)
         };
         return status_box(color, cx)
             .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
@@ -611,7 +644,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                     .child(div().text_xs().text_color(muted).child(detail)),
             )
             .when(t.expired, |el| {
-                el.child(Button::new("yt-relogin").primary().small().label("Volver a conectar").on_click(act(YouTube::begin_login)))
+                el.child(Button::new("yt-relogin").primary().small().label(tr("Volver a conectar", "Reconnect")).on_click(act(YouTube::begin_login)))
             })
             .when(!t.expired, |el| {
                 let main = main.clone();
@@ -620,7 +653,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                         .ghost()
                         .small()
                         .icon(lucide("panel-right"))
-                        .tooltip("Mostrar el panel de chat")
+                        .tooltip(tr("Mostrar el panel de chat", "Show the chat panel"))
                         .on_click(move |_, _, cx| {
                             main.update(cx, |m, cx| {
                                 m.config.ui.twitch_panel = true;
@@ -629,7 +662,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                         }),
                 )
             })
-            .child(Button::new("yt-logout").ghost().small().label("Desconectar").on_click(act(YouTube::logout)))
+            .child(Button::new("yt-logout").ghost().small().label(tr("Desconectar", "Disconnect")).on_click(act(YouTube::logout)))
             .into_any_element();
     }
     match &t.login {
@@ -643,7 +676,7 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                             .primary()
                             .small()
                             .icon(AppIcon::LogIn.icon())
-                            .label("Conectar con YouTube")
+                            .label(tr("Conectar con YouTube", "Connect to YouTube"))
                             .on_click(act(YouTube::begin_login)),
                     )
                     .child(
@@ -651,7 +684,10 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                             .flex_1()
                             .text_xs()
                             .text_color(muted)
-                            .child("Configura la clave sola y añade el chat de YouTube al panel. O pega la clave a mano:"),
+                            .child(tr(
+                                "Configura la clave sola y añade el chat de YouTube al panel. O pega la clave a mano:",
+                                "Sets up the stream key for you and adds the YouTube chat to the panel. Or paste the key manually:",
+                            )),
                     ),
             )
             .when_some(
@@ -678,7 +714,10 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                 .py_2p5()
                 .rounded(theme.radius)
                 .bg(palette::accent().opacity(0.1))
-                .child(div().text_sm().child("Autoriza Midulive con tu cuenta de Google en el navegador."))
+                .child(div().text_sm().child(tr(
+                    "Autoriza Midulive con tu cuenta de Google en el navegador.",
+                    "Authorize Midulive with your Google account in the browser.",
+                )))
                 .child(
                     h_flex()
                         .gap_2()
@@ -687,16 +726,19 @@ pub fn settings_block(yt: &Entity<YouTube>, main: &Entity<MainView>, cx: &App) -
                                 .outline()
                                 .small()
                                 .icon(lucide("external-link"))
-                                .label("Abrir de nuevo")
+                                .label(tr("Abrir de nuevo", "Open again"))
                                 .on_click(reopen),
                         )
                         .child(div().flex_1())
-                        .child(Button::new("yt-cancel").ghost().small().label("Cancelar").on_click(act(YouTube::cancel_login))),
+                        .child(Button::new("yt-cancel").ghost().small().label(tr("Cancelar", "Cancel")).on_click(act(YouTube::cancel_login))),
                 )
                 .into_any_element()
         }
         Login::Finishing => status_box(palette::accent(), cx)
-            .child(div().text_sm().child("Autorizado. Obteniendo tu canal y la clave de emisión…"))
+            .child(div().text_sm().child(tr(
+                "Autorizado. Obteniendo tu canal y la clave de emisión…",
+                "Authorized. Getting your channel and stream key…",
+            )))
             .child(div().flex_1())
             .child(Button::new("yt-finishing").ghost().small().loading(true).disabled(true))
             .into_any_element(),
@@ -709,6 +751,38 @@ mod tests {
     use crate::config::Config;
     // `gpui_kit::*` también exporta un `test`.
     use core::prelude::v1::test;
+
+    /// De la respuesta de la API de YouTube a lo que pinta la fuente «Chat».
+    #[gpui_kit::test]
+    fn api_messages_reach_the_canvas_chat(cx: &mut TestAppContext) {
+        use serde_json::json;
+        let item = |id: &str, name: &str, snippet: serde_json::Value| {
+            json!({ "kind": "youtube#liveChatMessage", "id": id, "snippet": snippet, "authorDetails": {
+                "channelId": format!("UC{name}"), "displayName": name, "profileImageUrl": "", "isVerified": false,
+                "isChatOwner": false, "isChatSponsor": false, "isChatModerator": false } })
+        };
+        let text = |text: &str| json!({ "type": "textMessageEvent", "displayMessage": text, "textMessageDetails": { "messageText": text } });
+        let items = [
+            item("1", "@laura", text("¡Hola desde YouTube! 👋")),
+            item("2", "@troll", text("spam")),
+            item("3", "@pedro", json!({ "type": "superChatEvent", "displayMessage": "5,00 € de @pedro: \"Gracias\"",
+                "superChatDetails": { "amountDisplayString": "5,00 €", "userComment": "Gracias", "tier": 3 } })),
+            item("4", "@mod", json!({ "type": "userBannedEvent",
+                "userBannedDetails": { "bannedUserDetails": { "channelId": "UC@troll", "displayName": "@troll" } } })),
+        ];
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let youtube = main.read_with(cx, |m, _| m.youtube.clone());
+        youtube.update(cx, |y, cx| y.on_event_batch(items.iter().filter_map(yt_chat::parse_item), cx));
+        main.update(cx, |m, _| {
+            let feed = m.engine.chat_messages();
+            let shown: Vec<_> = feed.iter().map(|m| (m.platform, m.content.name.as_str(), m.content.text.as_str())).collect();
+            assert_eq!(shown.len(), 2, "{shown:?}");
+            assert_eq!(shown[0], (Platform::YouTube, "@laura", "¡Hola desde YouTube! 👋"));
+            assert_eq!(shown[1], (Platform::YouTube, "@pedro · 5,00 €", "Gracias"));
+            assert!(feed[1].content.background.is_some(), "el Super Chat lleva su color");
+            m.engine.shutdown();
+        });
+    }
 
     #[gpui_kit::test]
     fn account_key_never_replaces_the_chosen_one(cx: &mut TestAppContext) {

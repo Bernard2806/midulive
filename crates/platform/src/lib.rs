@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright © 2026 Miguel Ángel Durán (midudev). Additional terms under
+// section 7 of the license (attribution, trademarks): see NOTICE.md.
 //! Capa segura sobre los frameworks de macOS que usa Midulive.
 //!
 //! Todo el código `unsafe` del proyecto vive en este crate: llamadas FFI
@@ -21,6 +24,7 @@ pub mod ci;
 pub mod cm;
 pub mod consts;
 pub mod cv;
+pub mod input;
 pub mod iokit;
 pub mod metal;
 pub mod process;

@@ -7,10 +7,38 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// Pantalla que se captura.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum DisplayRef {
+    /// Fuentes antiguas, sin UUID: el `CGDirectDisplayID`.
+    Id(u32),
+    /// Se busca por su UUID cada vez que se abre: su id cambia si se apaga y
+    /// vuelve, y otra pantalla puede quedarse con el anterior.
+    Uuid(String),
+}
+
+impl DisplayRef {
+    pub fn of(display_id: u32, uuid: Option<&str>) -> Self {
+        match uuid {
+            Some(uuid) if !uuid.is_empty() => DisplayRef::Uuid(uuid.to_string()),
+            _ => DisplayRef::Id(display_id),
+        }
+    }
+
+    /// El id que tiene ahora entre `ids`, si está.
+    pub fn resolve(&self, ids: impl IntoIterator<Item = u32>, uuid_of: impl Fn(u32) -> String) -> Option<u32> {
+        let mut ids = ids.into_iter();
+        match self {
+            DisplayRef::Id(id) => ids.find(|candidate| candidate == id),
+            DisplayRef::Uuid(uuid) => ids.find(|id| uuid_of(*id).eq_ignore_ascii_case(uuid)),
+        }
+    }
+}
+
 /// Identifica una sesión de captura; varias fuentes pueden compartir la misma.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum CaptureKey {
-    Display { id: u32, cursor: bool },
+    Display { display: DisplayRef, cursor: bool },
     Window(u32),
     Camera(String),
     /// Archivo de vídeo (las fuentes con la misma ruta comparten reproducción).
@@ -22,8 +50,8 @@ pub enum CaptureKey {
 impl CaptureKey {
     pub fn for_source(kind: &SourceKind) -> Option<Self> {
         match kind {
-            SourceKind::Display { display_id, show_cursor } => {
-                Some(CaptureKey::Display { id: *display_id, cursor: *show_cursor })
+            SourceKind::Display { display_id, show_cursor, uuid } => {
+                Some(CaptureKey::Display { display: DisplayRef::of(*display_id, uuid.as_deref()), cursor: *show_cursor })
             }
             SourceKind::Window { window_id, .. } => Some(CaptureKey::Window(*window_id)),
             SourceKind::Camera { device_id } => Some(CaptureKey::Camera(device_id.clone())),
@@ -140,6 +168,22 @@ impl MaskedSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displays_are_found_again_by_uuid_after_their_id_changes() {
+        let uuid_of = |id: u32| match id {
+            9 => "AAAA-MSI".to_string(),
+            3 => "BBBB-MSI".to_string(),
+            _ => String::new(),
+        };
+        // Se apagó (era la 2) y volvió como la 9.
+        let screen = DisplayRef::of(2, Some("aaaa-msi"));
+        assert_eq!(screen.resolve([1, 3, 9], uuid_of), Some(9));
+        assert_eq!(screen.resolve([1, 3], uuid_of), None, "si no está, no se captura otra");
+        // Sin UUID sólo vale su id.
+        assert_eq!(DisplayRef::of(2, None).resolve([1, 9], uuid_of), None);
+        assert_eq!(DisplayRef::of(3, Some("")).resolve([1, 3], uuid_of), Some(3));
+    }
 
     #[test]
     fn presentation_uses_the_frame_due_at_the_shared_tick() {

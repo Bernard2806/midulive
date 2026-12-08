@@ -170,6 +170,19 @@ impl History {
         }
     }
 
+    /// Aplica `fix` al estado registrado y a todos los pasos sin crear ninguno:
+    /// para lo que no es una edición del usuario, como el id que macOS da a una
+    /// pantalla. `fix` devuelve si ha cambiado la fuente.
+    pub fn patch(&mut self, fix: impl Fn(&mut Source) -> bool) {
+        let snapshots = std::iter::once(&mut self.base).chain(self.undo.iter_mut()).chain(self.redo.iter_mut());
+        for scene in snapshots.flat_map(|s| s.scenes.iter_mut()) {
+            let mut copy = scene.as_ref().clone();
+            if copy.sources.iter_mut().fold(false, |changed, source| fix(source) | changed) {
+                *scene = Rc::new(copy);
+            }
+        }
+    }
+
     /// Devuelve el estado al que volver. Registra antes cualquier cambio pendiente.
     pub fn undo(&mut self) -> Option<Step> {
         let step = self.undo.pop_back()?;
@@ -278,6 +291,32 @@ mod tests {
         // Un cambio nuevo descarta lo que se podía rehacer.
         h.record(&[scene(1, &[(10, 7.)])], 1, false);
         assert!(!h.can_redo());
+    }
+
+    #[core::prelude::v1::test]
+    fn patches_reach_every_step_without_adding_one() {
+        let s0 = vec![scene(1, &[(10, 0.)])];
+        let s1 = vec![scene(1, &[(10, 50.)])];
+        let s2 = vec![scene(1, &[(10, 80.)])];
+        let mut h = History::new(&s0, 1);
+        h.record(&s1, 1, false);
+        h.record(&s2, 1, false);
+        h.undo();
+        // Algo ajeno a las ediciones cambia la fuente 10 en todas partes.
+        let fix = |s: &mut Source| {
+            let changed = s.name != "Arreglada";
+            s.name = "Arreglada".into();
+            changed
+        };
+        h.patch(fix);
+        let fixed = |mut scenes: Vec<Scene>| {
+            scenes.iter_mut().flat_map(|s| &mut s.sources).for_each(|s| s.name = "Arreglada".into());
+            scenes
+        };
+        assert_eq!(h.redo().unwrap().scenes, fixed(s2.clone()));
+        assert_eq!(h.undo().unwrap().scenes, fixed(s1.clone()));
+        assert_eq!(h.undo().unwrap().scenes, fixed(s0.clone()));
+        assert!(h.undo().is_none(), "no añade pasos");
     }
 
     #[core::prelude::v1::test]

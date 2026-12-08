@@ -66,6 +66,7 @@ statics! {
     objc2_app_kit::NSFontWeightSemibold: NSFontWeight;
     objc2_app_kit::NSFontWeightBold: NSFontWeight;
     objc2_app_kit::NSFontWeightBlack: NSFontWeight;
+    objc2_app_kit::NSFontDescriptorSystemDesignMonospaced: &'static NSFontDescriptorSystemDesign;
     objc2_app_kit::NSFontDescriptorSystemDesignRounded: &'static NSFontDescriptorSystemDesign;
     objc2_app_kit::NSFontDescriptorSystemDesignSerif: &'static NSFontDescriptorSystemDesign;
 }

@@ -1,11 +1,12 @@
 //! Twitch Enhanced Broadcasting: Twitch decide qué calidades codificar (según
 //! el equipo y los lienzos) y las recibe todas por una única conexión RTMP
 //! multipista (Enhanced RTMP v2), en lugar de transcodificarlas en sus
-//! servidores. Mismo protocolo que OBS (frontend/utility/GoLiveAPI_* y
-//! MultitrackVideoOutput.cpp): un POST a GetClientConfiguration antes de emitir.
+//! servidores. Antes de emitir se pide la configuración a Twitch con un POST a
+//! `GetClientConfiguration`.
 
 use super::flv::MediaPacket;
 use crate::config::{Canvas, EncoderKind, H264Profile};
+use crate::i18n::tr;
 use crate::twitch::http::{self, Body};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -77,9 +78,12 @@ pub struct CanvasInfo {
 pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
     let body = post_body(key, canvases);
     let response = http::request("POST", CONFIG_URL, &[], Body::Json(&body))
-        .context("No se pudo pedir la configuración a Twitch")?;
+        .context(tr("No se pudo pedir la configuración a Twitch", "Could not request the configuration from Twitch"))?;
     if !response.ok() {
-        bail!("Twitch respondió {}: {}", response.status, response.error_message());
+        bail!(
+            "{}",
+            trf!("Twitch respondió {}: {}", "Twitch responded {}: {}", response.status, response.error_message())
+        );
     }
     let config: Config = response.json()?;
     plan(config, key, canvases)
@@ -128,7 +132,7 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
                 "arm": cfg!(target_arch = "aarch64"),
                 "armEmulation": false,
             },
-            // Apple Silicon: la GPU es la del SoC (como OBS).
+            // Apple Silicon: la GPU es la del SoC (vendor_id 0x106b es Apple).
             "gpu": [{
                 "model": cpu,
                 "vendor_id": 0x106b,
@@ -236,20 +240,27 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
     let message = config.status.as_ref().and_then(|s| s.html_en_us.as_deref()).map(strip_html);
     let result = config.status.as_ref().map(|s| s.result.as_str()).unwrap_or("success");
     match result {
-        "error" => bail!("{}", message.unwrap_or_else(|| "Twitch no permite Enhanced Broadcasting ahora".into())),
+        "error" => bail!(
+            "{}",
+            message.unwrap_or_else(|| tr(
+                "Twitch no permite Enhanced Broadcasting ahora",
+                "Twitch does not allow Enhanced Broadcasting right now"
+            )
+            .into())
+        ),
         "warning" if config.encoder_configurations.is_empty() => {
-            bail!("{}", message.unwrap_or_else(|| "Twitch no ha devuelto calidades".into()))
+            bail!("{}", message.unwrap_or_else(|| tr("Twitch no ha devuelto calidades", "Twitch returned no qualities").into()))
         }
         _ => {}
     }
     if config.encoder_configurations.is_empty() {
-        bail!("Twitch no ha devuelto calidades que codificar");
+        bail!("{}", tr("Twitch no ha devuelto calidades que codificar", "Twitch returned no qualities to encode"));
     }
     // RTMPS si lo ofrece (Midulive cifra igual que con la ingesta normal).
     let endpoint = ["RTMPS", "RTMP"]
         .iter()
         .find_map(|p| config.ingest_endpoints.iter().find(|e| e.protocol.eq_ignore_ascii_case(p)))
-        .context("Twitch no ha devuelto servidor de ingesta")?;
+        .context(tr("Twitch no ha devuelto servidor de ingesta", "Twitch returned no ingest server"))?;
     let server = endpoint.url_template.split("/{stream_key}").next().unwrap_or_default().trim_end_matches('/');
     super::rtmp::parse_url(server)?;
     let key = endpoint.authentication.as_deref().filter(|a| !a.is_empty()).unwrap_or(user_key);
@@ -258,19 +269,33 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
     let mut tracks = Vec::with_capacity(config.encoder_configurations.len());
     for e in &config.encoder_configurations {
         let Some(canvas) = canvases.get(e.canvas_index) else {
-            bail!("Twitch pidió un lienzo que no existe ({})", e.canvas_index);
+            bail!(
+                "{}",
+                trf!(
+                    "Twitch pidió un lienzo que no existe ({})",
+                    "Twitch asked for a canvas that does not exist ({})",
+                    e.canvas_index
+                )
+            );
         };
-        let kind = encoder_kind(&e.kind).with_context(|| format!("Codificador no soportado: {}", e.kind))?;
+        let kind = encoder_kind(&e.kind).with_context(|| trf!("Codificador no soportado: {}", "Unsupported encoder: {}", e.kind))?;
         let fps = e
             .framerate
             .as_ref()
             .filter(|f| f.numerator > 0 && f.denominator > 0)
             .map_or(canvas.fps, |f| f.numerator / f.denominator);
         if fps == 0 || canvas.fps % fps != 0 {
-            bail!("Twitch pidió {fps} fps con el lienzo a {} fps", canvas.fps);
+            bail!(
+                "{}",
+                trf!(
+                    "Twitch pidió {fps} fps con el lienzo a {} fps",
+                    "Twitch asked for {fps} fps with the canvas at {} fps",
+                    canvas.fps
+                )
+            );
         }
         if e.width == 0 || e.height == 0 || e.settings.bitrate == 0 {
-            bail!("Configuración de calidad incompleta");
+            bail!("{}", tr("Configuración de calidad incompleta", "Incomplete quality configuration"));
         }
         tracks.push(TrackPlan {
             canvas: canvas.canvas,
@@ -288,16 +313,16 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
         });
     }
     if tracks.len() > u8::MAX as usize {
-        bail!("Demasiadas calidades");
+        bail!("{}", tr("Demasiadas calidades", "Too many qualities"));
     }
     let warning = (result == "warning").then_some(message).flatten();
     Ok(Plan { server: server.to_string(), key, tracks, warning })
 }
 
-/// Tipo de codificador de OBS → el de VideoToolbox equivalente. Sólo los de
+/// Tipo de codificador que pide Twitch → el de VideoToolbox equivalente. Sólo los de
 /// VideoToolbox (o el códec a secas): un x264 no se puede cumplir por hardware.
-fn encoder_kind(obs_type: &str) -> Option<EncoderKind> {
-    let t = obs_type.to_ascii_lowercase();
+fn encoder_kind(requested: &str) -> Option<EncoderKind> {
+    let t = requested.to_ascii_lowercase();
     let codec = match t.strip_prefix("com.apple.videotoolbox.videoencoder.") {
         Some(rest) => rest.rsplit('.').next().unwrap_or_default(),
         None => t.as_str(),
@@ -346,7 +371,7 @@ const MAX_WAIT_CAP: Duration = Duration::from_secs(1);
 const WAIT_DECAY_AFTER: Duration = Duration::from_secs(60);
 
 /// Ordena por tiempo los paquetes de varias pistas, que cada codificador
-/// entrega en su propio hilo (OBS también los intercala antes de enviarlos).
+/// entrega en su propio hilo: la conexión multipista los espera en orden de tiempo.
 /// Cada pista llega ya en orden: basta con esperar a tener un paquete de
 /// todas y sacar el más antiguo.
 pub struct Interleaver {

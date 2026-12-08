@@ -2,6 +2,7 @@
 //! Uso: midulive --selftest [rtmp://127.0.0.1:1935/live clave] [--hevc] [--secs N] [--video RUTA]
 //! (con --vertical y --late-vertical, el destino vertical entra y sale en pleno directo)
 //! [--resync] resincroniza dos veces durante la emisión de prueba.
+//! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
@@ -105,7 +106,7 @@ pub fn run(args: &[String]) -> i32 {
         let display_id = args.iter().position(|a| a == "--display-id").and_then(|i| args.get(i + 1)?.parse().ok())
             .or_else(|| devices::list_shareable().displays.first().map(|d| d.id))
             .unwrap_or_else(devices::main_display_id);
-        let display = SourceKind::Display { display_id, show_cursor: true };
+        let display = SourceKind::Display { display_id, show_cursor: true, uuid: None };
         let mut src = Source::new("Pantalla", display, canvas);
         (src.x, src.y, src.w, src.h) = (320.0, 180.0, 640.0, 360.0);
         scene.sources.push(src);
@@ -147,6 +148,10 @@ pub fn run(args: &[String]) -> i32 {
             browser.fps = fps;
         }
         scene.sources.push(Source::new("Navegador", SourceKind::Browser(browser), canvas));
+    }
+    let chat_ms: Option<u64> = value_of("--chat").and_then(|v| v.parse().ok());
+    if chat_ms.is_some() {
+        scene.sources.push(Source::new("Chat", SourceKind::ChatFeed(Default::default()), canvas));
     }
     // Efectos sobre la cámara o el vídeo: círculo con borde y sombra, y quitar el fondo.
     for source in scene.sources.iter_mut().filter(|s| s.kind.supports_background_removal()) {
@@ -194,6 +199,23 @@ pub fn run(args: &[String]) -> i32 {
     engine.set_preview_canvases(&[preview_canvas]);
     let size = config.canvas_size(preview_canvas);
     engine.set_preview_size(preview_canvas, size.0, size.1);
+    if let Some(ms) = chat_ms.filter(|ms| *ms > 0) {
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            let mut messages = std::collections::VecDeque::new();
+            for key in 1..u64::MAX {
+                let platform = if key % 2 == 0 { Platform::Twitch } else { Platform::YouTube };
+                let text = format!("Mensaje número {key} {}", "del chat de prueba ".repeat(key as usize % 5));
+                let content = crate::config::ChatHighlight { key, name: "espectador".into(), color: 0xFF8FB1, text, ..Default::default() };
+                messages.push_back(crate::config::ChatMessage { platform, content });
+                if messages.len() > 100 {
+                    messages.pop_front();
+                }
+                engine.set_chat_messages(messages.iter().cloned().collect());
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        });
+    }
     // Señal de audio de prueba: tono de 440 Hz.
     let mic = engine.mixer().mic.clone();
     let tone = !config.audio.mic_enabled && value_of("--video").is_none();
@@ -212,7 +234,12 @@ pub fn run(args: &[String]) -> i32 {
         }
     });
 
+    // Con el preview ya a la vista, como en la app.
+    engine.preview_seen();
     std::thread::sleep(Duration::from_millis(300));
+    if chat_ms.is_some() && let Some(path) = value_of("--snapshot") {
+        save_png(engine.preview_frame(preview_canvas), &path.replace(".png", "-antes.png"));
+    }
     let path = match engine.start_record(&config) {
         Ok(path) => path,
         Err(e) => {

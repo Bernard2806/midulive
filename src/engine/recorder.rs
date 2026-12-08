@@ -3,6 +3,7 @@
 
 use super::flv::{AAC_LC_48K_STEREO_ASC, MediaPacket, PacketKind, StreamInfo};
 use super::output::{Headers, OutputWorkers};
+use crate::i18n::tr;
 use anyhow::{Context, Result};
 use crossbeam_channel::{Sender, bounded};
 use parking_lot::Mutex;
@@ -53,11 +54,11 @@ impl Recorder {
         request_keyframe: super::video_encoder::KeyframeRequester,
         workers: &OutputWorkers,
     ) -> Result<Self> {
-        std::fs::create_dir_all(dir).with_context(|| format!("No se pudo crear la carpeta {dir}"))?;
+        std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
         let path = unique_path(dir_path, "mp4");
-        let file = File::create(&path).with_context(|| format!("No se pudo crear {}", path.display()))?;
+        let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
         let (tx, rx) = bounded::<MediaPacket>(RECORD_QUEUE_CAPACITY);
@@ -119,7 +120,7 @@ impl Recorder {
                     *error2.lock() = Some(e.to_string());
                 }
             })
-            .context("No se pudo iniciar el hilo de grabación")?;
+            .context(tr("No se pudo iniciar el hilo de grabación", "Could not start the recording thread"))?;
         workers.track(worker);
         Ok(Self { tx, path, bytes, error, dropped: AtomicU64::new(0), delivery })
     }
@@ -182,7 +183,10 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
     let free = stats.f_bavail.saturating_mul(stats.f_frsize);
     if free < MIN_FREE_BYTES {
         let gb = free as f64 / 1e9;
-        return Err(std::io::Error::other(format!("Queda poco espacio en el disco ({gb:.1} GB): grabación cerrada")));
+        return Err(std::io::Error::other(trf!(
+            "Queda poco espacio en el disco ({gb:.1} GB): grabación cerrada",
+            "Low disk space ({gb:.1} GB): recording closed"
+        )));
     }
     Ok(())
 }
@@ -669,7 +673,10 @@ impl<W: Write + Seek + Send + Durable> Container for Mp4Writer<W> {
             return Ok(());
         };
         let size = u32::try_from(data.len()).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "Muestra demasiado grande para la tabla stsz")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                tr("Muestra demasiado grande para la tabla stsz", "Sample too large for the stsz table"),
+            )
         })?;
         self.ensure_mdat_open()?;
         let offset = self.pos;
@@ -789,7 +796,7 @@ impl MovieIndex {
                 // la duración AAC nominal de 1024 muestras.
                 let next = if wire_dts > expected + u64::from(AUDIO_TIMESCALE / 1000) { wire_dts } else { expected };
                 index.audio.timing.push(u32::try_from(next - index.audio_last)
-                    .map_err(|_| std::io::Error::other("Hueco de audio fuera de rango"))?)?;
+                    .map_err(|_| std::io::Error::other(tr("Hueco de audio fuera de rango", "Audio gap out of range")))?)?;
                 index.audio_last = next;
             } else {
                 index.audio_first = Some(wire_dts);

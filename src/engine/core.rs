@@ -3,9 +3,9 @@
 //! Hay hasta dos lienzos: el principal y, opcionalmente, uno vertical con sus
 //! propias posiciones de fuentes. Cada lienzo que se emite (o se graba) tiene
 //! su codificador y su reparto a destinos; el audio se codifica una sola vez y
-//! va a todos.
+//! va a todos (salvo a los que lo piden a otra frecuencia).
 
-use super::audio::Mixer;
+use super::audio::{Mixer, SAMPLE_RATE};
 use super::capture::{CaptureKey, FrameSlot, MaskedSlot};
 use super::compositor::{Compositor, MetalResources, SourceFrame, Target};
 use super::enhanced::{EnhancedState, Interleaver};
@@ -21,6 +21,7 @@ use crate::config::{
     AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, RateControl, Scene, Source,
     SourceKind, TransitionKind, TransitionSettings, VideoSettings,
 };
+use crate::i18n::tr;
 use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
@@ -106,6 +107,16 @@ struct AudioFanout {
 
 impl AudioFanout {
     fn push(&self, pkt: MediaPacket) {
+        if pkt.track != 0 {
+            // A otra frecuencia: sólo para los destinos que la piden, nunca para la
+            // grabación ni para Enhanced Broadcasting.
+            for hub in self.hubs.read().iter().filter(|h| h.interleaver.is_none()) {
+                if let Some(b) = hub.broadcaster.read().as_ref() {
+                    b.push(&pkt);
+                }
+            }
+            return;
+        }
         if pkt.header {
             *self.header.lock() = Some(pkt.clone());
         }
@@ -315,13 +326,19 @@ struct Inner {
     preview: Mutex<[Option<PixelBuffer>; 2]>,
     /// Tamaño en pantalla del preview de cada lienzo.
     preview_size: Mutex<[(u32, u32); 2]>,
-    /// Mensaje del chat que muestran las fuentes «Mensaje del chat».
+    /// Mensaje del chat que muestran las fuentes «Chat individual».
     chat_highlight: Mutex<Option<Arc<crate::config::ChatHighlight>>>,
+    /// Alerta que muestran las fuentes «Alertas de Twitch».
+    twitch_alert: Mutex<Option<Arc<crate::config::TwitchAlert>>>,
+    /// Últimos mensajes, para las fuentes «Chat».
+    chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
     /// Última vez (ns) que la UI pintó el preview; si deja de pintarse (ventana
     /// oculta, pantalla bloqueada) el motor deja de renderizarlo.
     preview_seen_ns: AtomicU64,
     preview_tx: async_channel::Sender<()>,
     native_sizes: Mutex<HashMap<u64, (f32, f32)>>,
+    /// Dónde está el mensaje del chat en cada lienzo (ver `Compositor::chat_rect`).
+    chat_rects: Mutex<[Option<(f32, f32, f32, f32)>; 2]>,
     mixer: Arc<Mixer>,
     /// Serializa la creación y precalentamiento de codificadores fuera de `session.lock()`
     /// para que `Engine::stats()` en la UI nunca espere a VideoToolbox.
@@ -526,9 +543,12 @@ impl Engine {
             preview: Mutex::new([None, None]),
             preview_size: Mutex::new([(960, 540), (540, 960)]),
             chat_highlight: Mutex::new(None),
+            twitch_alert: Mutex::new(None),
+            chat_messages: Mutex::default(),
             preview_seen_ns: AtomicU64::new(super::sys::now_ns()),
             preview_tx,
             native_sizes: Mutex::new(HashMap::new()),
+            chat_rects: Mutex::default(),
             mixer: Mixer::start(),
             pipeline_init: Mutex::new(()),
             session: Mutex::new(None),
@@ -582,9 +602,26 @@ impl Engine {
 
     // ----- escena y captura -----
 
-    /// Muestra (o quita) un mensaje del chat en las fuentes «Mensaje del chat».
+    /// Últimos mensajes del chat, en orden, para las fuentes «Chat».
+    pub fn set_chat_messages(&self, messages: Vec<crate::config::ChatMessage>) {
+        *self.inner.chat_messages.lock() = Arc::new(messages);
+    }
+
+    #[cfg(test)]
+    pub fn chat_messages(&self) -> Arc<Vec<crate::config::ChatMessage>> {
+        self.inner.chat_messages.lock().clone()
+    }
+
+    /// Muestra (o quita) un mensaje del chat en las fuentes «Chat individual».
     pub fn set_chat_highlight(&self, chat: Option<crate::config::ChatHighlight>) {
         *self.inner.chat_highlight.lock() = chat.map(Arc::new);
+        self.inner.scene_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Muestra (o quita) una alerta en las fuentes «Alertas de Twitch»: sólo la
+    /// reciben los codificadores de Twitch (y el preview).
+    pub fn set_twitch_alert(&self, alert: Option<crate::config::TwitchAlert>) {
+        *self.inner.twitch_alert.lock() = alert.map(Arc::new);
         self.inner.scene_version.fetch_add(1, Ordering::Release);
     }
 
@@ -823,6 +860,11 @@ impl Engine {
         super::sys::now_ns().saturating_sub(self.inner.preview_seen_ns.load(Ordering::Relaxed)) < PREVIEW_STALE_NS
     }
 
+    /// Dónde está el mensaje del chat en un lienzo (x, y, ancho, alto), si se ve.
+    pub fn chat_rect(&self, canvas: Canvas) -> Option<(f32, f32, f32, f32)> {
+        self.inner.chat_rects.lock()[ix(canvas)]
+    }
+
     pub fn native_size(&self, source_id: u64) -> Option<(f32, f32)> {
         self.inner.native_sizes.lock().get(&source_id).copied()
     }
@@ -838,6 +880,16 @@ impl Engine {
             *guard = Some(Session { pipelines: [None, None], recording: None, enhanced: None, audio, started });
         }
         Ok(guard.as_mut().expect("sesión creada"))
+    }
+
+    /// Codifica el audio también a la frecuencia que pide cada destino (ver
+    /// `Platform::audio_rate`). Necesita la sesión ya creada.
+    fn ensure_audio_rates(&self, destinations: &[Destination], config: &Config) -> Result<()> {
+        for rate in destinations.iter().map(|d| d.platform.audio_rate()).filter(|r| *r != SAMPLE_RATE) {
+            let Some(audio) = self.inner.session.lock().as_ref().map(|s| s.audio.clone()) else { return Ok(()) };
+            self.inner.mixer.add_rate(rate, config.output.audio_bitrate_kbps, Box::new(move |pkt| audio.push(pkt)))?;
+        }
+        Ok(())
     }
 
     /// Codificador y reparto del lienzo `canvas`, creándolos si hace falta.
@@ -943,7 +995,7 @@ impl Engine {
             let info = self.inner.session.lock().as_ref()
                 .and_then(|s| s.pipelines[0].as_ref())
                 .map(|p| p.info.stream_info());
-            let Some(info) = info else { bail!("No hay sesión de codificación") };
+            let Some(info) = info else { bail!(tr("No hay sesión de codificación", "No encoding session")) };
             return Ok((hub, info, self.keyframe_requester(Canvas::Main)));
         };
         let _init = self.inner.pipeline_init.lock();
@@ -1018,7 +1070,7 @@ impl Engine {
 
     pub fn start_stream(&self, config: &Config) -> Result<()> {
         if !self.inner.running.load(Ordering::Relaxed) {
-            bail!("Midulive se está cerrando");
+            bail!(tr("Midulive se está cerrando", "Midulive is closing"));
         }
         if self.is_streaming() {
             return Ok(());
@@ -1026,7 +1078,10 @@ impl Engine {
         let destinations: Vec<_> =
             config.destinations.iter().filter(|d| d.enabled && d.is_configured()).map(Destination::for_stream).collect();
         if destinations.is_empty() {
-            bail!("No hay destinos activos con servidor y clave. Configúralos en Ajustes → Emisión.");
+            bail!(tr(
+                "No hay destinos activos con servidor y clave. Configúralos en Ajustes → Emisión.",
+                "No active destinations with a server and stream key. Set them up in Settings → Stream.",
+            ));
         }
         // Twitch con Enhanced Broadcasting va por su cuenta (su servidor lo da Twitch).
         let (enhanced, destinations): (Vec<_>, Vec<_>) =
@@ -1048,6 +1103,10 @@ impl Engine {
                     return Err(e);
                 }
             }
+        }
+        if let Err(e) = self.ensure_audio_rates(&destinations, config) {
+            self.end_idle_pipelines();
+            return Err(e);
         }
         for ((canvas, dests), hub) in groups.iter().zip(hubs) {
             let headers = hub.headers.lock().clone();
@@ -1101,7 +1160,7 @@ impl Engine {
             return Ok(());
         }
         if !dest.is_configured() {
-            bail!("{}: falta el servidor o la clave", dest.name);
+            bail!("{}", trf!("{}: falta el servidor o la clave", "{}: missing server or stream key", dest.name));
         }
         let dest = &dest.for_stream();
         if dest.uses_enhanced(config) {
@@ -1119,6 +1178,10 @@ impl Engine {
         super::rtmp::parse_url(&dest.server).map_err(|e| anyhow::anyhow!("{}: {e}", dest.name))?;
         let canvas = config.dest_canvas(dest);
         let hub = self.ensure_pipeline(canvas, config)?;
+        if let Err(e) = self.ensure_audio_rates(std::slice::from_ref(dest), config) {
+            self.end_idle_pipelines();
+            return Err(e);
+        }
         self.limit_bitrate(canvas, dest.platform.max_bitrate_kbps());
         let options = self.broadcast_options(canvas, config);
         let requester = self.keyframe_requester(canvas);
@@ -1214,7 +1277,7 @@ impl Engine {
     /// Graba el lienzo principal.
     pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
         if !self.inner.running.load(Ordering::Relaxed) {
-            bail!("Midulive se está cerrando");
+            bail!(tr("Midulive se está cerrando", "Midulive is closing"));
         }
         if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
             return Ok(path);
@@ -1335,7 +1398,7 @@ impl Engine {
                     canvas: Canvas::Main,
                     kind: recording.kind,
                     hardware: recording.encoder.hardware(),
-                    detail: Some("Grabación".into()),
+                    detail: Some(tr("Grabación", "Recording").into()),
                 });
                 if let Some(r) = recording.hub.recorder.read().as_ref() {
                     stats.record_bytes = r.bytes.load(Ordering::Relaxed);
@@ -1485,7 +1548,7 @@ const PREVIEW_STALE_NS: u64 = 1_500_000_000;
 const PREVIEW_POKE_NS: u64 = 700_000_000;
 
 /// Suavizado de las transiciones (entra y sale despacio).
-fn ease(t: f32) -> f32 {
+pub(super) fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -1588,14 +1651,17 @@ fn submit_scene(
     target: Target,
     preview_size: Option<(u32, u32)>,
 ) -> Option<(super::compositor::PendingRender, Option<Vec<super::compositor::Layer>>)> {
+    // Las de un `compose` anterior ya no valen.
+    comp.take_twitch_layers();
     let Some((from, t, kind)) = from else {
-        let layers = scene.layers(comp, now_ms);
+        let mut layers = scene.layers(comp, now_ms);
+        on_top_in_preview(comp, target, &mut layers);
         let pending = comp
             .submit_frame(&layers, target, preview_size)
             .or_else(|| preview_size.and_then(|_| comp.submit_frame(&layers, target, None)))?;
         return Some((pending, Some(layers)));
     };
-    let (first, second, opacity) = match kind {
+    let (mut first, mut second, opacity) = match kind {
         TransitionKind::FadeToBlack => {
             let (shown, opacity) = if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
             (shown.layers(comp, now_ms), None, opacity)
@@ -1604,9 +1670,25 @@ fn submit_scene(
             (from.layers(comp, now_ms), Some(scene.layers(comp, now_ms)), ease(t))
         }
     };
+    on_top_in_preview(comp, target, second.as_mut().unwrap_or(&mut first));
     let mut submit = |preview| comp.submit_transition(&first, second.as_deref(), opacity, target, preview);
     let pending = submit(preview_size).or_else(|| preview_size.and_then(|_| submit(None)))?;
     Some((pending, None))
+}
+
+/// En el preview sin emisión, lo que sólo va a Twitch se pinta encima de todo,
+/// como en la copia para Twitch. En la salida de programa se queda en `comp`.
+fn on_top_in_preview(comp: &mut Compositor, target: Target, layers: &mut Vec<super::compositor::Layer>) {
+    if matches!(target, Target::Preview(..))
+        && let Some(twitch) = comp.take_twitch_layers()
+    {
+        layers.extend(twitch.layers);
+    }
+}
+
+/// La salida que se ve en el preview: la que lleva lo de Twitch, si la hay.
+fn shown_output<'a>(twitch: &'a Option<(PixelBuffer, bool)>, out: &'a Option<PixelBuffer>) -> Option<&'a PixelBuffer> {
+    twitch.as_ref().map(|(frame, _)| frame).or(out.as_ref())
 }
 
 /// Peticiones de keyframe a un codificador de una sola pista (sin retenerlo).
@@ -1679,6 +1761,9 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         *inner.renderer.lock() = comps[0].renderer();
     }
     let mut outputs: [Option<PixelBuffer>; 2] = [None, None];
+    // La salida con las capas que sólo van a Twitch encima, y si es sólo para el
+    // preview (una prueba). Sin alerta a la vista, `None`.
+    let mut twitch_outputs: [Option<(PixelBuffer, bool)>; 2] = [None, None];
     let mut next = Instant::now();
     let mut last_started = None;
     let mut live_activity = None;
@@ -1734,6 +1819,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             // Nada que renderizar: ventana oculta y sin emisión.
             if was_live.contains(&true) || was_preview.contains(&true) {
                 outputs = [None, None];
+                twitch_outputs = [None, None];
                 *inner.preview.lock() = [None, None];
                 comps[0].clear_images();
                 scenes = [None, None];
@@ -1807,21 +1893,27 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         let is_live = live.each_ref().map(Option::is_some);
         let settings_changed = version != last_version;
         last_version = version;
+        comps.iter_mut().for_each(|comp| comp.set_clock(tick));
         if settings_changed || transition_ended || was_live != is_live || was_preview != preview_target {
             let mut keep = HashMap::new();
             let sources = scene.sources.iter().chain(transition.iter().flat_map(|(from, _, _)| from.sources.iter()));
             for source in sources {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
-                    | SourceKind::Chat(_) | SourceKind::Countdown(_));
+                    | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
+                    | SourceKind::TwitchAlerts(_));
                 let visible = ((is_live[0] || preview_target[0]) && source.visible)
                     || ((is_live[1] || preview_target[1]) && source.layout(Canvas::Vertical).visible);
                 *keep.entry(source.id).or_default() |= rasterized && visible;
             }
             let chat = inner.chat_highlight.lock().clone();
+            let alert = inner.twitch_alert.lock().clone();
             for comp in &mut comps {
                 comp.retain_sources(&keep, chat.clone());
+                comp.set_twitch_alert(alert.clone());
             }
         }
+        let chat_messages = inner.chat_messages.lock().clone();
+        let feeds_changed = comps.each_mut().map(|comp| comp.update_feeds(&chat_messages, any_live));
         let preview_size = *inner.preview_size.lock();
         let mut new_preview: [Option<PixelBuffer>; 2] = [None, None];
 
@@ -1856,6 +1948,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 }
                 if encoder.is_none() && !wants_preview {
                     outputs[i] = None;
+                    twitch_outputs[i] = None;
                     scenes[i] = None;
                     outgoing[i] = None;
                     continue;
@@ -1885,7 +1978,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 let rerender = inputs_changed || refresh || settings_changed || transition_ended || from.is_some()
                     || was_live[i] != is_live[i] || (encoder.is_some() && outputs[i].is_none())
                     || comp.waiting_for_images() || comp.has_fresh_images()
-                    || comp.animating() || comp.needs_chat_settle();
+                    || comp.animating() || comp.needs_chat_settle() || feeds_changed[i];
                 let preview_changed = wants_preview && (!was_preview[i] || preview_size[i] != last_preview_size[i]);
                 if rerender || preview_changed {
                     if encoder.is_some() {
@@ -1893,8 +1986,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                             // VT retiene los frames en vuelo. Suelta nuestra referencia antes de
                             // pedir otro IOSurface para que el pool pueda volver a usarlo.
                             outputs[i] = None;
+                            twitch_outputs[i] = None;
+                            // Con una alerta de Twitch, el preview sale de la copia que la lleva.
+                            let scaled = (wants_preview && !comp.shows_twitch_alert()).then_some(preview_size[i]);
                             let enqueued = time_stage(profile, &mut program, || {
-                                submit_scene(comp, shown, from, wall_ms, Target::Program, wants_preview.then_some(preview_size[i]))
+                                submit_scene(comp, shown, from, wall_ms, Target::Program, scaled)
                             });
                             submitted[i] = match enqueued {
                                 Some((pending, fallback_layers)) => {
@@ -1902,7 +1998,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                                 }
                                 None => Submitted::ProgramFailed { wants_preview },
                             };
-                        } else if wants_preview && let Some(out) = &outputs[i] {
+                        } else if wants_preview && let Some(out) = shown_output(&twitch_outputs[i], &outputs[i]) {
                             let (w, h) = preview_size[i];
                             let layer = comp.full_layer(out.clone(), 1.0);
                             if let Some(pending) = time_stage(profile, &mut preview, || {
@@ -1913,6 +2009,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                         }
                     } else {
                         outputs[i] = None;
+                        twitch_outputs[i] = None;
                         let target = Target::Preview(preview_size[i].0, preview_size[i].1);
                         if let Some((pending, _)) = time_stage(profile, &mut preview, || {
                             submit_scene(comp, shown, from, wall_ms, target, None)
@@ -1927,7 +2024,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             // ambos lienzos (mcm de sus divisores): las calidades de Twitch
             // pueden repartirse entre los dos.
             let align = live.iter().flatten().flat_map(|(encoders, _)| encoders)
-                .fold(1u64, |acc, (_, d)| lcm(acc, u64::from((*d).max(1))));
+                .fold(1u64, |acc, (_, d, _)| lcm(acc, u64::from((*d).max(1))));
             // Fase 2: esperar la finalización en GPU y enviar las salidas a VideoToolbox.
             for (canvas, sub) in Canvas::ALL.into_iter().zip(submitted) {
                 let i = ix(canvas);
@@ -1953,7 +2050,26 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                                 log::warn!("La composición del lienzo {canvas:?} falló ({render_failures} veces)");
                             }
                         }
-                        if wants_preview && new_preview[i].is_none() && let Some(out) = &outputs[i] {
+                        // Lo que sólo va a Twitch, encima de la salida común y en otro
+                        // buffer: los demás destinos y la grabación no lo reciben.
+                        let twitch = comp.take_twitch_layers();
+                        let for_twitch = encoder.as_ref().is_some_and(|(encoders, _)| encoders.iter().any(|e| e.2));
+                        if let (Some(twitch), Some(out)) = (twitch, &outputs[i])
+                            && (wants_preview || (for_twitch && !twitch.preview_only))
+                        {
+                            let mut layers = Vec::with_capacity(twitch.layers.len() + 1);
+                            layers.push(comp.full_layer(out.clone(), 1.0));
+                            layers.extend(twitch.layers);
+                            let scaled = wants_preview.then_some(preview_size[i]);
+                            let variant = time_stage(profile, &mut program, || {
+                                comp.render_frame(&layers, Target::Program, scaled)
+                            });
+                            if let Some((variant, scaled)) = variant {
+                                twitch_outputs[i] = Some((variant, twitch.preview_only));
+                                new_preview[i] = scaled.or(new_preview[i].take());
+                            }
+                        }
+                        if wants_preview && new_preview[i].is_none() && let Some(out) = shown_output(&twitch_outputs[i], &outputs[i]) {
                             let (w, h) = preview_size[i];
                             new_preview[i] = time_stage(profile, &mut preview, || comp.render_preview_from_output(out, w, h));
                         }
@@ -1963,7 +2079,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                         if render_failures.is_power_of_two() {
                             log::warn!("La composición del lienzo {canvas:?} falló ({render_failures} veces)");
                         }
-                        if wants_preview && let Some(out) = &outputs[i] {
+                        comp.take_twitch_layers();
+                        if wants_preview && let Some(out) = shown_output(&twitch_outputs[i], &outputs[i]) {
                             let (w, h) = preview_size[i];
                             new_preview[i] = time_stage(profile, &mut preview, || comp.render_preview_from_output(out, w, h));
                         }
@@ -1977,11 +2094,16 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 if let (Some((encoders, _)), Some(out), Some(started)) = (encoder, &outputs[i], started) {
                     let pts = tick.saturating_duration_since(started).as_millis() as u64;
                     let tick = FrameTick { index: frame_index, fps, align };
+                    let twitch = match &twitch_outputs[i] {
+                        Some((variant, false)) => variant,
+                        _ => out,
+                    };
                     time_stage(profile, &mut submit, || {
-                        for (encoder, divisor) in encoders {
+                        for (encoder, divisor, for_twitch) in encoders {
                             let divisor = (*divisor).max(1) as u64;
                             if frame_index % divisor == 0 {
-                                encoder.encode_at(out, pts, 1000 * divisor / fps as u64, tick);
+                                let frame = if *for_twitch { twitch } else { out };
+                                encoder.encode_at(frame, pts, 1000 * divisor / fps as u64, tick);
                             }
                         }
                     });
@@ -2001,6 +2123,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if transition.is_none() {
             outgoing = [None, None];
         }
+        *inner.chat_rects.lock() = comps.each_ref().map(|comp| comp.chat_rect);
         let sizes_changed = comps.each_mut().map(Compositor::take_sizes_changed);
         if sizes_changed.contains(&true) {
             let mut merged: HashMap<u64, (f32, f32)> = HashMap::new();

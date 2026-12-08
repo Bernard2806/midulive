@@ -1,12 +1,13 @@
-//! Panel lateral, como los que abre OBS al conectar Twitch: el chat combinado
+//! Panel lateral: el chat combinado
 //! de Twitch y YouTube y la información del stream de Twitch.
 
 use super::chat::{self, Chat};
 use super::main_view::MainView;
-use super::twitch::{LANGUAGES, Twitch, lucide};
+use super::twitch::{Twitch, languages, lucide};
 use super::youtube::YouTube;
 use super::{AppIcon, palette};
 use crate::config::Platform;
+use crate::i18n::tr;
 use crate::twitch::api;
 use crate::twitch::chat::ChatStatus;
 use crate::twitch::commands;
@@ -22,6 +23,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 pub const PANEL_WIDTH: f32 = 340.;
@@ -33,7 +37,7 @@ pub fn toggle_button(selected: bool) -> Button {
         .small()
         .icon(AppIcon::MessageSquare.icon())
         .selected(selected)
-        .tooltip("Panel de chat e información del stream")
+        .tooltip(tr("Panel de chat e información del stream", "Chat and stream info panel"))
 }
 
 /// A qué chats se envía lo que se escribe (si están los dos conectados).
@@ -47,13 +51,27 @@ pub enum SendTarget {
 impl SendTarget {
     fn label(self) -> &'static str {
         match self {
-            SendTarget::All => "Twitch y YouTube",
-            SendTarget::Twitch => "Sólo Twitch",
-            SendTarget::YouTube => "Sólo YouTube",
+            SendTarget::All => tr("Twitch y YouTube", "Twitch and YouTube"),
+            SendTarget::Twitch => tr("Sólo Twitch", "Twitch only"),
+            SendTarget::YouTube => tr("Sólo YouTube", "YouTube only"),
         }
     }
 }
 
+/// Textos de ejemplo de los campos: mensaje, título, categoría y etiquetas.
+fn placeholders() -> [&'static str; 4] {
+    [
+        tr("Enviar un mensaje", "Send a message"),
+        tr("Título del directo", "Stream title"),
+        tr("Busca una categoría", "Search for a category"),
+        tr("Español, programacion", "English, programming"),
+    ]
+}
+
+/// Aviso de sesión caducada de cualquiera de los chats.
+fn session_expired() -> &'static str {
+    tr("Sesión caducada: vuelve a conectar en Ajustes → Emisión", "Session expired: reconnect in Settings → Stream")
+}
 
 pub struct LivePanel {
     main: Entity<MainView>,
@@ -77,6 +95,9 @@ pub struct LivePanel {
     /// Sugerencia de comando seleccionada y si el usuario cerró la lista (Esc).
     suggestion_ix: usize,
     suggestions_dismissed: bool,
+    /// Idioma de los textos de ejemplo de los campos (`true`: inglés). Se
+    /// rehacen al pintar si ha cambiado.
+    placeholders_english: bool,
     /// Veces que se ha construido (para comprobar qué se repinta).
     #[cfg(test)]
     renders: usize,
@@ -92,10 +113,11 @@ impl LivePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let message = cx.new(|cx| InputState::new(window, cx).placeholder("Enviar un mensaje"));
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Título del directo"));
-        let category = cx.new(|cx| InputState::new(window, cx).placeholder("Busca una categoría"));
-        let tags = cx.new(|cx| InputState::new(window, cx).placeholder("Español, programacion"));
+        let [message_hint, title_hint, category_hint, tags_hint] = placeholders();
+        let message = cx.new(|cx| InputState::new(window, cx).placeholder(message_hint));
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder(title_hint));
+        let category = cx.new(|cx| InputState::new(window, cx).placeholder(category_hint));
+        let tags = cx.new(|cx| InputState::new(window, cx).placeholder(tags_hint));
         let _subs = vec![
             cx.observe(&chat, |_, _, cx| cx.notify()),
             cx.observe(&youtube, |_, _, cx| cx.notify()),
@@ -143,6 +165,7 @@ impl LivePanel {
             form_error: None,
             suggestion_ix: 0,
             suggestions_dismissed: false,
+            placeholders_english: crate::i18n::is_english(),
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -168,6 +191,19 @@ impl LivePanel {
         self.results.clear();
         self.searching = false;
         self.form_error = None;
+    }
+
+    /// Pone los textos de ejemplo en el idioma actual si ha cambiado desde la última vez.
+    fn sync_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let english = crate::i18n::is_english();
+        if english == self.placeholders_english {
+            return;
+        }
+        self.placeholders_english = english;
+        let inputs = [&self.message, &self.title, &self.category, &self.tags];
+        for (input, text) in inputs.into_iter().zip(placeholders()) {
+            input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
+        }
     }
 
     /// (Twitch, YouTube): chats conectados a los que se puede escribir.
@@ -200,13 +236,13 @@ impl LivePanel {
         if to_twitch {
             sent |= self.twitch.update(cx, |t, cx| t.send_chat(&text, cx));
         } else if command {
-            self.chat.update(cx, |c, cx| c.push(chat::Line::Error("Los comandos sólo funcionan en el chat de Twitch".into()), cx));
+            self.chat.update(cx, |c, cx| c.push(chat::Line::Error(tr("Los comandos sólo funcionan en el chat de Twitch", "Commands only work in the Twitch chat").into()), cx));
         }
         if to_youtube && !command {
             sent |= self.youtube.update(cx, |y, cx| y.send_message(&text, cx));
         }
         if !to_twitch && !to_youtube {
-            self.chat.update(cx, |c, cx| c.push(chat::Line::Error("Conecta Twitch o YouTube para escribir en el chat".into()), cx));
+            self.chat.update(cx, |c, cx| c.push(chat::Line::Error(tr("Conecta Twitch o YouTube para escribir en el chat", "Connect Twitch or YouTube to write in the chat").into()), cx));
         }
         if sent {
             self.message.update(cx, |s, cx| s.set_value("", window, cx));
@@ -283,16 +319,16 @@ impl LivePanel {
     fn form_info(&self, cx: &App) -> Result<api::ChannelInfo, String> {
         let title = self.title.read(cx).value().trim().to_string();
         if title.is_empty() {
-            return Err("El título no puede estar vacío".into());
+            return Err(tr("El título no puede estar vacío", "The title can't be empty").into());
         }
         if title.chars().count() > 140 {
-            return Err("El título admite como máximo 140 caracteres".into());
+            return Err(tr("El título admite como máximo 140 caracteres", "The title can be at most 140 characters").into());
         }
         let category_text = self.category.read(cx).value().trim().to_string();
         let (game_id, game_name) = match &self.category_pick {
             Some(c) => (c.id.clone(), c.name.clone()),
             None if category_text.is_empty() => (String::new(), String::new()),
-            None => return Err("Elige la categoría de la lista de resultados".into()),
+            None => return Err(tr("Elige la categoría de la lista de resultados", "Choose the category from the results list").into()),
         };
         let tags = api::parse_tags(&self.tags.read(cx).value())?;
         Ok(api::ChannelInfo { title, game_id, game_name, broadcaster_language: self.language.clone(), tags })
@@ -307,27 +343,30 @@ impl LivePanel {
 }
 
 impl LivePanel {
-    /// Avisos de estado de cada chat (conectando, sin directo, sesión caducada…).
+    /// Avisos de estado de cada chat (conectando, desconectado, sesión caducada…).
     fn chat_statuses(&self, cx: &App) -> Vec<(Platform, String, Hsla)> {
         let muted = cx.theme().muted_foreground;
         let mut statuses = Vec::new();
         let t = self.twitch.read(cx);
         if t.user.is_some() {
             match &t.chat_status {
-                _ if t.expired => statuses.push((Platform::Twitch, "Sesión caducada: vuelve a conectar en Ajustes → Emisión".into(), palette::warn())),
+                _ if t.expired => statuses.push((Platform::Twitch, session_expired().into(), palette::warn())),
                 ChatStatus::Connected => {}
-                ChatStatus::Connecting => statuses.push((Platform::Twitch, "Conectando al chat…".into(), muted)),
-                ChatStatus::Disconnected(error) => {
-                    statuses.push((Platform::Twitch, format!("Chat desconectado, reintentando… ({error})"), palette::warn()))
+                ChatStatus::Connecting => {
+                    statuses.push((Platform::Twitch, tr("Conectando al chat…", "Connecting to chat…").into(), muted))
                 }
+                ChatStatus::Disconnected(error) => statuses.push((
+                    Platform::Twitch,
+                    trf!("Chat desconectado, reintentando… ({error})", "Chat disconnected, retrying… ({error})"),
+                    palette::warn(),
+                )),
             }
         }
         let y = self.youtube.read(cx);
         if y.channel.is_some() {
             match &y.status {
-                _ if y.expired => statuses.push((Platform::YouTube, "Sesión caducada: vuelve a conectar en Ajustes → Emisión".into(), palette::warn())),
-                YtStatus::Live { .. } => {}
-                YtStatus::Waiting => statuses.push((Platform::YouTube, "El chat aparecerá cuando empiece el directo".into(), muted)),
+                _ if y.expired => statuses.push((Platform::YouTube, session_expired().into(), palette::warn())),
+                YtStatus::Live { .. } | YtStatus::Waiting => {}
                 YtStatus::Error(error) => statuses.push((Platform::YouTube, error.clone(), palette::warn())),
             }
         }
@@ -339,7 +378,15 @@ impl LivePanel {
         let statuses = self.chat_statuses(cx);
         let c = self.chat.read(cx);
         let empty = c.lines().is_empty();
-        let on_stream = c.on_stream_message().map(|m| format!("{}: {}", m.name, m.text));
+        // Los avisos del moderador cuya línea no se ve entera se fijan encima del chat. Se decide
+        // al colocar la lista, en el mismo frame: `alert_rows` apunta dónde ha quedado cada línea.
+        let alert_rows: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>> = Rc::default();
+        let alerts: Vec<(u64, AnyElement)> = c
+            .alerts()
+            .iter()
+            .map(|(key, message)| (*key, chat::pinned_alert(c, *key, message, self.chat.downgrade(), cx)))
+            .collect();
+        let rows = alert_rows.clone();
         let scroller_state = c.scroller.clone();
         let (twitch_ok, youtube_ok) = self.available(cx);
         let writable = (twitch_ok && self.twitch.read(cx).chat_status == ChatStatus::Connected)
@@ -350,21 +397,23 @@ impl LivePanel {
                 return div().into_any_element();
             };
             let c = chat.read(cx);
-            match c.lines().get(ix) {
-                Some(line) => {
-                    let on_stream = c.on_stream == Some(line.key);
-                    chat::chat_line(ix, line, on_stream, twitch.read(cx), chat.downgrade(), cx)
-                }
-                None => div().into_any_element(),
+            let Some(line) = c.lines().get(ix) else { return div().into_any_element() };
+            let row = chat::chat_line(c, line, twitch.read(cx), chat.downgrade(), cx);
+            let key = line.key;
+            if !c.alerts().iter().any(|(alert, _)| *alert == key) {
+                return row;
             }
+            let rows = rows.clone();
+            let note_bounds = canvas(move |bounds, _, _| _ = rows.borrow_mut().insert(key, bounds), |_, _, _, _| {});
+            div().relative().child(row).child(note_bounds.absolute().top_0().left_0().size_full()).into_any_element()
         })
-        .with_jump_button_label("Ir a lo último")
+        .with_jump_button_label(tr("Ir a lo último", "Jump to latest"))
         .with_row_style(StyleRefinement::default().px_2().pb(px(2.)))
         .size_full();
         let send = Button::new("chat-send")
             .primary()
             .icon(AppIcon::Send.icon())
-            .tooltip("Enviar (Intro)")
+            .tooltip(tr("Enviar (Intro)", "Send (Return)"))
             .disabled(!writable)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)));
         v_flex()
@@ -381,31 +430,6 @@ impl LivePanel {
                     .child(super::platform_logo_sized(platform, 12., theme.muted_foreground))
                     .child(div().flex_1().min_w_0().truncate().child(text))
             }))
-            .when_some(on_stream, |el, text| {
-                el.child(
-                    h_flex()
-                        .flex_none()
-                        .gap_2()
-                        .mx_2()
-                        .mt_1()
-                        .pl_2()
-                        .pr_1()
-                        .py_1()
-                        .rounded(theme.radius)
-                        .bg(palette::accent().opacity(0.16))
-                        .child(AppIcon::MonitorUp.icon().small().text_color(palette::accent()))
-                        .child(div().flex_1().min_w_0().text_xs().truncate().child(format!("En el directo · {text}")))
-                        .child(
-                            Button::new("chat-hide-on-stream")
-                                .ghost()
-                                .xsmall()
-                                .label("Quitar")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.chat.update(cx, |c, cx| c.hide_on_stream(cx));
-                                })),
-                        ),
-                )
-            })
             .child(
                 div()
                     .relative()
@@ -430,14 +454,47 @@ impl LivePanel {
                                 .gap_1()
                                 .text_color(theme.muted_foreground)
                                 .child(AppIcon::MessageSquare.icon().with_size(px(24.)))
-                                .child(div().text_sm().child("Bienvenido al chat"))
+                                .child(div().text_sm().child(tr("Bienvenido al chat", "Welcome to the chat")))
                                 .child(
                                     div()
                                         .text_xs()
-                                        .child("Pasa el ratón por un mensaje para mostrarlo en el directo"),
+                                        .child(tr(
+                                            "Haz clic en un mensaje para mostrarlo en el directo",
+                                            "Click a message to show it on stream",
+                                        )),
                                 ),
                         )
-                    }),
+                    })
+                    .child(
+                        canvas(
+                            move |area, window, cx| {
+                                let rows = alert_rows.borrow();
+                                let mut top = area.top();
+                                let mut pinned = Vec::new();
+                                for (key, mut alert) in alerts {
+                                    let seen = |row: &Bounds<Pixels>| row.top() >= top - px(1.) && row.bottom() <= area.bottom() + px(1.);
+                                    if rows.get(&key).is_some_and(seen) {
+                                        continue;
+                                    }
+                                    let space = size(AvailableSpace::Definite(area.size.width), AvailableSpace::MinContent);
+                                    let height = alert.layout_as_root(space, window, cx).height;
+                                    alert.prepaint_at(point(area.left(), top), window, cx);
+                                    top += height;
+                                    pinned.push(alert);
+                                }
+                                pinned
+                            },
+                            |_, pinned, window, cx| {
+                                for mut alert in pinned {
+                                    alert.paint(window, cx);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
             )
             .child(
                 h_flex()
@@ -492,7 +549,7 @@ impl LivePanel {
                 .ghost()
                 .small()
                 .child(logos)
-                .tooltip(format!("Enviar a: {}", current.label()))
+                .tooltip(trf!("Enviar a: {}", "Send to: {}", current.label()))
                 .dropdown_menu(move |mut menu, _, _| {
                     for target in [SendTarget::All, SendTarget::Twitch, SendTarget::YouTube] {
                         let weak = weak.clone();
@@ -632,7 +689,10 @@ impl LivePanel {
                         .pt_1()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("↑↓ elegir · Tab o Intro completar · Esc cerrar"),
+                        .child(tr(
+                            "↑↓ elegir · Tab o Intro completar · Esc cerrar",
+                            "↑↓ select · Tab or Return complete · Esc close",
+                        )),
                 )
                 .into_any_element(),
         )
@@ -650,7 +710,7 @@ impl LivePanel {
         let title_len = self.title.read(cx).value().chars().count();
 
         let mut languages: Vec<(String, String)> =
-            LANGUAGES.iter().map(|(code, name)| (code.to_string(), name.to_string())).collect();
+            languages().iter().map(|(code, name)| (code.to_string(), name.to_string())).collect();
         if !languages.iter().any(|(code, _)| *code == self.language) {
             languages.push((self.language.clone(), self.language.to_uppercase()));
         }
@@ -696,7 +756,7 @@ impl LivePanel {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(h_flex().justify_between().child(label("TÍTULO")).child(
+                    .child(h_flex().justify_between().child(label(tr("TÍTULO", "TITLE"))).child(
                         div().text_xs().text_color(if title_len > 140 { palette::live() } else { muted }).child(format!("{title_len}/140")),
                     ))
                     .child(Input::new(&self.title).small()),
@@ -704,10 +764,10 @@ impl LivePanel {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(label("CATEGORÍA"))
+                    .child(label(tr("CATEGORÍA", "CATEGORY")))
                     .child(Input::new(&self.category).small().prefix(lucide("search").small().text_color(muted)))
-                    .when(self.searching, |el| el.child(div().text_xs().text_color(muted).child("Buscando…")))
-                    .when(no_results, |el| el.child(div().text_xs().text_color(muted).child("Sin resultados")))
+                    .when(self.searching, |el| el.child(div().text_xs().text_color(muted).child(tr("Buscando…", "Searching…"))))
+                    .when(no_results, |el| el.child(div().text_xs().text_color(muted).child(tr("Sin resultados", "No results"))))
                     .when(!self.results.is_empty(), |el| {
                         el.child(
                             v_flex()
@@ -723,31 +783,35 @@ impl LivePanel {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(label("ETIQUETAS"))
+                    .child(label(tr("ETIQUETAS", "TAGS")))
                     .child(Input::new(&self.tags).small())
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("Separadas por comas. Hasta 10, sólo letras y números (máx. 25 caracteres)."),
+                            .child(tr(
+                                "Separadas por comas. Hasta 10, sólo letras y números (máx. 25 caracteres).",
+                                "Comma-separated. Up to 10, letters and numbers only (max. 25 characters).",
+                            )),
                     ),
             )
-            .child(v_flex().gap_1p5().child(label("IDIOMA")).child(h_flex().child(language)))
+            .child(v_flex().gap_1p5().child(label(tr("IDIOMA", "LANGUAGE"))).child(h_flex().child(language)))
             .when_some(notification_url, |el, url| {
                 el.child(
                     v_flex()
                         .gap_1p5()
-                        .child(label("NOTIFICACIÓN DE DIRECTO"))
-                        .child(div().text_xs().text_color(muted).child(
+                        .child(label(tr("NOTIFICACIÓN DE DIRECTO", "GO LIVE NOTIFICATION")))
+                        .child(div().text_xs().text_color(muted).child(tr(
                             "Twitch no deja cambiarla desde aplicaciones externas: se edita en su panel, junto al resto de la información.",
-                        ))
+                            "Twitch doesn't let external apps change it: edit it in its dashboard, along with the rest of the info.",
+                        )))
                         .child(
                             h_flex().child(
                                 Button::new("twitch-notification")
                                     .outline()
                                     .small()
                                     .icon(lucide("external-link"))
-                                    .label("Editar en Twitch")
+                                    .label(tr("Editar en Twitch", "Edit on Twitch"))
                                     .on_click(move |_, _, cx| cx.open_url(&url)),
                             ),
                         ),
@@ -781,7 +845,7 @@ impl LivePanel {
                             .ghost()
                             .small()
                             .icon(lucide("refresh-cw"))
-                            .tooltip("Volver a cargar desde Twitch")
+                            .tooltip(tr("Volver a cargar desde Twitch", "Reload from Twitch"))
                             .disabled(busy)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.twitch.update(cx, |t, cx| t.load_channel(cx));
@@ -792,7 +856,7 @@ impl LivePanel {
                         Button::new("twitch-save")
                             .primary()
                             .small()
-                            .label("Actualizar")
+                            .label(tr("Actualizar", "Update"))
                             .loading(busy)
                             .disabled(busy || !loaded)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
@@ -802,11 +866,12 @@ impl LivePanel {
 }
 
 impl Render for LivePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
         }
+        self.sync_placeholders(window, cx);
         let theme = cx.theme().clone();
         let (twitch_on, youtube_on) = (self.twitch.read(cx).user.is_some(), self.youtube.read(cx).channel.is_some());
         let dot = |ok: bool, expired: bool| if expired { palette::warn() } else if ok { palette::ok() } else { theme.muted_foreground };
@@ -836,14 +901,14 @@ impl Render for LivePanel {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .tooltip("Ocultar el panel")
+                    .tooltip(tr("Ocultar el panel", "Hide the panel"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
             );
         // La información del stream es de Twitch: sin Twitch sólo queda el chat.
         if !twitch_on {
             self.tab = 0;
         }
-        let labels: &[&str] = if twitch_on { &["Chat", "Información del stream"] } else { &["Chat"] };
+        let labels = if twitch_on { vec!["Chat", tr("Información del stream", "Stream info")] } else { vec!["Chat"] };
         let tabs = TabBar::new("chat-panel-tabs")
             .underline()
             .small()
@@ -985,7 +1050,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn on_stream_button_is_centered_on_its_line(cx: &mut TestAppContext) {
+    fn clicking_anywhere_on_a_message_toggles_it_on_stream(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
@@ -1006,9 +1071,200 @@ mod tests {
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
         let mut cx = VisualTestContext::from_window(handle, cx);
         let line = cx.debug_bounds("chat-line-on-stream").expect("línea en el directo");
-        let button = cx.debug_bounds("chat-on-stream-button").expect("botón de la línea");
-        assert_eq!(button.size.height, line.size.height, "la caja del botón ocupa la altura de la línea");
-        assert!(button.right() <= line.right() && button.top() >= line.top(), "{button:?} dentro de {line:?}");
+        let icon = cx.debug_bounds("chat-on-stream-icon").expect("icono de la línea");
+        assert_eq!(icon.size.height, line.size.height, "la caja del icono ocupa la altura de la línea");
+        assert!(icon.right() <= line.right() && icon.top() >= line.top(), "{icon:?} dentro de {line:?}");
+        // Sobre el logo, el texto o el icono: cada clic lo quita o lo vuelve a poner.
+        let y = line.center().y;
+        for (x, shown) in [(line.left() + px(6.), false), (line.center().x, true), (icon.center().x, false)] {
+            cx.simulate_click(point(x, y), Modifiers::default());
+            assert_eq!(chat.read_with(&cx, |c, _| c.on_stream == Some(key)), shown, "clic en x = {x:?}");
+        }
+        // Un enlace se abre sin poner el mensaje en el directo, y no se sale de la fila.
+        chat.update(&mut cx, |c, cx| {
+            let chat::Line::Message(message) = &c.lines()[1].line else { unreachable!() };
+            let mut message = message.clone();
+            message.text = format!("mira esto tan largo que se parte en varias líneas https://midu.dev/{} y fin", "a".repeat(120));
+            c.push(chat::Line::Message(message), cx);
+        });
+        cx.run_until_parked();
+        let link = cx.debug_bounds("chat-link").expect("enlace del mensaje");
+        assert!(link.left() >= line.left() && link.right() <= line.right(), "{link:?} dentro de {line:?}");
+        assert!(link.size.height > px(30.), "un enlace largo se parte: {link:?}");
+        cx.simulate_click(link.center(), Modifiers::default());
+        assert!(cx.opened_url().is_some_and(|url| url.starts_with("https://midu.dev/aaa")));
+        assert!(chat.read_with(&cx, |c, _| c.on_stream.is_none()));
+        main.update(&mut cx, |m, _| m.engine.shutdown());
+    }
+
+    /// Las suscripciones de Twitch salen de una en una en las fuentes «Alertas de
+    /// Twitch», marcadas en el preview; sin esa fuente no se encolan.
+    #[gpui_kit::test]
+    #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+    fn twitch_subscriptions_show_one_alert_at_a_time(cx: &mut TestAppContext) {
+        use crate::config::{TwitchAlertEvent, TwitchAlertStyle};
+        use crate::twitch::chat::{ChatEvent, ChatMessage, NoticeKind};
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let config = config_with_accounts();
+        let (handle, shell) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Shell::new(config, window, cx))
+                })
+            })
+            .expect("open window");
+        let main = shell.read_with(cx, |s, _| s.main().clone());
+        let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
+        twitch.update(cx, |t, cx| t.fake_session(cx));
+        let notice = |cx: &mut TestAppContext, login: &str, kind: NoticeKind, text: &str| {
+            let message = ChatMessage {
+                id: format!("{login}-{text}"),
+                login: login.into(),
+                display_name: login.into(),
+                color: None,
+                text: "¡gracias!".into(),
+                action: false,
+                badges: Vec::new(),
+                emotes: Vec::new(),
+                notice: Some((kind, text.into())),
+            };
+            twitch.update(cx, |t, cx| t.on_chat_event(ChatEvent::Message(message), cx));
+        };
+        let shown = |cx: &mut TestAppContext| chat.read_with(cx, |c, _| c.shown_twitch_alert());
+        let sub = NoticeKind::Subscription { renewal: false };
+
+        notice(cx, "ana", sub, "Suscripción");
+        assert!(shown(cx).is_none(), "sin la fuente no hay alertas");
+
+        main.update(cx, |m, cx| m.add_source("Alertas".into(), SourceKind::TwitchAlerts(TwitchAlertStyle::default()), cx));
+        notice(cx, "ana", sub, "Suscripción");
+        let alert = shown(cx).expect("alerta");
+        assert_eq!((alert.name.as_str(), alert.title.as_str(), alert.event), ("ana", "Suscripción", TwitchAlertEvent::Subscription));
+        assert_eq!(alert.text, "¡gracias!");
+        assert!(!alert.test);
+        // Las suscripciones de un regalo múltiple no avisan una a una; la renovación espera.
+        notice(cx, "luis", NoticeKind::Gift { bundled: true }, "Regala una suscripción a Ana");
+        notice(cx, "eva", NoticeKind::Subscription { renewal: true }, "Suscripción · 3 meses");
+        notice(cx, "raider", NoticeKind::Raid, "Raid con 10 espectadores");
+        assert_eq!(chat.read_with(cx, |c, _| c.queued_twitch_alerts()), 1);
+        assert_eq!(shown(cx).unwrap().name, "ana");
+
+        let duration = Duration::from_secs(TwitchAlertStyle::default().duration_secs.into());
+        cx.executor().advance_clock(duration + Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(shown(cx).map(|a| (a.name, a.event)), Some(("eva".into(), TwitchAlertEvent::Resubscription)));
+        cx.executor().advance_clock(duration + Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(shown(cx).is_none(), "sin más en la cola, se quita");
+
+        // La prueba se ve enseguida y no se emite.
+        chat.update(cx, |c, cx| c.test_twitch_alert(cx));
+        assert!(shown(cx).expect("prueba").test);
+
+        // En el preview, la fuente va marcada como «Sólo Twitch».
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        assert!(cx.debug_bounds("twitch-only").is_some());
+        main.update(&mut cx, |m, _| m.engine.shutdown());
+    }
+
+    /// El aviso del moderador se fija cuando su línea deja de verse; se quita con un clic o solo.
+    #[gpui_kit::test]
+    #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+    fn moderator_alerts_are_pinned_once_out_of_view(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let config = config_with_accounts();
+        let (handle, shell) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Shell::new(config, window, cx))
+                })
+            })
+            .expect("open window");
+        let main = shell.read_with(cx, |s, _| s.main().clone());
+        let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
+        twitch.update(cx, |t, cx| t.fake_session(cx));
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let alert = |cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| {
+                let Line::Message(message) = &c.lines()[0].line else { unreachable!() };
+                let message = chat::Message { name: "pheralb".into(), text: "@midudev no se te oye".into(), ..message.clone() };
+                c.push(Line::Message(message), cx);
+            });
+            cx.run_until_parked();
+        };
+        let fill = |cx: &mut VisualTestContext| {
+            chat.update(cx, |c, cx| c.push_batch((0..80).map(|i| Line::Notice(format!("línea {i}"))), cx));
+            cx.run_until_parked();
+        };
+        alert(&mut cx);
+        assert!(cx.debug_bounds("chat-alert").is_none(), "con la línea a la vista no se fija");
+        fill(&mut cx);
+        let area = cx.debug_bounds("chat-messages").unwrap();
+        let pinned = cx.debug_bounds("chat-alert").expect("aviso fijado");
+        assert!(pinned.top() >= area.top() && pinned.bottom() < area.center().y, "{pinned:?} arriba de {area:?}");
+        cx.simulate_click(pinned.center(), Modifiers::default());
+        assert!(cx.debug_bounds("chat-alert").is_none(), "un clic lo descarta");
+
+        alert(&mut cx);
+        fill(&mut cx);
+        assert!(cx.debug_bounds("chat-alert").is_some());
+        cx.executor().advance_clock(chat::ALERT_TIME + Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("chat-alert").is_none(), "se quita solo");
+        main.update(&mut cx, |m, _| m.engine.shutdown());
+    }
+
+    #[gpui_kit::test]
+    #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+    fn zooms_the_chat_and_hides_the_message_from_the_preview(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            crate::ui::bind_keys(cx);
+        });
+        let config = config_with_accounts();
+        let (handle, shell) = cx
+            .update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    cx.new(|cx| Shell::new(config, window, cx))
+                })
+            })
+            .expect("open window");
+        let main = shell.read_with(cx, |s, _| s.main().clone());
+        let (twitch, chat) = main.read_with(cx, |m, _| (m.twitch.clone(), m.chat.clone()));
+        twitch.update(cx, |t, cx| t.fake_session(cx));
+        let key = chat.read_with(cx, |c, _| c.lines()[1].key);
+        chat.update(cx, |c, cx| c.toggle_on_stream(key, cx));
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        let mut cx = VisualTestContext::from_window(handle, cx);
+        let height = |cx: &mut VisualTestContext| cx.debug_bounds("chat-line-on-stream").unwrap().size.height;
+        let normal = height(&mut cx);
+        cx.simulate_keystrokes("cmd-+ cmd-= cmd-+");
+        assert!(height(&mut cx) > normal, "⌘+ agranda la letra");
+        cx.simulate_keystrokes("cmd-- cmd-- cmd--");
+        assert_eq!(height(&mut cx), normal, "⌘- la reduce");
+
+        // La X de la tarjeta, cuando el motor ya la ha colocado en el lienzo.
+        let start = std::time::Instant::now();
+        let button = loop {
+            cx.update(|window, cx| frame(window, cx));
+            if let Some(bounds) = cx.debug_bounds("hide-chat") {
+                break bounds;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no aparece la X sobre el mensaje");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        cx.simulate_click(button.center(), Modifiers::default());
+        assert!(main.read_with(&cx, |m, _| m.chat_highlight.is_none() && m.selected.is_none()));
+        assert!(cx.debug_bounds("hide-chat").is_none());
         main.update(&mut cx, |m, _| m.engine.shutdown());
     }
 
@@ -1041,11 +1297,16 @@ mod tests {
             assert_eq!(c.lines().len(), 6, "4 líneas de Twitch y 2 de YouTube en el mismo chat");
             // El mensaje del usuario baneado queda marcado como eliminado.
             assert!(c.lines()[2].deleted);
+            // Las fuentes «Chat» reciben los mensajes de ambos, sin los eliminados ni los avisos.
+            let deleted = c.lines()[2].key;
+            let feed = main.read_with(cx, |m, _| m.engine.chat_messages());
+            assert!([Platform::Twitch, Platform::YouTube].iter().all(|p| feed.iter().any(|m| m.platform == *p)));
+            assert!(feed.iter().all(|m| m.content.key != deleted) && feed.is_sorted_by_key(|m| m.content.key));
         });
         // Los dos conectados: aparece el selector de destino.
         assert!(panel.read_with(cx, |p, cx| p.available(cx) == (true, true)));
 
-        // Mostrar un mensaje en el directo añade la fuente «Mensaje del chat» a la escena.
+        // Mostrar un mensaje en el directo añade la fuente «Chat individual» a la escena.
         let key = chat.read_with(cx, |c, _| c.lines()[1].key);
         chat.update(cx, |c, cx| c.toggle_on_stream(key, cx));
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
@@ -1062,19 +1323,25 @@ mod tests {
             assert_eq!(m.config.active_scene().sources.iter().filter(|s| matches!(s.kind, SourceKind::Chat(_))).count(), 1);
             assert!(m.chat_highlight.is_none());
         });
-        // Con mucho chat la línea sale del historial, pero sigue en el directo:
-        // el aviso la muestra y moderar a su autor la quita.
+        // Un Super Chat sale en el directo con su importe y su color.
+        let paid = chat.read_with(cx, |c, _| c.lines()[5].key);
+        chat.update(cx, |c, cx| c.toggle_on_stream(paid, cx));
+        main.read_with(cx, |m, _| {
+            let shown = m.chat_highlight.as_ref().unwrap();
+            assert_eq!((shown.name.as_str(), shown.background), ("Pedro · 5,00 €", Some(0x1DE9B6)));
+        });
+        // Con mucho chat la línea sale del historial, pero sigue en el directo
+        // y moderar a su autor la quita.
         chat.update(cx, |c, cx| c.toggle_on_stream(key, cx));
-        let author = chat.read_with(cx, |c, _| c.on_stream_message().map(|m| m.author.clone())).unwrap();
         chat.update(cx, |c, cx| {
             for i in 0..600 {
                 c.push(super::chat::Line::Notice(format!("línea {i}")), cx);
             }
         });
         assert!(chat.read_with(cx, |c, _| c.lines().iter().all(|l| l.key != key)));
-        assert!(chat.read_with(cx, |c, _| c.on_stream_message().is_some()));
-        chat.update(cx, |c, cx| c.mark_deleted(|m| m.author == author, cx));
-        assert!(chat.read_with(cx, |c, _| c.on_stream.is_none() && c.on_stream_message().is_none()));
+        assert!(main.read_with(cx, |m, _| m.chat_highlight.is_some()));
+        chat.update(cx, |c, cx| c.mark_deleted(|m| m.author == "viewer", cx));
+        assert!(chat.read_with(cx, |c, _| c.on_stream.is_none()));
         assert!(main.read_with(cx, |m, _| m.chat_highlight.is_none()));
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
 

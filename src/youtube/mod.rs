@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod chat;
+pub mod emojis;
 pub mod pkce;
 
 use crate::config::YouTubeClient;
@@ -11,7 +12,7 @@ use crate::config::YouTubeClient;
 /// «App de escritorio» de Google Cloud con la YouTube Data API v3 activada.
 /// En las apps de escritorio el secreto no es confidencial (lo dice Google).
 /// Lo normal es pegarlos en Ajustes → Emisión; también se pueden fijar al
-/// compilar o al ejecutar con
+/// compilar (en el entorno o en `.env.local`, ver `build.rs`) o al ejecutar con
 /// `MIDULIVE_YOUTUBE_CLIENT_ID` y `MIDULIVE_YOUTUBE_CLIENT_SECRET`.
 const CLIENT_ID: &str = "";
 const CLIENT_SECRET: &str = "";

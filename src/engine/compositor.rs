@@ -7,10 +7,14 @@
 //!
 //! CoreImage sólo se usa para rasterizar texto e imágenes una vez (al cambiar).
 
+mod chat_feed;
+mod twitch_alerts;
+
+
 use super::sys::{BufferPool, ColorMatrix, PixelBuffer};
 use crate::config::{
-    ChatHighlight, ChatOverlayStyle, Countdown, CountdownFont, CountdownStyle, CountdownWeight, Mask, Scene, Source,
-    SourceKind, contain,
+    ChatHighlight, ChatMessage, ChatOverlayStyle, Countdown, CountdownFont, CountdownStyle, CountdownWeight, Mask, Scene, Source,
+    SourceKind, TwitchAlert, contain,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -18,7 +22,7 @@ use objc2_app_kit::{
     NSAttributedStringNSExtendedStringDrawing, NSFont, NSGraphicsContext, NSStringDrawingOptions,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGBitmapContextCreateImage, CGColor, CGContext, CGImage};
+use objc2_core_graphics::{CGBitmapContextCreateImage, CGColor, CGContext, CGImage, CGInterpolationQuality};
 use objc2_core_image::CIImage;
 use objc2_core_video::{
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType,
@@ -32,6 +36,7 @@ use platform::consts::{
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
 };
 use platform::metal::RenderEncoderExt;
+use platform::text::{Line, LineFont};
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCommandBufferStatus, MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
@@ -490,6 +495,7 @@ enum ImageDetail {
     Static,
     Countdown { seconds: u64, finished: bool },
     Chat(std::sync::Arc<ChatHighlight>, f32),
+    TwitchAlert(std::sync::Arc<TwitchAlert>, f32),
 }
 
 type Device = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -562,12 +568,30 @@ pub struct Compositor {
     /// Tamaño nativo de cada fuente (según el último frame o recurso cargado).
     pub native_sizes: HashMap<u64, (f32, f32)>,
     sizes_changed: bool,
-    /// Mensaje del chat que pintan las fuentes «Mensaje del chat»; sin él no se ven.
+    /// Mensaje del chat que pintan las fuentes «Chat individual»; sin él no se ven.
     chat: Option<std::sync::Arc<ChatHighlight>>,
-    /// Cuándo llegó ese mensaje: de ahí sale su animación de entrada.
+    /// Cuándo empieza a entrar ese mensaje (al acabar de irse el anterior).
     chat_since: Option<std::time::Instant>,
-    /// Queda por renderizar al menos el fotograma final reposado (`enter == 1.0`).
+    /// Mensaje que se está yendo, desde cuándo y dónde estaba.
+    chat_leaving: Option<(std::sync::Arc<ChatHighlight>, std::time::Instant, ChatPose)>,
+    /// Instante del fotograma que se compone: con él avanzan las animaciones del
+    /// mensaje, a pasos iguales aunque la composición empiece antes o después.
+    clock: std::time::Instant,
+    /// Queda por renderizar al menos el fotograma final reposado (ya dentro o ya fuera).
     chat_settling: bool,
+    /// Dónde queda la tarjeta de ese mensaje en el lienzo (x, y, ancho, alto), ya reposada.
+    pub chat_rect: Option<(f32, f32, f32, f32)>,
+    /// Fuentes «Chat» que se ven en este lienzo y los mensajes que muestran.
+    feeds: HashMap<u64, chat_feed::Feed>,
+    feed_messages: std::sync::Arc<Vec<ChatMessage>>,
+    /// En directo no se enseñan los mensajes de ejemplo.
+    feed_live: bool,
+    /// Alerta que pintan las fuentes «Alertas de Twitch».
+    alert: twitch_alerts::Shown,
+    /// Capas de esas fuentes del último `compose`: no entran en la salida común
+    /// (ver `take_twitch_layers`).
+    twitch_layers: Vec<Layer>,
+    twitch_preview_only: bool,
 }
 
 fn build_pipeline(
@@ -673,7 +697,16 @@ impl Compositor {
             sizes_changed: false,
             chat: None,
             chat_since: None,
+            chat_leaving: None,
+            clock: std::time::Instant::now(),
             chat_settling: false,
+            chat_rect: None,
+            feeds: HashMap::new(),
+            feed_messages: Default::default(),
+            feed_live: false,
+            alert: Default::default(),
+            twitch_layers: Vec::new(),
+            twitch_preview_only: false,
         }
     }
 
@@ -698,6 +731,7 @@ impl Compositor {
         }
         if !program && !preview {
             self.card_pool = None;
+            self.feeds.clear();
             self.in_flight_textures.clear();
             if let Some(cache) = &self.tex_cache {
                 cache.flush();
@@ -726,18 +760,25 @@ impl Compositor {
     /// Conserva el tamaño de las fuentes de ambas escenas para el editor.
     /// Sólo los ids con valor true siguen mostrando una imagen en algún lienzo.
     pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, chat: Option<std::sync::Arc<ChatHighlight>>) {
+        self.feeds.retain(|id, _| keep.get(id) == Some(&true));
         let chat_changed = self.chat != chat;
         let now = std::time::Instant::now();
-        if chat_changed {
-            self.chat_since = chat.is_some().then_some(now);
-            self.chat_settling = chat.is_some();
+        let same_message = matches!((&self.chat, &chat), (Some(old), Some(new)) if old.key == new.key);
+        if chat_changed && !same_message {
+            let pose = self.chat_entrance();
+            if let Some(old) = self.chat.take().filter(|_| pose.opacity > 0.0) {
+                self.chat_leaving = Some((old, self.clock, pose));
+            }
+            let free = self.chat_leaving.as_ref().map_or(self.clock, |(_, since, _)| self.clock.max(*since + CHAT_EXIT));
+            self.chat_since = chat.is_some().then_some(free);
+            self.chat_settling = true;
         }
         self.chat = chat;
         let mut cache = self.cache.borrow_mut();
         cache.retain(|id, entries| {
             if keep.get(id) == Some(&true) {
                 entries.iter_mut().for_each(|e| e.hidden_since = None);
-                return !(chat_changed && entries.iter().any(|e| matches!(e.detail, ImageDetail::Chat(..))));
+                return true;
             }
             // Las cuentas atrás y el chat cambian solos: no merece la pena guardarlos.
             entries.retain(|e| e.detail == ImageDetail::Static && e.raster.is_some());
@@ -772,13 +813,25 @@ impl Compositor {
         mut frame_for: impl FnMut(usize) -> Option<SourceFrame>,
     ) -> Vec<Layer> {
         self.seen_loaded_seq = self.cache.borrow().loaded_seq;
-        let mut saw_chat_source = false;
+        self.chat_rect = None;
         let mut layers = Vec::with_capacity(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+                // Puede seguir viéndose en el otro lienzo: aquí ya no hay que prepararla.
+                self.feeds.remove(&source.id);
                 continue;
             }
             let frame = match &source.kind {
+                SourceKind::TwitchAlerts(style) => {
+                    self.compose_twitch_alerts(source, style);
+                    continue;
+                }
+                SourceKind::ChatFeed(style) => {
+                    self.note_size(source.id, (source.w, source.h));
+                    let feed = self.feeds.entry(source.id).or_insert_with(|| chat_feed::Feed::new(style));
+                    feed.draw(source, style, self.feed_live, &mut layers);
+                    continue;
+                }
                 SourceKind::Color { rgb } => {
                     self.note_size(source.id, (source.w, source.h));
                     layers.push(Layer {
@@ -800,7 +853,7 @@ impl Compositor {
                 }
                 SourceKind::Text { text, size, rgb } => {
                     self.cached(source, ImageDetail::Static, |this| {
-                        this.rasterize_card_pooled(&text_card(text, *size, *rgb)?)
+                        appkit_text(|| this.rasterize_card_pooled(&text_card(text, *size, *rgb)?))
                     })
                     .map(|image| (LayerFrame::Raster(image), None))
                 }
@@ -810,17 +863,29 @@ impl Compositor {
                         finished: countdown.is_finished(now_ms),
                     };
                     self.cached(source, detail, |this| {
-                        this.rasterize_card_pooled(&countdown_card(&countdown.display_text(now_ms), &countdown.style)?)
+                        appkit_text(|| {
+                            this.rasterize_card_pooled(&countdown_card(&countdown.display_text(now_ms), &countdown.style)?)
+                        })
                     })
                     .map(|image| (LayerFrame::Raster(image), None))
                 }
                 SourceKind::Chat(style) => {
-                    saw_chat_source = true;
-                    let Some(chat) = self.chat.clone() else { continue };
+                    let Some((chat, pose)) = self.shown_chat() else {
+                        // Ya se ha ido (o no había): sobra su tarjeta.
+                        self.cache.borrow_mut().remove(&source.id);
+                        continue;
+                    };
                     let wrap = source.w.max(120.0);
+                    let drawing = std::time::Instant::now();
+                    let mut drawn = false;
                     let image = self.cached(source, ImageDetail::Chat(chat.clone(), wrap), |this| {
-                        this.rasterize_card_pooled(&chat_card(&chat, style, wrap)?)
+                        drawn = true;
+                        appkit_text(|| this.rasterize_card_pooled(&chat_card(&chat, style, wrap)?))
                     });
+                    // Lo que tarda en dibujarse no se descuenta de su entrada: no la empieza a saltos.
+                    if drawn && let Some(since) = &mut self.chat_since {
+                        *since += drawing.elapsed();
+                    }
                     let Some(frame) = image else { continue };
                     let (iw, ih) = (frame.buffer.width() as f32, frame.buffer.height() as f32);
                     if iw < 1.0 || ih < 1.0 {
@@ -829,24 +894,26 @@ impl Compositor {
                     self.note_size(source.id, (iw, ih));
                     // Si no cabe en su rectángulo, se reduce.
                     let fit = (source.w / iw).min(source.h / ih).min(1.0);
-                    // Al llegar sube desde algo más abajo, crece un poco y aparece.
-                    let enter = self.chat_entrance();
-                    if enter >= 1.0 {
-                        self.chat_settling = false;
-                    }
-                    let scale = fit * (0.94 + 0.06 * enter);
-                    let rise = (1.0 - enter) * (ih * fit * 0.4).clamp(16.0, 80.0);
-                    let opacity = source.opacity * enter;
-                    let (w, h) = (iw * scale, ih * scale);
+                    // Sólo se desplaza: cambiar el tamaño del texto en cada fotograma lo hace temblar.
+                    let opacity = source.opacity * pose.opacity;
                     // En horizontal va pegado al borde inferior izquierdo del rectángulo (crece
                     // hacia arriba); en vertical, centrado en él.
-                    let (x, y) = if self.canvas.1 > self.canvas.0 {
-                        (source.x + (source.w - w) / 2.0, source.y + (source.h - h) / 2.0 + rise)
-                    } else {
-                        (source.x, source.y + source.h - h + rise)
+                    let vertical = self.canvas.1 > self.canvas.0;
+                    let place = |w: f32, h: f32| {
+                        if vertical {
+                            (source.x + (source.w - w) / 2.0, source.y + (source.h - h) / 2.0)
+                        } else {
+                            (source.x, source.y + source.h - h)
+                        }
                     };
+                    let (w, h) = (iw * fit, ih * fit);
+                    let (x, y) = place(w, h);
+                    if self.chat.is_some() {
+                        self.chat_rect = Some((x, y, w, h));
+                    }
+                    let y = y + pose.drop * (h * 0.4).clamp(16.0, 64.0);
                     // Sombra suave con la forma de la tarjeta, para que se lea sobre lo que tape.
-                    let size = style.size.clamp(8.0, 400.0) * scale;
+                    let size = style.size.clamp(8.0, 400.0) * fit;
                     let radius = (size as f64 * CHAT_RADIUS) as f32;
                     let blur = (size * 0.6).clamp(6.0, 48.0);
                     layers.push(Layer {
@@ -935,9 +1002,9 @@ impl Compositor {
                 fx: LayerFx { person, shape: shaped.then_some(shape), shadow: None },
             });
         }
-        if !saw_chat_source {
-            self.chat_settling = false;
-        }
+        // Con la animación acabada, esto ya es su estado final.
+        self.chat_settling &= self.chat_animating();
+        self.alert.settling &= self.alert.animating(self.clock);
         layers
     }
 
@@ -951,9 +1018,15 @@ impl Compositor {
             if let Some(hit) = entries.iter().find(|e| e.kind == source.kind && e.detail == detail) {
                 return hit.raster.clone();
             }
-            // Sólo el chat tiene dos variantes simultáneas (ancho por lienzo).
-            // Suelta el segundo anterior de la cuenta atrás antes de rasterizar el nuevo.
-            entries.retain(|e| matches!(detail, ImageDetail::Chat(..)) && e.kind == source.kind);
+            // Sólo el chat y las alertas tienen dos variantes simultáneas (ancho por lienzo).
+            // Suelta el mensaje o el segundo de la cuenta atrás anterior antes de rasterizar el nuevo.
+            entries.retain(|e| match (&e.detail, &detail) {
+                (ImageDetail::Chat(old, _), ImageDetail::Chat(new, _)) => old == new && e.kind == source.kind,
+                (ImageDetail::TwitchAlert(old, _), ImageDetail::TwitchAlert(new, _)) => {
+                    old == new && e.kind == source.kind
+                }
+                _ => false,
+            });
             if entries.len() == 2 {
                 entries.remove(0);
             }
@@ -1029,22 +1102,58 @@ impl Compositor {
         self.cache.borrow().loaded_seq != self.seen_loaded_seq
     }
 
-    /// Cuánto ha entrado el mensaje del chat: de 0 a 1, frenando al final.
-    fn chat_entrance(&self) -> f32 {
-        let Some(since) = self.chat_since else { return 1.0 };
-        let t = (since.elapsed().as_secs_f32() / CHAT_ENTRANCE.as_secs_f32()).min(1.0);
-        1.0 - (1.0 - t).powi(3)
+    /// Pone en hora las animaciones del mensaje del chat: `tick` es el instante del fotograma.
+    pub fn set_clock(&mut self, tick: std::time::Instant) {
+        self.clock = tick;
     }
 
-    /// El mensaje del chat sigue entrando: hay que componer cada frame aunque
-    /// no cambie nada más.
+    /// Por dónde va la entrada del mensaje del chat.
+    fn chat_entrance(&self) -> ChatPose {
+        self.chat_since.map_or(ChatPose::RESTED, |since| ChatPose::entering(self.clock.saturating_duration_since(since)))
+    }
+
+    /// El mensaje del chat que toca pintar y dónde: el que se está yendo o, en
+    /// cuanto deja el sitio, el actual.
+    fn shown_chat(&self) -> Option<(std::sync::Arc<ChatHighlight>, ChatPose)> {
+        if let Some((chat, since, from)) = &self.chat_leaving
+            && let Some(pose) = from.leaving(self.clock.saturating_duration_since(*since))
+        {
+            return Some((chat.clone(), pose));
+        }
+        self.chat.as_ref().map(|chat| (chat.clone(), self.chat_entrance()))
+    }
+
+    /// El mensaje del chat o la alerta de Twitch siguen entrando o saliendo: hay
+    /// que componer cada frame aunque no cambie nada más.
     pub fn animating(&self) -> bool {
-        self.chat.is_some() && self.chat_since.is_some_and(|since| since.elapsed() < CHAT_ENTRANCE)
+        self.chat_animating() || self.alert.animating(self.clock)
     }
 
-    /// Sigue pendiente de componer el estado final reposado (`enter == 1.0`).
+    fn chat_animating(&self) -> bool {
+        match &self.chat {
+            Some(_) => self.chat_since.is_some_and(|since| self.clock < since + CHAT_ENTRANCE),
+            None => self.chat_leaving.as_ref().is_some_and(|(_, since, _)| self.clock < *since + CHAT_EXIT),
+        }
+    }
+
+    /// Pone al día las fuentes «Chat» con los últimos mensajes. Devuelve si hay
+    /// que volver a componer. Se llama en cada tick: sin novedades no hace nada.
+    pub fn update_feeds(&mut self, messages: &std::sync::Arc<Vec<ChatMessage>>, live: bool) -> bool {
+        let changed = live != self.feed_live || !std::sync::Arc::ptr_eq(messages, &self.feed_messages);
+        if changed {
+            self.feed_messages = messages.clone();
+            self.feed_live = live;
+        }
+        let mut render = false;
+        for feed in self.feeds.values_mut() {
+            render |= feed.update(messages, live, changed);
+        }
+        render
+    }
+
+    /// Sigue pendiente de componer el estado final reposado (dentro o fuera del todo).
     pub fn needs_chat_settle(&self) -> bool {
-        self.chat.is_some() && self.chat_settling
+        self.chat_settling || self.alert.settling
     }
 
     fn rasterize_card_pooled(&mut self, card: &Card) -> Option<PixelBuffer> {
@@ -1568,10 +1677,17 @@ pub fn image_size(path: &str) -> Option<(f32, f32)> {
 // como haría CoreImage. Las cajas siguen saliendo del generador de CoreImage
 // (medir no necesita contexto), así que los tamaños no cambian.
 
-/// Texto listo para dibujar con su caja (la que le da CoreImage).
+/// Texto listo para dibujar con su caja.
 struct TextBlock {
-    string: Retained<NSAttributedString>,
+    content: TextContent,
     extent: CGRect,
+}
+
+enum TextContent {
+    /// Con AppKit y la caja que le da CoreImage. No vale en segundo plano.
+    AppKit(Retained<NSAttributedString>),
+    /// Una línea de Core Text.
+    Line(Line),
 }
 
 /// Rectángulo redondeado relleno de un color.
@@ -1593,22 +1709,51 @@ impl Fill {
 /// encima, en coordenadas con el origen abajo a la izquierda (como CoreImage).
 struct Card {
     size: (f64, f64),
-    /// Se pintan en orden, antes que los textos.
+    /// Se pintan en orden, antes que las imágenes y los textos.
     fills: Vec<Fill>,
+    images: Vec<CardImage>,
     /// Cada texto con la esquina inferior izquierda de su caja.
     texts: Vec<(TextBlock, CGPoint)>,
+    /// Desenfoque de la sombra de imágenes y textos (0 = sin sombra).
+    shadow: f64,
+}
+
+struct CardImage {
+    image: CFRetained<CGImage>,
+    rect: CGRect,
+    radius: f64,
+}
+
+impl CardImage {
+    /// `image` entera y centrada en `area`, sin deformarla.
+    fn contained(image: CFRetained<CGImage>, area: CGRect) -> Self {
+        let (iw, ih) = (CGImage::width(Some(&image)).max(1) as f64, CGImage::height(Some(&image)).max(1) as f64);
+        let scale = (area.size.width / iw).min(area.size.height / ih);
+        let (w, h) = (iw * scale, ih * scale);
+        let origin =
+            CGPoint::new(area.origin.x + (area.size.width - w) / 2.0, area.origin.y + (area.size.height - h) / 2.0);
+        Self { image, rect: CGRect::new(origin, CGSize::new(w, h)), radius: 0.0 }
+    }
 }
 
 impl Card {
     /// Un texto suelto, del tamaño de su caja.
     fn text(block: TextBlock) -> Self {
         let size = (block.extent.size.width.ceil(), block.extent.size.height.ceil());
-        Self { size, fills: Vec::new(), texts: vec![(block, CGPoint::new(0.0, 0.0))] }
+        Self { size, fills: Vec::new(), images: Vec::new(), texts: vec![(block, CGPoint::new(0.0, 0.0))], shadow: 0.0 }
     }
 
     fn pixel_size(&self) -> (f32, f32) {
         (self.size.0.ceil() as f32, self.size.1.ceil() as f32)
     }
+}
+
+/// Crea, mide o dibuja textos de AppKit, de uno en uno: si dos hilos sueltan una
+/// `NSFont` a la vez (la interfaz también mide cuentas atrás), el proceso puede caer.
+fn appkit_text<T>(work: impl FnOnce() -> T) -> T {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    objc2::rc::autoreleasepool(|_| work())
 }
 
 fn attributed(text: &str, font: &NSFont, rgb: u32) -> Retained<NSAttributedString> {
@@ -1621,7 +1766,17 @@ fn text_block(text: &str, font: &NSFont, rgb: u32) -> Option<TextBlock> {
     }
     let string = attributed(text, font, rgb);
     let extent = platform::ci::text_image(&string)?.bounds();
-    Some(TextBlock { string, extent })
+    Some(TextBlock { content: TextContent::AppKit(string), extent })
+}
+
+/// Como `text_block`, en una línea y desde cualquier hilo.
+fn line_block(text: &str, font: &LineFont, rgb: u32) -> Option<TextBlock> {
+    if text.is_empty() {
+        return None;
+    }
+    let line = Line::new(text, font, rgb)?;
+    let extent = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(line.width, line.height));
+    Some(TextBlock { content: TextContent::Line(line), extent })
 }
 
 fn text_card(text: &str, size: f32, rgb: u32) -> Option<Card> {
@@ -1641,11 +1796,15 @@ fn bgra_context(w: usize, h: usize) -> Option<CFRetained<CGContext>> {
 fn draw_text(ctx: &CGContext, block: &TextBlock, origin: CGPoint) {
     CGContext::set_should_smooth_fonts(Some(ctx), false);
     CGContext::set_allows_font_smoothing(Some(ctx), false);
+    let string = match &block.content {
+        TextContent::AppKit(string) => string,
+        TextContent::Line(line) => return line.draw(ctx, origin),
+    };
     let graphics = NSGraphicsContext::graphicsContextWithCGContext_flipped(ctx, false);
     let previous = NSGraphicsContext::currentContext();
     NSGraphicsContext::setCurrentContext(Some(&graphics));
     let size = CGSize::new(block.extent.size.width.ceil(), block.extent.size.height.ceil());
-    block.string.drawWithRect_options_context(
+    string.drawWithRect_options_context(
         CGRect::new(origin, size),
         NSStringDrawingOptions::UsesLineFragmentOrigin,
         None,
@@ -1668,6 +1827,46 @@ fn rasterize_card(card: &Card) -> Option<PixelBuffer> {
     rasterize_card_with_pool(card, &mut pool)
 }
 
+/// Pinta los fondos, las imágenes y los textos de `card`.
+fn paint_card(ctx: &CGContext, card: &Card) {
+    for &Fill { rect, rgb, alpha, radius } in &card.fills {
+        let color = CGColor::new_srgb(
+            ((rgb >> 16) & 0xFF) as f64 / 255.0,
+            ((rgb >> 8) & 0xFF) as f64 / 255.0,
+            (rgb & 0xFF) as f64 / 255.0,
+            alpha,
+        );
+        let radius = radius.clamp(0.0, rect.size.width.min(rect.size.height) / 2.0);
+        let path = platform::cg::rounded_rect(rect, radius);
+        CGContext::set_fill_color_with_color(Some(ctx), Some(&color));
+        CGContext::add_path(Some(ctx), Some(&path));
+        CGContext::fill_path(Some(ctx));
+    }
+    CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
+    if card.shadow > 0.0 {
+        let color = CGColor::new_srgb(0.0, 0.0, 0.0, 0.9);
+        CGContext::set_shadow_with_color(Some(ctx), CGSize::new(0.0, -card.shadow * 0.25), card.shadow, Some(&color));
+    }
+    for CardImage { image, rect, radius } in &card.images {
+        CGContext::save_g_state(Some(ctx));
+        if *radius > 0.0 {
+            CGContext::add_path(Some(ctx), Some(&platform::cg::rounded_rect(*rect, *radius)));
+            CGContext::clip(Some(ctx));
+        }
+        CGContext::draw_image(Some(ctx), *rect, Some(image));
+        CGContext::restore_g_state(Some(ctx));
+    }
+    for (block, origin) in &card.texts {
+        if matches!(block.content, TextContent::Line(_)) {
+            draw_text(ctx, block, *origin);
+            continue;
+        }
+        let Some(bitmap) = text_bitmap(block) else { continue };
+        let size = CGSize::new(block.extent.size.width.ceil(), block.extent.size.height.ceil());
+        CGContext::draw_image(Some(ctx), CGRect::new(*origin, size), Some(&bitmap));
+    }
+}
+
 fn rasterize_card_with_pool(card: &Card, cached_pool: &mut Option<BufferPool>) -> Option<PixelBuffer> {
     let (w, h) = (card.size.0.ceil(), card.size.1.ceil());
     if !(w.is_finite() && h.is_finite()) || w < 1.0 || h < 1.0 || w > 16384.0 || h > 16384.0 {
@@ -1675,30 +1874,13 @@ fn rasterize_card_with_pool(card: &Card, cached_pool: &mut Option<BufferPool>) -
     }
     let (wu, hu) = (w as usize, h as usize);
     // Para la composición: el resultado en luz lineal (16 bits, como CoreImage).
-    let composed = if card.fills.is_empty() && card.texts.len() == 1 {
+    let composed = if card.fills.is_empty() && card.images.is_empty() && card.texts.len() == 1 && card.shadow <= 0.0 {
         None
     } else {
         let linear = platform::cg::extended_linear_srgb()?;
         // kCGImageAlphaPremultipliedLast | kCGBitmapFloatComponents | kCGBitmapByteOrder16Little.
         let ctx = platform::cg::bitmap_context(wu, hu, 16, &linear, 1 | (1 << 8) | (1 << 12))?;
-        for &Fill { rect, rgb, alpha, radius } in &card.fills {
-            let color = CGColor::new_srgb(
-                ((rgb >> 16) & 0xFF) as f64 / 255.0,
-                ((rgb >> 8) & 0xFF) as f64 / 255.0,
-                (rgb & 0xFF) as f64 / 255.0,
-                alpha,
-            );
-            let radius = radius.clamp(0.0, rect.size.width.min(rect.size.height) / 2.0);
-            let path = platform::cg::rounded_rect(rect, radius);
-            CGContext::set_fill_color_with_color(Some(&ctx), Some(&color));
-            CGContext::add_path(Some(&ctx), Some(&path));
-            CGContext::fill_path(Some(&ctx));
-        }
-        for (block, origin) in &card.texts {
-            let Some(bitmap) = text_bitmap(block) else { continue };
-            let size = CGSize::new(block.extent.size.width.ceil(), block.extent.size.height.ceil());
-            CGContext::draw_image(Some(&ctx), CGRect::new(*origin, size), Some(&bitmap));
-        }
+        paint_card(&ctx, card);
         Some(CGBitmapContextCreateImage(Some(&ctx))?)
     };
     let image = match composed {
@@ -1725,55 +1907,76 @@ fn rasterize_card_with_pool(card: &Card, cached_pool: &mut Option<BufferPool>) -
 // ---------- Mensaje del chat ----------
 
 /// Reparte `text` en líneas que no superan `max` según `measure`. Las palabras
-/// más largas que una línea se parten por caracteres.
+/// más largas que una línea se parten por caracteres. Busca cada corte por
+/// bisección: medir texto es lo que más cuesta, y un enlace o un mensaje de spam
+/// de cientos de caracteres no puede costar una medida por carácter.
 fn wrap_lines(text: &str, max: f64, mut measure: impl FnMut(&str) -> f64) -> Vec<String> {
+    // El mayor `n` de `1..=len` con el que cabe `text(n)`; 0 si no cabe ninguno.
+    let mut longest = |len: usize, text: &dyn Fn(usize) -> String| {
+        let (mut lo, mut hi, mut mid) = (0, len, len);
+        while lo < hi {
+            if measure(&text(mid)) <= max { lo = mid } else { hi = mid - 1 }
+            mid = (lo + hi).div_ceil(2);
+        }
+        lo
+    };
     let mut lines = Vec::new();
     for paragraph in text.lines() {
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if measure(&candidate) <= max {
-                line = candidate;
+        let mut words: std::collections::VecDeque<String> = paragraph.split_whitespace().map(String::from).collect();
+        while !words.is_empty() {
+            let line = |n: usize| words.range(..n).map(String::as_str).collect::<Vec<_>>().join(" ");
+            let fit = longest(words.len(), &line);
+            if fit > 0 {
+                lines.push(line(fit));
+                words.drain(..fit);
                 continue;
             }
-            if !line.is_empty() {
-                lines.push(std::mem::take(&mut line));
+            // No cabe ni una palabra: lo que quepa de ella, y el resto sigue en la siguiente línea.
+            let chars: Vec<char> = words.pop_front().unwrap_or_default().chars().collect();
+            let fit = longest(chars.len(), &|n| chars[..n].iter().collect()).max(1);
+            lines.push(chars.iter().take(fit).collect());
+            if fit < chars.len() {
+                words.push_front(chars[fit..].iter().collect());
             }
-            if measure(word) <= max {
-                line = word.to_string();
-                continue;
-            }
-            // La palabra no cabe en una línea: se parte en los trozos más largos que
-            // caben, buscados por bisección (un enlace o un mensaje de spam de cientos
-            // de caracteres no puede costar una medida por carácter en el hilo de
-            // composición).
-            let chars: Vec<char> = word.chars().collect();
-            let piece = |range: std::ops::Range<usize>| chars[range].iter().collect::<String>();
-            let mut start = 0;
-            while start < chars.len() {
-                let (mut lo, mut hi) = (start + 1, chars.len());
-                while lo < hi {
-                    let mid = (lo + hi).div_ceil(2);
-                    if measure(&piece(start..mid)) <= max { lo = mid } else { hi = mid - 1 }
-                }
-                let text = piece(start..lo);
-                start = lo;
-                if start < chars.len() {
-                    lines.push(text);
-                } else {
-                    line = text;
-                }
-            }
-        }
-        if !line.is_empty() {
-            lines.push(line);
         }
     }
     lines
 }
 
 /// Lo que tarda en entrar el mensaje del chat.
-const CHAT_ENTRANCE: std::time::Duration = std::time::Duration::from_millis(450);
+const CHAT_ENTRANCE: std::time::Duration = std::time::Duration::from_millis(700);
+/// Lo que tarda en irse.
+const CHAT_EXIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Dónde está el mensaje del chat mientras entra o sale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ChatPose {
+    /// Cuánto le falta por subir: de 1 (abajo del todo) a 0 (en su sitio).
+    drop: f32,
+    opacity: f32,
+}
+
+impl ChatPose {
+    const RESTED: Self = Self { drop: 0.0, opacity: 1.0 };
+
+    /// Sube como un muelle sin rebote (arranca y frena poco a poco) y aparece del
+    /// todo en el primer tercio, para que se vea subir.
+    fn entering(elapsed: std::time::Duration) -> Self {
+        const STIFFNESS: f32 = 8.0;
+        let t = elapsed.as_secs_f32() / CHAT_ENTRANCE.as_secs_f32();
+        if t >= 1.0 {
+            return Self::RESTED;
+        }
+        let spring = |t: f32| (1.0 + STIFFNESS * t) * (-STIFFNESS * t).exp();
+        Self { drop: (spring(t) - spring(1.0)) / (1.0 - spring(1.0)), opacity: super::core::ease(t * 3.0) }
+    }
+
+    /// Baja y se desvanece desde donde estuviera; `None` cuando ya se ha ido.
+    fn leaving(self, elapsed: std::time::Duration) -> Option<Self> {
+        let t = elapsed.as_secs_f32() / CHAT_EXIT.as_secs_f32();
+        (t < 1.0).then(|| Self { drop: self.drop + (1.0 - self.drop) * t * t, opacity: self.opacity * (1.0 - super::core::ease(t)) })
+    }
+}
 
 /// Fondo de la tarjeta del chat (y color de la inicial del autor).
 const CHAT_BACKGROUND: u32 = 0x101116;
@@ -1788,8 +1991,42 @@ fn chat_initial(name: &str) -> Option<String> {
     Some(first.to_uppercase().collect())
 }
 
-/// Tarjeta del mensaje destacado: cabecera con un círculo del color del autor
-/// con su inicial y su nombre (en ese color, que la interfaz ya aclara), y
+/// Ocupa en el texto el sitio de un emoji con imagen.
+const EMOTE: char = '\u{FFFC}';
+/// Al principio del texto, deja un hueco para lo que vaya delante.
+const LEAD: char = '\u{FFFB}';
+
+/// El texto del mensaje con `EMOTE` en lugar de cada emoji con imagen, y esas
+/// imágenes en orden. Las que no se pueden leer se quedan como texto; las que aún
+/// no han llegado (sin bytes), como un hueco.
+fn chat_text(chat: &ChatHighlight) -> (String, Vec<Option<CFRetained<CGImage>>>) {
+    rich_text(&chat.text, &chat.emotes)
+}
+
+/// Ver `chat_text`.
+fn rich_text(
+    message: &str,
+    emotes: &[(std::ops::Range<usize>, std::sync::Arc<[u8]>)],
+) -> (String, Vec<Option<CFRetained<CGImage>>>) {
+    let (mut text, mut images, mut at) = (String::new(), Vec::new(), 0);
+    let plain = |part: &str| part.replace([EMOTE, LEAD], "");
+    for (range, bytes) in emotes {
+        let (Some(before), true) = (message.get(at..range.start), message.is_char_boundary(range.end)) else { continue };
+        let image = platform::cg::decode_image(bytes);
+        if image.is_none() && !bytes.is_empty() {
+            continue;
+        }
+        text.push_str(&plain(before));
+        text.push(EMOTE);
+        images.push(image);
+        at = range.end;
+    }
+    text.push_str(&plain(message.get(at..).unwrap_or_default()));
+    (text, images)
+}
+
+/// Tarjeta del mensaje destacado: cabecera con la foto del autor (o un círculo
+/// de su color con su inicial) y su nombre (en ese color, que la interfaz ya aclara), y
 /// debajo el texto partido en líneas de como mucho `max_width` píxeles, todo
 /// sobre una caja redondeada oscura.
 fn chat_card(chat: &ChatHighlight, style: &ChatOverlayStyle, max_width: f32) -> Option<Card> {
@@ -1802,10 +2039,10 @@ fn chat_card(chat: &ChatHighlight, style: &ChatOverlayStyle, max_width: f32) -> 
     let initial_font = NSFont::boldSystemFontOfSize(size * 0.62);
     let text_font = NSFont::systemFontOfSize_weight(size, NSFontWeightMedium());
     let inner = (max_width as f64 - pad_x * 2.0).max(size * 4.0);
-    let width_of = |text: &str| text_block(text, &text_font, 0xFFFFFF).map_or(0.0, |block| block.extent.size.width);
+    let (background, text_color) = chat.background.map_or((CHAT_BACKGROUND, 0xFFFFFF), |rgb| (rgb, chat.color));
     let name = text_block(chat.name.trim(), &name_font, chat.color);
-    let lines: Vec<TextBlock> =
-        wrap_lines(&chat.text, inner, width_of).iter().filter_map(|line| text_block(line, &text_font, 0xFFFFFF)).collect();
+    let (text, emotes) = chat_text(chat);
+    let lines = chat_lines(&text, size, inner, 0.0, |text| text_block(text, &text_font, text_color));
     if name.is_none() && lines.is_empty() {
         return None;
     }
@@ -1814,26 +2051,22 @@ fn chat_card(chat: &ChatHighlight, style: &ChatOverlayStyle, max_width: f32) -> 
         let (w, h) = dims(name);
         (avatar + beside + w, avatar.max(h))
     });
-    let lines_w = lines.iter().map(|line| dims(line).0).fold(0.0, f64::max);
-    let lines_h: f64 = lines.iter().map(|line| dims(line).1).sum();
+    let lines_w = lines.iter().map(|line| line.width).fold(0.0, f64::max);
+    let lines_h: f64 = lines.iter().map(|line| line.height).sum();
     let spacing = if name.is_some() && !lines.is_empty() { below } else { 0.0 };
     let (w, h) = ((header_w.max(lines_w) + pad_x * 2.0).ceil(), (header_h + spacing + lines_h + pad_y * 2.0).ceil());
     // Se coloca de arriba abajo; el origen de la tarjeta está abajo.
     let at = |x: f64, top: f64, height: f64| CGPoint::new(x, h - top - height);
-    // Un filo claro alrededor del fondo, para que se separe también de lo oscuro.
-    let radius = size * CHAT_RADIUS;
-    let edge = (size * 0.05).round().max(1.0);
-    let inside = CGRect::new(CGPoint::new(edge, edge), CGSize::new(w - edge * 2.0, h - edge * 2.0));
-    let mut fills = vec![
-        Fill::whole((w, h), 0xFFFFFF, 0.14, radius),
-        Fill { rect: inside, rgb: CHAT_BACKGROUND, alpha: 0.92, radius: radius - edge },
-    ];
-    let mut texts = Vec::new();
+    // El color de un Super Chat, sin transparencia para que sea el suyo.
+    let mut fills = vec![Fill::whole((w, h), background, if chat.background.is_some() { 1.0 } else { 0.92 }, size * CHAT_RADIUS)];
+    let (mut texts, mut images) = (Vec::new(), Vec::new());
     if let Some(name) = name {
         let circle_top = pad_y + ((header_h - avatar) / 2.0).round();
         let circle = CGRect::new(at(pad_x, circle_top, avatar), CGSize::new(avatar, avatar));
         fills.push(Fill { rect: circle, rgb: chat.color, alpha: 1.0, radius: avatar / 2.0 });
-        if let Some(letter) = chat_initial(&chat.name).and_then(|c| text_block(&c, &initial_font, CHAT_BACKGROUND)) {
+        if let Some(image) = chat.avatar.as_deref().and_then(platform::cg::decode_image) {
+            images.push(CardImage { image, rect: circle, radius: avatar / 2.0 });
+        } else if let Some(letter) = chat_initial(&chat.name).and_then(|c| text_block(&c, &initial_font, background)) {
             let (lw, lh) = dims(&letter);
             let origin = at(pad_x + ((avatar - lw) / 2.0).round(), circle_top + ((avatar - lh) / 2.0).round(), lh);
             texts.push((letter, origin));
@@ -1841,19 +2074,89 @@ fn chat_card(chat: &ChatHighlight, style: &ChatOverlayStyle, max_width: f32) -> 
         let nh = dims(&name).1;
         texts.push((name, at(pad_x + avatar + beside, pad_y + ((header_h - nh) / 2.0).round(), nh)));
     }
-    let mut top = pad_y + header_h + spacing;
-    for line in lines {
-        let lh = dims(&line).1;
-        texts.push((line, at(pad_x, top, lh)));
-        top += lh;
+    let mut card = Card { size: (w, h), fills, images, texts, shadow: 0.0 };
+    card.add_lines(lines, emotes, pad_x, pad_y + header_h + spacing);
+    Some(card)
+}
+
+fn emote_size(size: f64) -> f64 {
+    (size * 1.35).round()
+}
+
+/// Reparte el texto de un mensaje (ver `chat_text`) en líneas de como mucho
+/// `max` píxeles, con sus textos (los crea `block`, a tamaño `size`) y emojis
+/// colocados. Si empieza por `LEAD`, deja ahí un hueco de ancho `lead`.
+fn chat_lines(text: &str, size: f64, max: f64, lead: f64, block: impl Fn(&str) -> Option<TextBlock>) -> Vec<ChatCardLine> {
+    let (emote, space) = (emote_size(size), (size * 0.28).round());
+    // Reparte una línea en textos y emojis (`None`), cada uno con su x; y su ancho.
+    let place = |line: &str| {
+        let (line, mut x) = line.strip_prefix(LEAD).map_or((line, 0.0), |rest| (rest, lead));
+        let mut parts = Vec::new();
+        for (i, part) in line.split(EMOTE).enumerate() {
+            if i > 0 {
+                parts.push((x, None));
+                x += emote;
+            }
+            let word = part.trim();
+            if part.starts_with(' ') {
+                x += space;
+            }
+            if let Some(block) = block(word) {
+                let width = block.extent.size.width;
+                parts.push((x, Some(block)));
+                x += width;
+                if part.ends_with(' ') {
+                    x += space;
+                }
+            }
+        }
+        (parts, x)
+    };
+    wrap_lines(text, max, |line| place(line).1)
+        .iter()
+        .map(|line| {
+            let (parts, width) = place(line);
+            let height = parts.iter().map(|(_, part): &(f64, Option<TextBlock>)| part.as_ref().map_or(emote, |b| b.extent.size.height.ceil()));
+            ChatCardLine { width: width.ceil(), height: height.fold(0.0, f64::max), parts, emote }
+        })
+        .filter(|line| line.width > 0.0)
+        .collect()
+}
+
+impl Card {
+    /// Pone las líneas de un mensaje, con sus emojis en orden, desde `top` hacia abajo.
+    fn add_lines(&mut self, lines: Vec<ChatCardLine>, emotes: Vec<Option<CFRetained<CGImage>>>, left: f64, mut top: f64) {
+        let mut emotes = emotes.into_iter();
+        for line in lines {
+            for (x, part) in line.parts {
+                let height = part.as_ref().map_or(line.emote, |block| block.extent.size.height.ceil());
+                let top = top + ((line.height - height) / 2.0).round();
+                let origin = CGPoint::new(left + x, self.size.1 - top - height);
+                match part {
+                    Some(block) => self.texts.push((block, origin)),
+                    None => self.images.extend(emotes.next().flatten().map(|image| {
+                        CardImage::contained(image, CGRect::new(origin, CGSize::new(line.emote, line.emote)))
+                    })),
+                }
+            }
+            top += line.height;
+        }
     }
-    Some(Card { size: (w, h), fills, texts })
+}
+
+/// Línea del mensaje: textos y emojis (`None`), cada uno con su x.
+struct ChatCardLine {
+    parts: Vec<(f64, Option<TextBlock>)>,
+    width: f64,
+    height: f64,
+    /// Lado de sus emojis.
+    emote: f64,
 }
 
 /// Tamaño de la tarjeta de un mensaje (para pruebas).
 #[cfg(test)]
 pub fn chat_size(chat: &ChatHighlight, style: &ChatOverlayStyle, max_width: f32) -> Option<(f32, f32)> {
-    objc2::rc::autoreleasepool(|_| chat_card(chat, style, max_width).map(|card| card.pixel_size()))
+    appkit_text(|| chat_card(chat, style, max_width).map(|card| card.pixel_size()))
 }
 
 // ---------- Cuenta atrás ----------
@@ -1892,13 +2195,13 @@ fn countdown_card(text: &str, style: &CountdownStyle) -> Option<Card> {
     let radius = (style.bg_radius.max(0.0) as f64).min(w.min(h) / 2.0);
     let background = Fill::whole((w, h), style.bg_rgb, style.bg_opacity.clamp(0.0, 1.0) as f64, radius);
     let origin = CGPoint::new(pad - extent.origin.x, pad - extent.origin.y);
-    Some(Card { size: (w, h), fills: vec![background], texts: vec![(block, origin)] })
+    Some(Card { size: (w, h), fills: vec![background], images: Vec::new(), texts: vec![(block, origin)], shadow: 0.0 })
 }
 
 /// Tamaño de la caja de una cuenta atrás: el de su texto más ancho (duración
 /// completa o texto final), en píxeles de lienzo.
 pub fn countdown_size(countdown: &Countdown) -> Option<(f32, f32)> {
-    objc2::rc::autoreleasepool(|_| {
+    appkit_text(|| {
         countdown
             .layout_texts()
             .iter()
@@ -1926,25 +2229,48 @@ mod chat_tests {
             let mut scene = Scene::new("Chat");
             scene.sources.push(Source::new("Chat", SourceKind::Chat(Default::default()), (1920, 1080)));
             let keep = HashMap::from([(scene.sources[0].id, true)]);
-            let chat = ChatHighlight { name: "midu".into(), color: 0xFFD600, text: "Hola".into() };
+            let chat = ChatHighlight { name: "midu".into(), color: 0xFFD600, text: "Hola".into(), ..Default::default() };
             comp.retain_sources(&keep, Some(std::sync::Arc::new(chat.clone())));
             assert!(comp.animating());
             let (_, entering) = chat_layers(&mut comp, &scene);
             assert!(entering.opacity < 0.5, "empieza casi transparente: {}", entering.opacity);
             // Ya ha entrado: en su sitio, pegada abajo a la izquierda.
-            comp.chat_since = Some(std::time::Instant::now() - CHAT_ENTRANCE);
+            comp.clock = comp.chat_since.unwrap() + CHAT_ENTRANCE;
             assert!(!comp.animating());
             let (shadow, card) = chat_layers(&mut comp, &scene);
             let source = &scene.sources[0];
             assert_eq!((card.opacity, shadow.opacity), (1.0, 1.0));
             assert_eq!((card.x, card.y + card.h), (source.x, source.y + source.h));
-            assert!(entering.y > card.y && entering.w < card.w, "sube y crece al entrar");
+            assert!(entering.y > card.y && entering.w == card.w, "sólo sube al entrar");
             // El mismo mensaje no vuelve a animarse; otro sí.
             comp.retain_sources(&keep, Some(std::sync::Arc::new(chat.clone())));
             assert!(!comp.animating());
-            let other = ChatHighlight { text: "Otro".into(), ..chat };
+            // Ni cuando llega su avatar.
+            let with_avatar = ChatHighlight { avatar: Some([0u8; 4].into()), ..chat.clone() };
+            comp.retain_sources(&keep, Some(std::sync::Arc::new(with_avatar)));
+            assert!(!comp.animating());
+            let other = ChatHighlight { key: 1, text: "Otro".into(), ..chat };
             comp.retain_sources(&keep, Some(std::sync::Arc::new(other)));
             assert!(comp.animating());
+            // Antes de que entre, el anterior se va desde donde estaba.
+            let (_, replaced) = chat_layers(&mut comp, &scene);
+            assert_eq!((replaced.y, replaced.opacity), (card.y, 1.0));
+            comp.clock += CHAT_EXIT;
+            assert_eq!(chat_layers(&mut comp, &scene).1.opacity, 0.0);
+            comp.clock = comp.chat_since.unwrap() + CHAT_ENTRANCE;
+            let (_, card) = chat_layers(&mut comp, &scene);
+            assert!(card.opacity == 1.0 && !comp.animating() && !comp.needs_chat_settle());
+            // Al quitarlo, se va con la animación al revés y deja de pintarse.
+            comp.retain_sources(&keep, None);
+            chat_layers(&mut comp, &scene);
+            assert!(comp.animating() && comp.needs_chat_settle());
+            comp.clock += CHAT_EXIT / 2;
+            let (_, leaving) = chat_layers(&mut comp, &scene);
+            assert!(leaving.opacity > 0.3 && leaving.opacity < 0.8 && leaving.y > card.y, "a medio salir: {}", leaving.opacity);
+            comp.clock += CHAT_EXIT;
+            assert!(!comp.animating() && comp.needs_chat_settle(), "falta componer el fotograma sin él");
+            assert!(comp.compose(&scene, |_| None).is_empty() && !comp.needs_chat_settle());
+            comp.retain_sources(&keep, Some(std::sync::Arc::new(ChatHighlight { text: "Otro".into(), ..Default::default() })));
             // En vertical va centrada en su caja.
             comp.set_canvas(1080, 1920);
             comp.chat_since = None;
@@ -1954,6 +2280,17 @@ mod chat_tests {
             assert!(((card.x + card.w / 2.0) - (source.x + source.w / 2.0)).abs() < 0.5);
             assert!(((card.y + card.h / 2.0) - (source.y + source.h / 2.0)).abs() < 0.5);
         });
+    }
+
+    /// A 30 fps ningún fotograma da un salto, ni al arrancar ni al frenar.
+    #[test]
+    fn chat_moves_in_small_steps() {
+        let frame = std::time::Duration::from_secs(1) / 30;
+        let poses: Vec<_> = (0..=22).map(|i| ChatPose::entering(frame * i)).collect();
+        assert_eq!((poses[0], poses[22]), (ChatPose { drop: 1.0, opacity: 0.0 }, ChatPose::RESTED));
+        let steps: Vec<_> = poses.windows(2).map(|p| p[0].drop - p[1].drop).collect();
+        assert!(steps.iter().all(|step| (0.0..0.15).contains(step)), "{steps:?}");
+        assert!(steps.windows(2).all(|s| (s[0] - s[1]).abs() < 0.07), "{steps:?}");
     }
 
     #[test]
@@ -1968,7 +2305,7 @@ mod chat_tests {
     #[test]
     fn chat_card_wraps_to_width() {
         let style = ChatOverlayStyle::default();
-        let short = ChatHighlight { name: "midudev".into(), color: 0xFF4500, text: "Hola".into() };
+        let short = ChatHighlight { name: "midudev".into(), color: 0xFF4500, text: "Hola".into(), ..Default::default() };
         let long = ChatHighlight { text: "Este es un mensaje bastante largo que tiene que ocupar varias líneas en la tarjeta".into(), ..short.clone() };
         let (sw, sh) = chat_size(&short, &style, 600.0).unwrap();
         let (lw, lh) = chat_size(&long, &style, 600.0).unwrap();
@@ -1981,10 +2318,17 @@ mod chat_tests {
     #[ignore]
     fn chat_card_png() {
         let path = std::env::var("MIDULIVE_CHAT_PNG").expect("MIDULIVE_CHAT_PNG");
+        // Con `MIDULIVE_CHAT_IMAGE=/ruta.png`, esa imagen hace de avatar y de emoji.
+        let image: Option<std::sync::Arc<[u8]>> =
+            std::env::var("MIDULIVE_CHAT_IMAGE").ok().map(|path| std::fs::read(path).unwrap().into());
+        let text = "¿Alguien ha probado :a: ya el nuevo modo de Midulive para enseñar mensajes del chat en el directo? 🚀 :a::a:";
         let chat = ChatHighlight {
             name: "midudev".into(),
             color: 0x9146FF,
-            text: "¿Alguien ha probado ya el nuevo modo de Midulive para enseñar mensajes del chat en el directo? 🚀".into(),
+            text: text.into(),
+            avatar: image.clone(),
+            emotes: image.iter().flat_map(|i| text.match_indices(":a:").map(|(at, _)| (at..at + 3, i.clone()))).collect(),
+            ..Default::default()
         };
         objc2::rc::autoreleasepool(|_| {
             let card = chat_card(&chat, &ChatOverlayStyle::default(), 640.0).unwrap();
@@ -2096,7 +2440,8 @@ mod core_image_parity {
             image = moved(&shape, fill.rect.origin.x, fill.rect.origin.y).over(&image);
         }
         for (block, origin) in &card.texts {
-            let text = platform::ci::text_image(&block.string)?;
+            let TextContent::AppKit(string) = &block.content else { return None };
+            let text = platform::ci::text_image(string)?;
             let extent = text.bounds();
             image = moved(&text, origin.x - extent.origin.x, origin.y - extent.origin.y).over(&image);
         }
@@ -2156,6 +2501,7 @@ mod core_image_parity {
                 name: "midudev".into(),
                 color: 0x9146FF,
                 text: "¿Alguien ha probado ya el nuevo modo para enseñar mensajes del chat en el directo? 🚀".into(),
+                ..Default::default()
             };
             let style = ChatOverlayStyle::default();
             // Las esquinas y el círculo difieren en algún píxel del borde (antialias).
@@ -2206,7 +2552,7 @@ mod preview_tests {
                 let mut comp = Compositor::new(MetalResources::prepare().expect("Metal"));
                 comp.set_canvas(w as u32, h as u32);
                 let mut scene = Scene::new("Líneas");
-                let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: false }, (w as u32, h as u32));
+                let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: false, uuid: None }, (w as u32, h as u32));
                 source.set_rect((0.0, 0.0, w as f32, sh as f32 / factor as f32));
                 scene.sources.push(source);
                 let layers = comp.compose(&scene, |_| Some(SourceFrame { frame: lines.clone(), person: None }));
@@ -2323,7 +2669,7 @@ mod image_cache_tests {
             scene.sources.push(Source::new("Chat", SourceKind::Chat(Default::default()), (400, 300)));
             let id = scene.sources[0].id;
             let keep = HashMap::from([(id, true)]);
-            let chat = ChatHighlight { name: "Midu".into(), color: 0xffffff, text: "Un mensaje de prueba".into() };
+            let chat = ChatHighlight { name: "Midu".into(), color: 0xffffff, text: "Un mensaje de prueba".into(), ..Default::default() };
             comp.retain_sources(&keep, Some(std::sync::Arc::new(chat)));
             scene.sources[0].w = 400.0;
             let wide = frame_of(&mut comp, &scene);
@@ -2332,8 +2678,9 @@ mod image_cache_tests {
             scene.sources[0].w = 400.0;
             assert_eq!(frame_of(&mut comp, &scene), wide);
             comp.retain_sources(&keep, None);
-            assert!(!comp.cache.borrow().contains_key(&id));
+            comp.clock += CHAT_EXIT;
             assert!(comp.compose(&scene, |_| None).is_empty());
+            assert!(!comp.cache.borrow().contains_key(&id), "al acabar de salir suelta sus tarjetas");
         });
     }
 

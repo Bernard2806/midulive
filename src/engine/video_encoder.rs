@@ -266,7 +266,14 @@ fn open_session(cfg: &VideoEncoderConfig, input_size: (u32, u32), kbps: u32, ctx
     );
     let session = match session {
         Ok(session) => session,
-        Err(status) => bail!("No se pudo crear el codificador {} (VideoToolbox {status})", cfg.kind.label()),
+        Err(status) => bail!(
+            "{}",
+            trf!(
+                "No se pudo crear el codificador {} (VideoToolbox {status})",
+                "Could not create the {} encoder (VideoToolbox {status})",
+                cfg.kind.label()
+            )
+        ),
     };
     let s = &session;
     let bps = (u64::from(kbps.clamp(100, 500_000)) * 1000).min(i32::MAX as u64) as i32;

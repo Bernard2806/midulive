@@ -12,6 +12,7 @@ use crate::engine::gpu::EncoderStatus;
 use crate::engine::output::{BroadcastOptions, Broadcaster, DestState};
 use crate::engine::video_encoder::{KeyframeClock, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::engine::{DestStats, Stats};
+use crate::i18n::tr;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,9 +57,10 @@ pub(super) struct Shared {
     plan_for_tests: Mutex<Option<Plan>>,
 }
 
-/// Codificadores que alimenta cada lienzo, con cada cuántos frames, y el
-/// tamaño al que se compone.
-pub(super) type CanvasEncoders = [Option<(Vec<(Arc<VideoEncoder>, u32)>, (u32, u32))>; 2];
+/// Codificadores que alimenta cada lienzo, con cada cuántos frames y si son de
+/// Twitch (reciben también las fuentes que sólo salen en Twitch), y el tamaño al
+/// que se compone.
+pub(super) type CanvasEncoders = [Option<(Vec<(Arc<VideoEncoder>, u32, bool)>, (u32, u32))>; 2];
 
 impl Enhanced {
     pub(super) fn uses_vertical(&self) -> bool {
@@ -81,7 +83,7 @@ impl Session {
                 .iter()
                 .flat_map(|e| e.tracks.iter())
                 .filter(|t| ix(t.canvas) == i)
-                .map(|t| (t.encoder.clone(), t.divisor))
+                .map(|t| (t.encoder.clone(), t.divisor, true))
                 .collect();
             let size = pipeline
                 .or(recording)
@@ -93,7 +95,7 @@ impl Session {
             let encoders = pipeline
                 .into_iter()
                 .chain(recording)
-                .map(|p| (p.encoder.clone(), 1))
+                .map(|p| (p.encoder.clone(), 1, false))
                 .chain(tracks)
                 .collect();
             Some((encoders, size))
@@ -215,16 +217,22 @@ impl Engine {
         // Sin Enhanced Broadcasting, Twitch emite como cualquier otro destino:
         // con el codificador de su lienzo si cumple los límites de Twitch (H.264
         // y su bitrate máximo) y, si no, con uno propio en H.264 a ese máximo.
+        // Con fuentes que sólo salen en Twitch, también con uno propio: el del
+        // lienzo es el de los demás destinos.
         let reason = format!("{error:#}");
         log::warn!("Twitch Enhanced Broadcasting no disponible: {reason}");
         *self.inner.enhanced.state.lock() = Some(EnhancedState::Fallback(reason));
         let out = &config.output;
         let fits = !out.encoder.is_hevc() && config.canvas_bitrate(Canvas::Main) <= dest.platform.max_bitrate_kbps();
-        let added = if fits {
+        let added = if fits && !config.has_twitch_only_sources() {
             self.add_regular_destination(dest, config)
         } else {
             let plan = fallback_plan(dest, config);
-            log::info!("{}: codificador propio de {} kbps (el lienzo supera su máximo o va en HEVC)", dest.name, plan.total_kbps());
+            log::info!(
+                "{}: codificador propio de {} kbps (el lienzo supera su máximo, va en HEVC o hay fuentes sólo para Twitch)",
+                dest.name,
+                plan.total_kbps()
+            );
             self.build_enhanced(dest, config, &plan).or_else(|e| {
                 self.end_idle_pipelines();
                 log::warn!("{}: {e:#}; se usa el codificador del lienzo", dest.name);
@@ -249,7 +257,7 @@ impl Engine {
         let _init = self.inner.pipeline_init.lock();
         let fps = config.video.fps.max(1);
         let out = &config.output;
-        let first = plan.tracks.first().context("Twitch no ha devuelto calidades")?;
+        let first = plan.tracks.first().context(tr("Twitch no ha devuelto calidades", "Twitch returned no quality levels"))?;
         let first_div = first.divisor.max(1);
         let hub = Arc::new(Hub {
             interleaver: Some(Mutex::new(Interleaver::new(plan.tracks.len()))),
@@ -291,7 +299,9 @@ impl Engine {
                 Box::new(move |pkt| sink_hub.push(&pkt)),
                 keyframes.clone(),
             )
-            .with_context(|| format!("No se pudo crear el codificador de {}×{}", t.width, t.height))?;
+            .with_context(|| {
+                trf!("No se pudo crear el codificador de {}×{}", "Could not create the {}×{} encoder", t.width, t.height)
+            })?;
             sizes[ix(t.canvas)] = Some(match t.canvas {
                 Canvas::Main => (config.video.width, config.video.height),
                 Canvas::Vertical => (config.vertical.width, config.vertical.height),
@@ -316,7 +326,7 @@ impl Engine {
         }
         let target = Destination { server: plan.server.clone(), key: plan.key.clone(), ..dest.clone() };
         let options = BroadcastOptions {
-            // Como OBS: sin `fourCcList`; cada paquete lleva su códec.
+            // Sin `fourCcList`: cada paquete multipista lleva el FourCC de su códec.
             hevc: false,
             auto_reconnect: out.auto_reconnect,
             // Unos 35 s de reintentos; después se pide otra configuración a
@@ -884,6 +894,40 @@ pub(super) mod tests {
         let video = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(10)).ok())
             .find(|m| m.type_id == 9 && m.payload.len() > 5).expect("vídeo");
         assert_eq!(video.payload[0] & 0x80, 0);
+        engine.stop_stream();
+        engine.shutdown();
+    }
+
+    /// Con fuentes que sólo salen en Twitch, el respaldo no comparte el
+    /// codificador del lienzo aunque quepa: sólo el suyo recibe esas fuentes.
+    #[test]
+    fn fallback_keeps_its_own_encoder_for_twitch_only_sources() {
+        let mut config = stream_config();
+        config.output.video_bitrate_kbps = 4_000;
+        let canvas = (config.video.width, config.video.height);
+        let alerts = crate::config::Source::new("Alertas", crate::config::SourceKind::TwitchAlerts(Default::default()), canvas);
+        config.scenes[0].sources.push(alerts);
+        let (engine, _preview) = Engine::new(&config);
+        let (port, rx) = fake_server();
+        let mut dest = Destination::new(Platform::Twitch);
+        dest.server = format!("rtmp://127.0.0.1:{port}/app");
+        dest.key = "live_plain".into();
+        dest.enhanced = true;
+        *engine.inner.stream_started.lock() = Some(Instant::now());
+        *engine.inner.enhanced.pending.lock() = Some(dest.id);
+        let generation = engine.inner.enhanced.generation.load(Ordering::Acquire);
+        engine.install_enhanced(&dest, &config, Err(anyhow::anyhow!("no disponible")), generation);
+        {
+            let guard = engine.inner.session.lock();
+            let session = guard.as_ref().unwrap();
+            assert!(session.pipelines[0].is_none(), "no comparte el codificador del lienzo");
+            let tracks = &session.enhanced.as_ref().expect("codificador propio").tracks;
+            assert_eq!(tracks.iter().map(|t| t.kbps).collect::<Vec<_>>(), [4_000]);
+            let [main, _] = session.canvas_encoders();
+            let (encoders, _) = main.expect("lienzo principal");
+            assert!(encoders.iter().all(|(_, _, twitch)| *twitch), "su codificador recibe las capas de Twitch");
+        }
+        assert_eq!(String::from_utf8(rx.recv_timeout(Duration::from_secs(10)).expect("publish").payload).unwrap(), "live_plain");
         engine.stop_stream();
         engine.shutdown();
     }

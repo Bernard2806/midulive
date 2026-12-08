@@ -2,7 +2,7 @@
 //! pasan por dos etapas:
 //!
 //! 1. Pico retenido: subida inmediata (un pico, y sobre todo una saturación, no
-//!    se pierde) y caída a velocidad constante en dB, como los medidores de OBS.
+//!    se pierde) y caída a velocidad constante en dB.
 //! 2. Barra: persigue al pico retenido con una constante de tiempo corta, que
 //!    redondea los saltos y los cambios de dirección para que se mueva fluida.
 //!
@@ -26,7 +26,7 @@ const INTERVAL: Duration = Duration::from_millis(16);
 /// Con la ventana oculta (el preview no se pinta) basta con leerlos de vez en
 /// cuando: los picos se acumulan entre lecturas y no se pierde ninguno.
 const HIDDEN_INTERVAL: Duration = Duration::from_millis(250);
-/// Velocidad de caída del pico retenido (≈ modo «rápido» de OBS).
+/// Velocidad de caída del pico retenido.
 const RELEASE_DB_PER_SEC: f32 = 22.;
 /// Constante de tiempo con la que la barra sigue al pico retenido.
 const SMOOTH_SECS: f32 = 0.03;

@@ -121,6 +121,12 @@ cp target/release/midulive "$APP/Contents/MacOS/midulive"
 cp resources/Info.plist "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
 [ -f resources/AppIcon.icns ] && cp resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# Textos de los permisos de macOS en cada idioma.
+cp -R resources/en.lproj resources/es.lproj "$APP/Contents/Resources/"
+# Las licencias de terceros viajan con la app (MIT, Apache… lo piden también en binario).
+cp THIRD_PARTY_LICENSES.md "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
+# La licencia y sus términos adicionales viajan también con la app (GPL-3.0, secciones 4 y 7).
+cp LICENSE NOTICE.md TRADEMARKS.md "$APP/Contents/Resources/"
 
 IDENTITY=${MIDULIVE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/^ *1) \([0-9A-F]\{40\}\) .*/\1/p')}
 if [ -z "$IDENTITY" ]; then

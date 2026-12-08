@@ -70,6 +70,90 @@ fn capture_deadline(received: Instant, age_secs: f64, earliest: Instant) -> Inst
     (captured + CAPTURE_PLAYOUT).max(earliest)
 }
 
+/// Huecos de silencio que se repiten al compás del búfer del dispositivo de salida.
+///
+/// Con la captura abierta un rato, si una app cambia el búfer de la salida (Helium
+/// lo hace al reproducir), macOS entrega el sonido del ordenador con 1-2 ms de
+/// ceros en cada ciclo (512 o 1024 muestras) y suena como una interferencia.
+/// Reproducido a los 19 minutos; una captura recién abierta sale limpia.
+#[derive(Default)]
+struct PeriodicGaps {
+    /// Muestras recibidas y ceros seguidos justo antes de la actual.
+    position: u64,
+    silence: u64,
+    /// Nivel de la última muestra con sonido.
+    level: f32,
+    /// Inicio del primer hueco de la serie y del último, y cuántos van.
+    first: u64,
+    last: u64,
+    count: u32,
+}
+
+impl PeriodicGaps {
+    /// Todos los tamaños de búfer habituales son múltiplos de éste.
+    const CYCLE: u64 = 256;
+    /// Los huecos de una serie están como mucho a esta distancia.
+    const MAX_DISTANCE: u64 = 8192;
+    /// Huecos que confirman el fallo: menos de medio segundo de sonido.
+    const CONFIRMED: u32 = 20;
+
+    /// Devuelve true cuando el patrón está confirmado.
+    fn push(&mut self, samples: &[f32]) -> bool {
+        for sample in samples {
+            let level = sample.abs();
+            let position = self.position;
+            self.position += 1;
+            if level < 1e-6 {
+                self.silence += 1;
+                continue;
+            }
+            let silence = std::mem::take(&mut self.silence);
+            let before = std::mem::replace(&mut self.level, level);
+            // Sólo cortes bruscos: el silencio de un vídeo entra y sale suavemente.
+            if !(8..=512).contains(&silence) || before.max(level) < 5e-4 {
+                continue;
+            }
+            let start = position - silence;
+            let phase = (start - self.first) % Self::CYCLE;
+            let aligned = phase <= 2 || phase >= Self::CYCLE - 2;
+            if self.count == 0 || !aligned || start - self.last > Self::MAX_DISTANCE {
+                self.first = start;
+                self.count = 0;
+            }
+            self.last = start;
+            self.count += 1;
+        }
+        self.count >= Self::CONFIRMED
+    }
+}
+
+/// Lo que el hilo que vigila una captura de ScreenCaptureKit sabe de ella.
+#[derive(Default)]
+struct ScreenHealth {
+    /// Última llamada (`sys::now_ns`), traiga imagen o no: con la pantalla
+    /// quieta sigue llamando a cada intervalo sin imagen.
+    alive: AtomicU64,
+    /// Último paquete con sonido (`sys::now_ns`).
+    heard: AtomicU64,
+    /// El sonido llega roto (ver `PeriodicGaps`).
+    torn: AtomicBool,
+    gaps: Mutex<PeriodicGaps>,
+}
+
+impl ScreenHealth {
+    fn check_audio(&self, sample: &CMSampleBuffer) {
+        let _ = sample.audio_pcm(|pcm| {
+            let Pcm::F32Planar(left, right) = pcm.data else { return };
+            if left.iter().chain(right).any(|s| *s != 0.0) {
+                self.heard.store(super::sys::now_ns(), Ordering::Relaxed);
+            }
+            if self.gaps.lock().push(left) {
+                self.torn.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+}
+
 /// Destino de las muestras de una captura: el hueco de frames y/o la entrada de audio.
 struct Sink {
     slot: Option<Arc<FrameSlot>>,
@@ -81,9 +165,8 @@ struct Sink {
     cancelled: Arc<AtomicBool>,
     /// Fallo simulado: desde este instante el dispositivo «deja de entregar».
     stall_at: Option<Instant>,
-    /// Última llamada de ScreenCaptureKit (`sys::now_ns`), traiga imagen o no:
-    /// con la pantalla quieta sigue llamando a cada intervalo sin imagen.
-    alive: Option<Arc<AtomicU64>>,
+    /// Sólo en capturas de ScreenCaptureKit.
+    health: Option<Arc<ScreenHealth>>,
 }
 
 impl Sink {
@@ -92,8 +175,8 @@ impl Sink {
     }
 
     fn mark_alive(&self) {
-        if let Some(alive) = &self.alive {
-            alive.store(super::sys::now_ns(), Ordering::Relaxed);
+        if let Some(health) = &self.health {
+            health.alive.store(super::sys::now_ns(), Ordering::Relaxed);
         }
     }
 }
@@ -129,6 +212,9 @@ impl SampleHandler for Sink {
             }
             if debug_capture() {
                 eprintln!("[captura] muestra de audio");
+            }
+            if let Some(health) = &self.health {
+                health.check_audio(sample);
             }
             push_audio_sample(sample, input, capture_presentation(sample, clock));
         }
@@ -213,6 +299,8 @@ fn with_av_permission(video: bool, then: impl Fn(bool) + Send + 'static) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DisplayInfo {
     pub id: u32,
+    /// Vacío si macOS no lo da.
+    pub uuid: String,
     pub width: u32,
     pub height: u32,
 }
@@ -245,7 +333,12 @@ pub fn list_shareable() -> ShareableContent {
         let mut out = ShareableContent::default();
         if let Some(content) = content {
             for display in content.displays() {
-                out.displays.push(DisplayInfo { id: display.id, width: display.width, height: display.height });
+                out.displays.push(DisplayInfo {
+                    id: display.id,
+                    uuid: platform::cg::display_uuid(display.id),
+                    width: display.width,
+                    height: display.height,
+                });
             }
             let own_pid = std::process::id() as i32;
             for window in content.windows() {
@@ -325,19 +418,23 @@ pub fn name_from_unique_id(id: &str) -> Option<String> {
 
 #[derive(Clone, Debug)]
 pub enum ScreenTarget {
-    Display { id: u32, cursor: bool },
+    Display { display: super::capture::DisplayRef, cursor: bool },
     Window(u32),
     /// Sólo audio del sistema (vídeo mínimo descartado).
     SystemAudio,
 }
 
 impl ScreenTarget {
-    fn stream_target(&self) -> StreamTarget {
-        match self {
-            ScreenTarget::Display { id, cursor } => StreamTarget::Display { id: *id, cursor: *cursor },
+    /// `None` si la pantalla no está conectada.
+    fn stream_target(&self, content: &Shareable) -> Option<StreamTarget> {
+        Some(match self {
+            ScreenTarget::Display { display, cursor } => {
+                let ids = content.displays().into_iter().map(|d| d.id);
+                StreamTarget::Display { id: display.resolve(ids, platform::cg::display_uuid)?, cursor: *cursor }
+            }
             ScreenTarget::Window(id) => StreamTarget::Window(*id),
             ScreenTarget::SystemAudio => StreamTarget::SystemAudio,
-        }
+        })
     }
 }
 
@@ -349,7 +446,7 @@ fn build_stream(
     canvas: (f64, f64),
     (interval, max_fps): (CMTime, u32),
     cancelled: Arc<AtomicBool>,
-    alive: Arc<AtomicU64>,
+    health: Arc<ScreenHealth>,
     stall_at: Option<Instant>,
 ) -> Option<ScreenStream> {
     let audio_only = matches!(target, ScreenTarget::SystemAudio);
@@ -370,8 +467,8 @@ fn build_stream(
         exact_display: true,
     };
     let slot = if audio_only { None } else { slot };
-    let sink = Arc::new(Sink { slot, audio, seen: None, cancelled, stall_at, alive: Some(alive) });
-    ScreenStream::build(content, &target.stream_target(), options, sink)
+    let sink = Arc::new(Sink { slot, audio, seen: None, cancelled, stall_at, health: Some(health) });
+    ScreenStream::build(content, &target.stream_target(content)?, options, sink)
 }
 
 /// Intervalo entre frames de una captura de vídeo: el del lienzo o, mientras
@@ -386,6 +483,14 @@ fn frame_interval(fps: u32, active: bool) -> CMTime {
 /// Sin ninguna llamada de ScreenCaptureKit (ni siquiera sin imagen) durante
 /// este tiempo, mientras se usan sus frames, la captura está colgada.
 const SCREEN_SILENCE: Duration = Duration::from_secs(3);
+
+/// Como mucho una reapertura por sonido roto cada minuto, por si no lo arregla.
+const TORN_REOPEN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// La captura del sonido del ordenador se renueva a partir de esta edad, antes de
+/// que pueda estropearse, si lleva `RENEW_SILENCE` sin sonar nada: no se nota.
+const RENEW_AGE: Duration = Duration::from_secs(600);
+const RENEW_SILENCE: Duration = Duration::from_secs(5);
 
 pub struct ScreenCapture {
     running: Arc<Mutex<Option<ScreenStream>>>,
@@ -433,20 +538,20 @@ impl ScreenCapture {
                     let (target2, slot2, audio2, cancelled3) = (target.clone(), slot.clone(), audio.clone(), cancelled2.clone());
                     let mut was_active = active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed));
                     let interval = frame_interval(fps, was_active);
-                    let alive = Arc::new(AtomicU64::new(0));
-                    let alive2 = alive.clone();
+                    let health = Arc::new(ScreenHealth::default());
+                    let health2 = health.clone();
                     static SCREEN_STALL: AtomicBool = AtomicBool::new(false);
                     let stall_at = active.is_some().then(|| take_fault("screen-stall", &SCREEN_STALL)).flatten()
                         .map(|after| Instant::now() + after);
                     platform::capture::fetch_shareable(move |content| {
                         let stream = content.and_then(|content| {
-                            build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), (interval, fps), cancelled3.clone(), alive2.clone(), stall_at)
+                            build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), (interval, fps), cancelled3.clone(), health2.clone(), stall_at)
                         });
                         let _ = tx.try_send(stream);
                     });
                     if let Ok(Some(stream)) = rx.recv_timeout(Duration::from_secs(5)) {
                         stream.start();
-                        alive.store(super::sys::now_ns(), Ordering::Relaxed);
+                        health.alive.store(super::sys::now_ns(), Ordering::Relaxed);
                         {
                             let mut guard = running2.lock();
                             if cancelled2.load(Ordering::Relaxed) {
@@ -491,7 +596,7 @@ impl ScreenCapture {
                             // Colgada sin avisar (p. ej. `replayd` atascado): la imagen se
                             // quedaría congelada en el directo. Sólo mientras se usan los
                             // frames; parada a propósito por el usuario, no cuenta.
-                            let silent_ns = super::sys::now_ns().saturating_sub(alive.load(Ordering::Relaxed));
+                            let silent_ns = super::sys::now_ns().saturating_sub(health.alive.load(Ordering::Relaxed));
                             if was_active && !user_stopped && silent_ns > SCREEN_SILENCE.as_nanos() as u64 {
                                 if failed_reopens == 0 || failed_reopens.is_power_of_two() {
                                     log::warn!(
@@ -504,6 +609,24 @@ impl ScreenCapture {
                                 }
                                 break;
                             }
+                            // Reabrirla la vuelve a acompasar con el dispositivo: un
+                            // segundo sin ese sonido en vez de oírse mal el resto del directo.
+                            if !user_stopped && health.torn.load(Ordering::Relaxed) && started_at.elapsed() > TORN_REOPEN_INTERVAL {
+                                log::warn!("El sonido del ordenador llega con cortes; se vuelve a abrir {target:?}");
+                                if let Some(stream) = running2.lock().take() {
+                                    stream.stop();
+                                }
+                                break;
+                            }
+                            if !user_stopped && matches!(target, ScreenTarget::SystemAudio) && started_at.elapsed() > RENEW_AGE {
+                                let quiet_ns = super::sys::now_ns().saturating_sub(health.heard.load(Ordering::Relaxed));
+                                if quiet_ns > RENEW_SILENCE.as_nanos() as u64 {
+                                    if let Some(stream) = running2.lock().take() {
+                                        stream.stop();
+                                    }
+                                    break;
+                                }
+                            }
                             let Some(active) = &active else { continue };
                             let now_active = active.load(Ordering::Relaxed);
                             if now_active == was_active {
@@ -511,7 +634,7 @@ impl ScreenCapture {
                             }
                             was_active = now_active;
                             // Al acelerar, la cuenta empieza con el intervalo nuevo.
-                            alive.fetch_max(super::sys::now_ns(), Ordering::Relaxed);
+                            health.alive.fetch_max(super::sys::now_ns(), Ordering::Relaxed);
                             if let Some(running) = running2.lock().as_ref() {
                                 running.set_frame_interval(frame_interval(fps, now_active));
                             }
@@ -622,7 +745,7 @@ impl AvCapture {
                 static MIC_STALL: AtomicBool = AtomicBool::new(false);
                 let stall = if video { take_fault("camera-stall", &CAMERA_STALL) } else { take_fault("mic-stall", &MIC_STALL) };
                 let stall_at = stall.map(|after| Instant::now() + after);
-                let sink = Arc::new(Sink { slot, audio, seen: Some(seen.clone()), cancelled: cancelled.clone(), stall_at, alive: None });
+                let sink = Arc::new(Sink { slot, audio, seen: Some(seen.clone()), cancelled: cancelled.clone(), stall_at, health: None });
                 let session = objc2::rc::autoreleasepool(|_| {
                     CaptureSession::build(
                         video,
@@ -761,6 +884,36 @@ const CAMERA_IDLE_STOP: Duration = Duration::from_secs(30);
 mod tests {
     use super::*;
 
+    /// Voz sintética con `gap` muestras a cero cada `cycle`.
+    fn torn_audio(cycle: usize, gap: usize, seconds: f32) -> Vec<f32> {
+        (0..(SAMPLE_RATE as f32 * seconds) as usize)
+            .map(|i| if i % cycle < gap { 0.0 } else { (i as f32 * 0.031).sin() * 0.04 + 0.001 })
+            .collect()
+    }
+
+    #[test]
+    fn periodic_gaps_in_the_computer_audio_are_detected() {
+        // Lo medido en directo: ≈52 muestras de silencio cada 512 o cada 1024.
+        for cycle in [512, 1024] {
+            let mut gaps = PeriodicGaps::default();
+            let found = torn_audio(cycle, 52, 1.0).chunks(960).any(|packet| gaps.push(packet));
+            assert!(found, "ciclo de {cycle}");
+        }
+    }
+
+    #[test]
+    fn normal_audio_is_not_mistaken_for_periodic_gaps() {
+        let clean = torn_audio(512, 0, 5.0);
+        // Pausas largas y una onda de pulsos (185 Hz) que no sigue ningún búfer.
+        let pauses = torn_audio(24_000, 9_600, 5.0);
+        let pulses = torn_audio(259, 120, 5.0);
+        let silence = vec![0.0; 48_000];
+        for (name, audio) in [("limpio", clean), ("pausas", pauses), ("pulsos", pulses), ("silencio", silence)] {
+            let mut gaps = PeriodicGaps::default();
+            assert!(!audio.chunks(960).any(|packet| gaps.push(packet)), "{name}");
+        }
+    }
+
     #[test]
     fn simultaneous_capture_uses_one_deadline_despite_different_callback_latency() {
         let capture = Instant::now();
@@ -776,7 +929,7 @@ mod tests {
 
     #[test]
     fn names_disconnected_usb_devices() {
-        let id = "AppleUSBAudioEngine:Focusrite:Vocaster One USB:V1RC92G2804E4D:1,2";
+        let id = "AppleUSBAudioEngine:Focusrite:Vocaster One USB:V1AB12C3456D7E:1,2";
         assert_eq!(name_from_unique_id(id).as_deref(), Some("Vocaster One USB"));
         assert_eq!(name_from_unique_id("BuiltInMicrophoneDevice"), None);
         assert_eq!(name_from_unique_id("AppleUSBAudioEngine:Focusrite"), None);

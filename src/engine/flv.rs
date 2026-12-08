@@ -30,6 +30,7 @@ pub struct MediaPacket {
     /// Cabecera de secuencia (SPS/PPS, AudioSpecificConfig) o metadatos.
     pub header: bool,
     /// Pista de vídeo (Enhanced RTMP multipista). La 0 es la de siempre.
+    /// En el audio, su frecuencia (ver `audio_track`).
     pub track: u8,
 }
 
@@ -324,7 +325,7 @@ pub fn video_frame_track(
     let frame_type = if keyframe { KEYFRAME } else { INTER_FRAME };
     let cts = cts_ms.clamp(-0x80_0000, 0x7F_FFFF).to_be_bytes();
     if track > 0 {
-        // Como OBS: sin desfase de composición, «frames X» y sin CTS.
+        // Sin desfase de composición, «frames X» (Enhanced RTMP): sin los 3 bytes de CTS.
         let packet = if cts_ms == 0 { PACKET_CODED_FRAMES_X } else { PACKET_CODED_FRAMES };
         body.push(EX_HEADER | frame_type | PACKET_MULTITRACK);
         body.push(ONE_TRACK | packet);
@@ -352,16 +353,57 @@ pub fn video_frame_track(
 /// AudioSpecificConfig para AAC-LC 48 kHz estéreo.
 pub const AAC_LC_48K_STEREO_ASC: [u8; 2] = [0x11, 0x90];
 
+const AAC_LC_44K_STEREO_ASC: [u8; 2] = [0x12, 0x10];
+
 pub fn audio_sequence_header() -> MediaPacket {
     const BODY: &[u8] = &[0xAF, 0x00, AAC_LC_48K_STEREO_ASC[0], AAC_LC_48K_STEREO_ASC[1]];
     MediaPacket { kind: PacketKind::Audio, ts_ms: 0, data: Bytes::from_static(BODY), keyframe: false, header: true, track: 0 }
 }
 
+/// Marca (en `MediaPacket::track`) de los paquetes de audio a `rate` Hz: 0 a
+/// 48 kHz, que es lo que reciben casi todos los destinos y la grabación.
+pub fn audio_track(rate: u32) -> u8 {
+    u8::from(rate == 44_100)
+}
+
+/// Adapta una cabecera (AAC o `onMetaData`, siempre a 48 kHz) a un destino que
+/// recibe el audio a `rate` Hz.
+pub fn header_at_rate(pkt: MediaPacket, rate: u32) -> MediaPacket {
+    if audio_track(rate) == 0 || !pkt.header {
+        return pkt;
+    }
+    let data = match pkt.kind {
+        PacketKind::Video => return pkt,
+        PacketKind::Audio => {
+            const BODY: &[u8] = &[0xAF, 0x00, AAC_LC_44K_STEREO_ASC[0], AAC_LC_44K_STEREO_ASC[1]];
+            Bytes::from_static(BODY)
+        }
+        PacketKind::Script => {
+            let mut body = Vec::with_capacity(pkt.data.len());
+            for mut value in amf_decode_all(&pkt.data) {
+                if let Amf::EcmaArray(props) = &mut value {
+                    for (_, v) in props.iter_mut().filter(|(k, _)| k == "audiosamplerate") {
+                        *v = Amf::Number(f64::from(rate));
+                    }
+                }
+                value.encode(&mut body);
+            }
+            body.into()
+        }
+    };
+    MediaPacket { data, ..pkt }
+}
+
+#[cfg(test)]
 pub fn audio_frame(aac: &[u8], ts_ms: u32) -> MediaPacket {
+    audio_frame_track(aac, ts_ms, 0)
+}
+
+pub fn audio_frame_track(aac: &[u8], ts_ms: u32, track: u8) -> MediaPacket {
     let mut body = Vec::with_capacity(aac.len() + 2);
     body.extend_from_slice(&[0xAF, 0x01]);
     body.extend_from_slice(aac);
-    MediaPacket { kind: PacketKind::Audio, ts_ms, data: body.into(), keyframe: false, header: false, track: 0 }
+    MediaPacket { kind: PacketKind::Audio, ts_ms, data: body.into(), keyframe: false, header: false, track }
 }
 
 #[cfg(test)]
@@ -405,7 +447,7 @@ mod tests {
         assert_eq!(&pkt.data[..5], &[0x27, 1, 0, 0, 33]);
     }
 
-    /// Mismo formato que `flv_packet_ex` de OBS (plugins/obs-outputs/flv-mux.c).
+    /// Formato multipista de la especificación Enhanced RTMP v2 (github.com/veovera/enhanced-rtmp).
     #[test]
     fn multitrack_layout() {
         let config = [1, 2, 3];

@@ -354,7 +354,7 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
-    for tab in 0..5 {
+    for tab in 0..6 {
         cx.update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
             frame(window, cx);
@@ -865,5 +865,39 @@ fn youtube_client_is_set_from_settings(cx: &mut TestAppContext) {
     main.read_with(&cx, |m, _| assert_eq!(m.config.youtube_client.id, "abc.apps"));
     // Con el Client ID ya se puede conectar (y el formulario se vuelve a pintar).
     cx.update(|window, cx| frame(window, cx));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
+fn chat_source_styles(cx: &mut TestAppContext) {
+    use crate::config::{ChatBackground, ChatFeed};
+    let (handle, main) = open(cx);
+    let id = cx
+        .update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| dialogs::add_source(m, dialogs::NewSource::ChatFeed, window, cx));
+            frame(window, cx);
+            main.read(cx).selected.expect("queda seleccionada")
+        })
+        .unwrap();
+    let feed = |cx: &gpui_kit::VisualTestContext| {
+        main.read_with(cx, |m, _| match &m.source(id).unwrap().kind {
+            SourceKind::ChatFeed(feed) => feed.clone(),
+            kind => panic!("{kind:?}"),
+        })
+    };
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    assert_eq!(feed(&cx), ChatFeed::default());
+    let row = cx.debug_bounds("chat-presets").expect("estilos");
+    for (name, preset) in ChatFeed::PRESETS.into_iter().rev() {
+        let selector: &'static str = Box::leak(format!("chat-preset-{name}").into_boxed_str());
+        let button = cx.debug_bounds(selector).expect(selector);
+        assert!(button.right() <= row.right(), "{name} cabe en el diálogo");
+        cx.simulate_click(button.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| frame(window, cx));
+        // Los campos toman los valores del estilo: ninguno lo deshace al aplicarse.
+        assert_eq!(feed(&cx), ChatFeed::default().with_preset(preset), "{name}");
+    }
+    assert_eq!(feed(&cx).background, ChatBackground::Bubbles);
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
