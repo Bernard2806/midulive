@@ -31,14 +31,13 @@ Environment variables with the same names work too, at build time or at run time
 ## Releases
 
 ```sh
-./scripts/release.sh 0.2.0           # bump, tag, build, publish
-./scripts/release.sh 0.2.0 --draft   # same, as a draft release
-./scripts/release.sh --dry-run       # only build and zip the current version in dist/
+./scripts/release.sh 0.2.0       # set the version, commit "chore(release): v0.2.0" and push
+./scripts/release.sh --dry-run   # only build and zip the current version in dist/
 ```
 
-The script checks that `main` is clean and up to date, sets the version in `Cargo.toml`, builds and signs the app, zips it as `dist/Midulive-X.Y.Z-macos-arm64.zip` with its SHA-256, commits `chore(release): vX.Y.Z`, tags, pushes and creates the GitHub release with notes grouped from the conventional commits since the previous tag.
+The release commit triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds the app on a macOS runner, tags `vX.Y.Z` and publishes the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip`, its SHA-256 and notes grouped from the conventional commits since the previous tag. The Action needs the `MIDULIVE_TWITCH_CLIENT_ID` repository secret (and, optionally, `MIDULIVE_YOUTUBE_CLIENT_ID` / `MIDULIVE_YOUTUBE_CLIENT_SECRET`).
 
-With a **Developer ID Application** certificate in the keychain and a notarytool profile in `MIDULIVE_NOTARY_PROFILE` (`xcrun notarytool store-credentials`), the app is signed with the hardened runtime, notarized and stapled. Without them, the release notes explain how to open an unnotarized app.
+Builds from the Action are ad-hoc signed and not notarized; the release notes explain how to open them. Locally, `scripts/package.sh` (behind `--dry-run`) signs with the hardened runtime, notarizes and staples when there is a **Developer ID Application** certificate in the keychain and a notarytool profile in `MIDULIVE_NOTARY_PROFILE` (`xcrun notarytool store-credentials`).
 
 ## Diagnostics
 
