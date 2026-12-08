@@ -1,3 +1,4 @@
+// Modificado por Midulive: ver MIDULIVE.md en la raíz de este crate.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]

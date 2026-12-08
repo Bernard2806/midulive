@@ -1,3 +1,4 @@
+// Modificado por Midulive: ver MIDULIVE.md en la raíz de este crate.
 use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, AvailableSpace, Bounds, ContentMask, Context,
     Element, ElementId, Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement,

@@ -1,3 +1,4 @@
+// Modificado por Midulive: ver MIDULIVE.md en la raíz de este crate.
 use std::fmt::Debug;
 
 use collections::FxHashMap;

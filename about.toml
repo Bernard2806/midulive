@@ -1,0 +1,26 @@
+# Configuración de cargo-about para THIRD_PARTY_LICENSES.md (ver scripts/licenses.sh).
+# Licencias aceptadas, por orden de preferencia cuando un crate ofrece varias.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "0BSD",
+    "MIT-0",
+    "CC0-1.0",
+    "Unlicense",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "NCSA",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+# Solo lo que se compila para la app (macOS).
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+# Los crates propios (publish = false) no son de terceros.
+private = { ignore = true }

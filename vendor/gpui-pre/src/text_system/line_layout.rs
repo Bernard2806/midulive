@@ -1,3 +1,4 @@
+// Modificado por Midulive: ver MIDULIVE.md en la raíz de este crate.
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
 use collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
