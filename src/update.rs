@@ -115,6 +115,8 @@ struct GitHubRelease {
     #[serde(default)]
     prerelease: bool,
     #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
 
@@ -151,6 +153,70 @@ fn newer_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
         page: release.html_url,
         version,
     }))
+}
+
+/// Lo que trae una versión, según las notas de su release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changes {
+    pub version: Version,
+    /// Página de la release en GitHub.
+    pub page: String,
+    /// Día de publicación (`AAAA-MM-DD`).
+    pub date: Option<String>,
+    /// Apartados de las notas (`New`, `Fixes`…) con sus puntos.
+    pub sections: Vec<(String, Vec<String>)>,
+}
+
+/// Las versiones publicadas después de `from` y hasta `to` (incluida), de la
+/// más nueva a la más antigua.
+pub fn changes_between(from: &Version, to: &Version) -> Result<Vec<Changes>> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
+    let resp = http::request("GET", &url, &[("X-GitHub-Api-Version", "2022-11-28")], http::Body::None)
+        .context(tr("No se pudieron leer las novedades", "Could not read what's new"))?;
+    if !resp.ok() {
+        bail!("{}", trf!("GitHub respondió {}: {}", "GitHub answered {}: {}", resp.status, resp.error_message()));
+    }
+    Ok(select_changes(resp.json()?, from, to))
+}
+
+fn select_changes(releases: Vec<GitHubRelease>, from: &Version, to: &Version) -> Vec<Changes> {
+    let mut changes: Vec<Changes> = releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| {
+            let version = Version::parse(&release.tag_name)?;
+            (version > *from && version <= *to).then(|| Changes {
+                sections: note_sections(release.body.as_deref().unwrap_or_default()),
+                date: release.published_at.and_then(|date| date.get(..10).map(str::to_string)),
+                page: release.html_url,
+                version,
+            })
+        })
+        .collect();
+    changes.sort_by(|a, b| b.version.cmp(&a.version));
+    changes
+}
+
+/// Los puntos de las notas de una release, por apartado (`## New`, `## Fixes`…).
+/// El de instalación no cuenta: no es una novedad.
+pub fn note_sections(notes: &str) -> Vec<(String, Vec<String>)> {
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut title = String::new();
+    for line in notes.lines().map(str::trim) {
+        if let Some(heading) = line.strip_prefix("## ") {
+            title = heading.trim().to_string();
+            continue;
+        }
+        let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) else { continue };
+        if title.eq_ignore_ascii_case("install") || item.trim().is_empty() {
+            continue;
+        }
+        match sections.last_mut() {
+            Some((last, items)) if *last == title => items.push(item.trim().to_string()),
+            _ => sections.push((title.clone(), vec![item.trim().to_string()])),
+        }
+    }
+    sections
 }
 
 /// La app que está abierta (`…/Midulive.app`), o `None` si no se ejecuta desde un
@@ -418,6 +484,7 @@ mod tests {
             body: Some("## New\n\n- something\n".into()),
             draft: false,
             prerelease: false,
+            published_at: Some(format!("2026-12-1{}T20:00:00Z", tag.len() % 10)),
             assets: assets
                 .iter()
                 .map(|name| GitHubAsset { name: name.to_string(), browser_download_url: format!("https://example.com/{name}") })
@@ -449,6 +516,37 @@ mod tests {
             {"name":"Midulive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://x/s"}]}"#;
         let release: GitHubRelease = serde_json::from_str(json).unwrap();
         assert_eq!(newer_release(release, &v("0.2.0")).unwrap().unwrap().notes, "");
+    }
+
+    #[test]
+    fn reads_release_notes_by_section() {
+        let notes = "## New\n\n- stream to Facebook\n- redesign Settings\n\n## Fixes\n\n* fix the chat\n\n\
+                     ## Install\n\n- not a change\n```sh\nbrew install\n```";
+        assert_eq!(
+            note_sections(notes),
+            [
+                ("New".to_string(), vec!["stream to Facebook".to_string(), "redesign Settings".to_string()]),
+                ("Fixes".to_string(), vec!["fix the chat".to_string()]),
+            ]
+        );
+        assert!(note_sections("Sin lista").is_empty());
+    }
+
+    #[test]
+    fn collects_the_versions_in_between() {
+        let releases = ["v0.1.0", "v0.4.0", "v0.2.0", "v0.3.0", "v0.5.0", "first-live-stream"].map(|tag| github(tag, &[]));
+        let versions = |from: &str, to: &str| {
+            select_changes(releases.iter().map(|r| github(&r.tag_name, &[])).collect(), &v(from), &v(to))
+                .into_iter()
+                .map(|c| c.version.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(versions("0.1.0", "0.4.0"), ["0.4.0", "0.3.0", "0.2.0"], "de la más nueva a la más antigua");
+        assert_eq!(versions("0.3.0", "0.4.0"), ["0.4.0"]);
+        assert!(versions("0.4.0", "0.4.0").is_empty());
+        let changes = select_changes(vec![github("v0.4.0", &[])], &v("0.3.0"), &v("0.4.0"));
+        assert_eq!(changes[0].date.as_deref(), Some("2026-12-16"));
+        assert_eq!(changes[0].sections, [("New".to_string(), vec!["something".to_string()])]);
     }
 
     #[test]

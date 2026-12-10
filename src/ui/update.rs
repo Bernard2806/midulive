@@ -2,18 +2,24 @@
 //! anuncian con un botón animado en la barra superior y, al pulsarlo, se
 //! descargan, se verifican y la app se reinicia en la nueva. Nunca durante un
 //! directo o una grabación: hasta que acaben, el botón espera.
+//!
+//! Al abrir una versión más nueva que la última que usó el perfil, enseña las
+//! novedades de todas las que hay en medio.
 
 use super::main_view::MainView;
 use super::palette;
 use super::twitch::lucide;
 use crate::i18n::tr;
-use crate::update::{self, Release, Version};
+use crate::update::{self, Changes, Release, Version};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Sizable as _, StyledExt as _, WindowExt as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// Primera búsqueda tras abrir la app, para no competir con el arranque.
@@ -66,6 +72,7 @@ impl Updater {
     /// `cargo run` y en las pruebas no se consulta GitHub si no se pide.
     pub fn start(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
+        self.whats_new(cx);
         let Some(app) = self.app.clone() else { return };
         if let Some(error) = update::take_failure() {
             self.toast(Notification::warning(error).title(tr("No se pudo actualizar", "Couldn't update")), cx);
@@ -254,6 +261,69 @@ impl Updater {
         );
     }
 
+    /// Si el perfil se usó por última vez con una versión anterior, enseña lo
+    /// que ha cambiado desde entonces (todas las versiones que se haya saltado) y
+    /// anota esta. Sin red, lo intenta la próxima vez que se abra.
+    fn whats_new(&mut self, cx: &mut Context<Self>) {
+        let Some(main) = self.main.upgrade() else { return };
+        let current = Version::current();
+        let last = Version::parse(&main.read(cx).config.last_version);
+        let Some(from) = last.filter(|last| *last < current) else {
+            // La misma, una posterior (se volvió a una versión anterior) o ilegible.
+            record_version(&main, cx);
+            return;
+        };
+        let to = current.clone();
+        cx.spawn(async move |this, cx| {
+            let changes = match on_thread({
+                let from = from.clone();
+                move || update::changes_between(&from, &to)
+            })
+            .await
+            {
+                Ok(changes) => changes,
+                Err(error) => {
+                    log::warn!("No se pudieron leer las novedades desde la {from}: {error:#}");
+                    return;
+                }
+            };
+            log::info!("Novedades desde la {from}: {} versiones", changes.len());
+            let changes: Rc<[Changes]> = changes.into();
+            // Sin interrumpir un directo ni otro diálogo: espera a que acaben.
+            loop {
+                let shown = this.update(cx, |u, cx| {
+                    if !changes.is_empty() && (u.is_live(cx) || !u.show_whats_new(changes.clone(), &from, cx)) {
+                        return false;
+                    }
+                    if let Some(main) = u.main.upgrade() {
+                        record_version(&main, cx);
+                    }
+                    true
+                });
+                match shown {
+                    Ok(false) => cx.background_executor().timer(Duration::from_secs(3)).await,
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Abre el diálogo de novedades si no hay otro abierto.
+    fn show_whats_new(&self, changes: Rc<[Changes]>, from: &Version, cx: &mut App) -> bool {
+        let Some(window) = self.window else { return false };
+        let from = from.clone();
+        window
+            .update(cx, |_, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return false;
+                }
+                open_whats_new(changes, from, window, cx);
+                true
+            })
+            .unwrap_or(false)
+    }
+
     fn is_live(&self, cx: &App) -> bool {
         self.main.upgrade().is_some_and(|main| main.read(cx).is_live())
     }
@@ -262,6 +332,199 @@ impl Updater {
         let Some(window) = self.window else { return };
         window.update(cx, |_, window, cx| window.push_notification(notification, cx)).ok();
     }
+}
+
+/// Anota en el perfil que ya se ha abierto con esta versión.
+fn record_version(main: &Entity<MainView>, cx: &mut App) {
+    let current = Version::current().to_string();
+    main.update(cx, |m, cx| {
+        if m.config.last_version != current {
+            m.config.last_version = current;
+            m.settings_changed(cx);
+        }
+    });
+}
+
+/// Diálogo de novedades: los cambios de cada versión desde `from`, la que tenía
+/// el perfil, como una línea de tiempo de la más nueva a la más antigua.
+pub fn open_whats_new(changes: Rc<[Changes]>, from: Version, window: &mut Window, cx: &mut App) {
+    let Some(newest) = changes.first() else { return };
+    let title = trf!("Ya tienes Midulive {}", "You're on Midulive {}", newest.version);
+    let lead = if changes.len() > 1 {
+        trf!("Esto es lo que ha cambiado desde la {from}.", "Here's what changed since {from}.")
+    } else {
+        tr("Esto es lo que trae.", "Here's what it brings.").to_string()
+    };
+    let page = newest.page.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let theme = cx.theme();
+        let page = page.clone();
+        let last = changes.len() - 1;
+        dialog.w(px(520.)).child(
+            v_flex()
+                .gap_5()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .pr_8()
+                        .child(div().text_xl().font_semibold().child(title.clone()))
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(lead.clone())),
+                )
+                .child(
+                    v_flex()
+                        .id("whats-new-list")
+                        .debug_selector(|| "whats-new".into())
+                        .max_h(px(420.))
+                        .overflow_y_scrollbar()
+                        .pr_3()
+                        .children(changes.iter().enumerate().map(|(ix, change)| version_changes(change, ix == 0, ix == last, cx))),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            Button::new("whats-new-page")
+                                .ghost()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label(tr("Notas en GitHub", "Notes on GitHub"))
+                                .on_click(move |_, _, cx| cx.open_url(&page)),
+                        )
+                        .child(
+                            Button::new("whats-new-close")
+                                .primary()
+                                .small()
+                                .px_5()
+                                .label(tr("Entendido", "Got it"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                ),
+        )
+    });
+}
+
+/// Un tramo de la línea de tiempo: el punto de la versión (encendido en la
+/// instalada), su número y fecha, y sus cambios con el icono de su tipo.
+fn version_changes(change: &Changes, installed: bool, last: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    let accent = palette::accent();
+    // La instalada, encendida y con un halo; las anteriores, huecas.
+    let dot = if installed {
+        div()
+            .size(px(15.))
+            .rounded_full()
+            .bg(accent.opacity(0.25))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(9.)).rounded_full().bg(accent))
+    } else {
+        div()
+            .size(px(15.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(9.)).rounded_full().border_2().border_color(theme.muted_foreground.opacity(0.6)))
+    };
+    let items = change.sections.iter().flat_map(|(title, items)| items.iter().map(move |item| (kind(title), item)));
+    h_flex()
+        .items_stretch()
+        .gap_3()
+        .child(
+            v_flex()
+                .w(px(15.))
+                .flex_none()
+                .items_center()
+                .pt(px(3.))
+                .child(dot)
+                .when(!last, |el| el.child(div().flex_1().w(px(1.)).mt_1p5().bg(theme.border))),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .when(!last, |el| el.pb_6())
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().text_base().font_semibold().child(change.version.to_string()))
+                        .when(installed, |el| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .rounded(px(4.))
+                                    .bg(accent.opacity(0.16))
+                                    .text_color(accent)
+                                    .text_xs()
+                                    .font_medium()
+                                    .child(tr("Instalada", "Installed")),
+                            )
+                        })
+                        .when_some(change.date.as_deref().and_then(format_date), |el, date| {
+                            el.child(div().text_xs().text_color(theme.muted_foreground).child(date))
+                        }),
+                )
+                .when(change.sections.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(tr("Mejoras internas, sin cambios a la vista.", "Internal improvements, nothing visible.")),
+                    )
+                })
+                .children(items.map(|((icon, color, label), item)| {
+                    h_flex()
+                        .items_start()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("kind-{}-{item}", change.version)))
+                                .flex_none()
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .bg(color.opacity(0.14))
+                                .text_color(color)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon.xsmall())
+                                .tooltip(move |window, cx| Tooltip::new(label).build(window, cx)),
+                        )
+                        .child(div().flex_1().min_w_0().pt(px(1.)).text_sm().child(capitalize(item)))
+                })),
+        )
+}
+
+/// Icono, color y nombre del tipo de cambio según el apartado de las notas.
+fn kind(section: &str) -> (Icon, Hsla, &'static str) {
+    match section.to_ascii_lowercase().as_str() {
+        "fixes" => (super::AppIcon::Wrench.icon(), palette::ok(), tr("Corrección", "Fix")),
+        "performance" => (lucide("cpu"), palette::warn(), tr("Rendimiento", "Performance")),
+        _ => (super::AppIcon::Sparkles.icon(), palette::accent(), tr("Novedad", "New")),
+    }
+}
+
+/// `2026-12-10` → «10 dic 2026» / «Dec 10, 2026».
+fn format_date(date: &str) -> Option<String> {
+    use chrono::Datelike as _;
+    let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    let month = [
+        tr("ene", "Jan"),
+        tr("feb", "Feb"),
+        tr("mar", "Mar"),
+        tr("abr", "Apr"),
+        tr("may", "May"),
+        tr("jun", "Jun"),
+        tr("jul", "Jul"),
+        tr("ago", "Aug"),
+        tr("sept", "Sep"),
+        tr("oct", "Oct"),
+        tr("nov", "Nov"),
+        tr("dic", "Dec"),
+    ][date.month0() as usize];
+    let (day, year) = (date.day(), date.year());
+    Some(trf!("{day} {month} {year}", "{month} {day}, {year}"))
 }
 
 /// Ejecuta `f` en un hilo propio (las peticiones HTTP bloquean) y espera su resultado.
@@ -277,10 +540,10 @@ async fn on_thread<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Se
 /// tooltip del botón.
 fn highlights(notes: &str) -> Vec<String> {
     const MAX: usize = 6;
-    let items: Vec<String> = notes
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("- ").or_else(|| line.trim().strip_prefix("* ")))
-        .map(|item| format!("• {}", capitalize(item.trim())))
+    let items: Vec<String> = update::note_sections(notes)
+        .into_iter()
+        .flat_map(|(_, items)| items)
+        .map(|item| format!("• {}", capitalize(&item)))
         .collect();
     if items.len() <= MAX {
         return items;
