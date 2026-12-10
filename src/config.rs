@@ -1661,6 +1661,9 @@ pub struct Config {
     /// Los avisos de macOS no salen en las capturas de pantalla ni en el audio
     /// del sistema (Ajustes → General). Activado por defecto.
     pub hide_notifications: bool,
+    /// Buscar versiones nuevas al abrir la app y cada pocas horas (Ajustes →
+    /// General). Activado por defecto; sólo se instalan al pedirlo.
+    pub check_updates: bool,
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -1767,6 +1770,7 @@ impl Default for Config {
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
             hide_notifications: true,
+            check_updates: true,
         }
     }
 }
@@ -2447,6 +2451,7 @@ mod canvas_tests {
         assert_eq!(config.transition, TransitionSettings::default());
         assert!(!config.vertical.enabled && config.output.dynamic_bitrate);
         assert!(config.hide_notifications, "los avisos se ocultan por defecto, también en configuraciones de antes");
+        assert!(config.check_updates, "se buscan versiones nuevas por defecto");
     }
 
     #[test]
