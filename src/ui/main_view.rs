@@ -488,8 +488,8 @@ impl MainView {
         let streaming = self.engine.is_streaming();
         if on {
             if !dest.is_configured() {
-                // Sin clave no se puede activar: se abre directamente la configuración.
-                settings::open(self, window, cx);
+                // Sin clave no se puede activar: se abre su configuración, desplegada.
+                settings::open_destination(self, id, window, cx);
                 return;
             }
             if dest.needs_vertical() && !self.config.vertical.enabled {
