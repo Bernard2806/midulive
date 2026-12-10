@@ -1547,6 +1547,18 @@ impl SettingsView {
                                 ),
                                 cx,
                             )
+                            .child(
+                                Button::new("mouse-permission")
+                                    .xsmall()
+                                    .outline()
+                                    .flex_none()
+                                    .icon(IconName::ExternalLink)
+                                    .label(tr("Dar permiso", "Grant permission"))
+                                    .on_click(|_, _, cx| {
+                                        ::platform::input::request_permission();
+                                        cx.open_url(::platform::input::PERMISSION_SETTINGS_URL);
+                                    }),
+                            ),
                         )
                     })
                     .child(card(rows, cx))
