@@ -49,6 +49,14 @@ Video never touches the CPU: capture, compositing (Metal), preview and hardware 
 
 ## Install
 
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask midudev/tap/midulive
+```
+
+Or by hand:
+
 1. Download the latest `Midulive-…-macos-arm64.zip` from [Releases](https://github.com/midudev/midulive/releases/latest).
 2. Unzip it and move **Midulive** to Applications.
 3. Open it, add your stream keys in **Settings → Stream** (`⌘,`) and hold **Start Streaming**.

@@ -74,7 +74,7 @@ section() {
 section feat "New"
 section fix "Fixes"
 section perf "Performance"
-printf '## Install\n\nUnzip and move **Midulive** to Applications.\n\nRequires macOS 14 or later on Apple Silicon.\n' >> "$NOTES"
+printf '## Install\n\nUnzip and move **Midulive** to Applications, or install it with Homebrew:\n\n```sh\nbrew install --cask midudev/tap/midulive\n```\n\nRequires macOS 14 or later on Apple Silicon.\n' >> "$NOTES"
 
 echo "Paquete: $ZIP"
 echo "Notas: $NOTES"

@@ -7,12 +7,13 @@
 #
 # Hace el commit «chore(release): v0.2.0», empaqueta la app con scripts/package.sh,
 # sube el commit con la etiqueta v0.2.0 y crea la release de GitHub con el zip, su
-# SHA-256 y las notas de los commits desde la versión anterior. Si algo falla antes
-# de subir nada, deshace el commit.
+# SHA-256 y las notas de los commits desde la versión anterior. Por último apunta el
+# cask de Homebrew (midudev/homebrew-tap) a la versión nueva. Si algo falla antes de
+# subir nada, deshace el commit.
 #
 # Necesita el certificado «Developer ID Application» en el llavero, credenciales de
 # notarytool en el perfil MIDULIVE_NOTARY_PROFILE (por defecto «midulive»; ver
-# docs/DEVELOPMENT.md) y `gh` con la sesión iniciada.
+# docs/DEVELOPMENT.md) y `gh` con la sesión iniciada y permiso de escritura en el tap.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -25,6 +26,7 @@ esac
 VERSION=$1
 echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "versión no válida: $VERSION"
 TAG="v$VERSION"
+TAP_REPO=midudev/homebrew-tap
 export MIDULIVE_NOTARY_PROFILE="${MIDULIVE_NOTARY_PROFILE:-midulive}"
 
 [ -z "$(git status --porcelain)" ] || die "hay cambios sin commit"
@@ -33,6 +35,8 @@ git fetch --quiet --tags origin main
 git merge-base --is-ancestor origin/main HEAD || die "main va por detrás de origin/main"
 git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && die "la versión $TAG ya está publicada"
 gh auth status >/dev/null 2>&1 || die "gh no tiene la sesión iniciada (gh auth login)"
+[ "$(gh api "repos/$TAP_REPO" --jq .permissions.push 2>/dev/null)" = true ] ||
+	die "gh no puede escribir en $TAP_REPO (el tap de Homebrew)"
 security find-identity -v -p codesigning | grep -q '"Developer ID Application' ||
 	die "falta el certificado «Developer ID Application» en el llavero"
 xcrun notarytool history --keychain-profile "$MIDULIVE_NOTARY_PROFILE" >/dev/null 2>&1 ||
@@ -75,3 +79,19 @@ trap - EXIT INT TERM
 gh release create "$TAG" "$ZIP" "$ZIP.sha256" --verify-tag --title "Midulive $VERSION" --notes-file "$NOTES" ||
 	die "$TAG ya está subida, pero la release no se ha creado. Reinténtalo con:
   gh release create $TAG $ZIP $ZIP.sha256 --verify-tag --title 'Midulive $VERSION' --notes-file $NOTES"
+
+# El cask de Homebrew (brew install --cask midudev/tap/midulive) apunta a la versión
+# nueva: `brew upgrade` la instala desde el zip que se acaba de subir.
+SHA256=$(cut -d' ' -f1 "$ZIP.sha256")
+update_tap() {
+	tap=$(mktemp -d) &&
+		gh repo clone "$TAP_REPO" "$tap" -- --quiet --depth 1 &&
+		sed -i '' -e "s/^  version \".*\"/  version \"$VERSION\"/" \
+			-e "s/^  sha256 \".*\"/  sha256 \"$SHA256\"/" "$tap/Casks/midulive.rb" &&
+		git -C "$tap" commit --quiet -am "midulive $VERSION" &&
+		git -C "$tap" push --quiet &&
+		rm -rf "$tap"
+}
+update_tap || die "la release $TAG está publicada, pero el cask de Homebrew no se ha actualizado.
+Pon version \"$VERSION\" y sha256 \"$SHA256\" en Casks/midulive.rb de $TAP_REPO"
+echo "Publicada $TAG; el cask de Homebrew ya apunta a ella."
