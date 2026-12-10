@@ -1182,16 +1182,33 @@ impl SettingsView {
         let missing_permission = (learning || !bindings.is_empty()) && !::platform::input::has_permission();
         let language = m.config.ui.language;
         let languages = crate::i18n::Language::ALL.iter().map(|l| (l.label().to_string(), *l)).collect();
+        let hide_notifications = m.config.hide_notifications;
         v_flex()
             .child(
-                h_flex()
-                    .gap_4()
+                v_flex()
                     .pb_3()
                     .mb_3()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(div().w(px(210.)).flex_none().text_sm().child(tr("Idioma", "Language")))
-                    .child(choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx))),
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .py_1p5()
+                            .child(div().w(px(210.)).flex_none().text_sm().child(tr("Idioma", "Language")))
+                            .child(choice("language", main, languages, language, false, |m, l, cx| m.set_language(l, cx))),
+                    )
+                    .child(field(
+                        tr("Ocultar las notificaciones", "Hide notifications"),
+                        Some(tr(
+                            "Los avisos de macOS no salen en el directo ni en las grabaciones al capturar la pantalla. Tú los sigues viendo.",
+                            "macOS notifications stay out of your stream and recordings when you capture the screen. You still see them.",
+                        )),
+                        Switch::new("hide-notifications").checked(hide_notifications).on_change(on(
+                            main,
+                            |m, on: &bool, _, cx| m.set_hide_notifications(*on, cx),
+                        )),
+                        cx,
+                    )),
             )
             .child(div().pb_1().text_sm().font_semibold().child(tr("Botones del ratón", "Mouse buttons")))
             .child(

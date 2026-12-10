@@ -933,6 +933,13 @@ impl MainView {
         cx.refresh_windows();
     }
 
+    /// Ajustes → General: los avisos de macOS no salen en las capturas.
+    pub fn set_hide_notifications(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.config.hide_notifications = on;
+        self.engine.set_hide_notifications(on);
+        self.settings_changed(cx);
+    }
+
     pub fn set_mouse_action(&mut self, button: i64, action: MouseAction, cx: &mut Context<Self>) {
         if let Some(binding) = self.config.mouse_buttons.iter_mut().find(|b| b.button == button) {
             binding.action = action;

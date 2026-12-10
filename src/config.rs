@@ -1646,6 +1646,9 @@ pub struct Config {
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
+    /// Los avisos de macOS no salen en las capturas de pantalla ni en el audio
+    /// del sistema (Ajustes → General). Activado por defecto.
+    pub hide_notifications: bool,
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -1751,6 +1754,7 @@ impl Default for Config {
             youtube: None,
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
+            hide_notifications: true,
         }
     }
 }
@@ -2402,6 +2406,7 @@ mod canvas_tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.transition, TransitionSettings::default());
         assert!(!config.vertical.enabled && config.output.dynamic_bitrate);
+        assert!(config.hide_notifications, "los avisos se ocultan por defecto, también en configuraciones de antes");
     }
 
     #[test]
