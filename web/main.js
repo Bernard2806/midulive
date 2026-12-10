@@ -13,7 +13,7 @@ const ES = {
   destinations: "Destinos",
   live: "En directo",
   title: "Emite en todas partes a la vez.",
-  lead: "Una app nativa de macOS para emitir en YouTube, Twitch, Kick, TikTok, Instagram y X al mismo tiempo. Una sola codificación por hardware, ligera para tu Mac.",
+  lead: "Una app nativa de macOS para emitir en YouTube, Twitch, Kick, TikTok, Instagram, X y Facebook al mismo tiempo. Una sola codificación por hardware, ligera para tu Mac.",
   download: "Descargar para macOS",
   source: "Ver el código",
   version: "Versión",

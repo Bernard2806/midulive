@@ -32,17 +32,19 @@ pub enum Platform {
     Instagram,
     TikTok,
     X,
+    Facebook,
     Custom,
 }
 
 impl Platform {
-    pub const ALL: [Platform; 7] = [
+    pub const ALL: [Platform; 8] = [
         Platform::YouTube,
         Platform::Twitch,
         Platform::Kick,
         Platform::Instagram,
         Platform::TikTok,
         Platform::X,
+        Platform::Facebook,
         Platform::Custom,
     ];
 
@@ -54,6 +56,7 @@ impl Platform {
             Platform::Instagram => "Instagram",
             Platform::TikTok => "TikTok",
             Platform::X => "X",
+            Platform::Facebook => "Facebook",
             Platform::Custom => tr("RTMP personalizado", "Custom RTMP"),
         }
     }
@@ -67,6 +70,8 @@ impl Platform {
             Platform::Instagram => "rtmps://live-upload.instagram.com:443/rtmp",
             Platform::TikTok => "",
             Platform::X => "rtmps://va.pscp.tv:443/x",
+            // Sólo acepta RTMPS: por RTMP sin cifrar rechaza la conexión.
+            Platform::Facebook => "rtmps://live-api-s.facebook.com:443/rtmp",
             Platform::Custom => "",
         }
     }
@@ -94,6 +99,10 @@ impl Platform {
                 "Media Studio → Producer → Sources → RTMP (requiere Premium)",
                 "Media Studio → Producer → Sources → RTMP (requires Premium)",
             ),
+            Platform::Facebook => tr(
+                "Live Producer → Software de streaming → Clave de transmisión",
+                "Live Producer → Streaming software → Stream key",
+            ),
             Platform::Custom => tr("Cualquier servidor RTMP o RTMPS", "Any RTMP or RTMPS server"),
         }
     }
@@ -110,6 +119,7 @@ impl Platform {
             Platform::Instagram => Some("https://www.instagram.com/"),
             Platform::TikTok => Some("https://livecenter.tiktok.com/producer"),
             Platform::X => Some("https://x.com/i/live-studio"),
+            Platform::Facebook => Some("https://www.facebook.com/live/producer"),
             Platform::Custom => None,
         }
     }
@@ -123,6 +133,8 @@ impl Platform {
             Platform::Instagram => 6_000,
             Platform::TikTok => 6_000,
             Platform::X => 12_000,
+            // Lo que recomienda Facebook para 1080p a 60 fps.
+            Platform::Facebook => 9_000,
             Platform::Custom => u32::MAX,
         }
     }
@@ -1875,6 +1887,17 @@ impl Config {
         new_id();
         NEXT_ID.fetch_max(initial_max.saturating_add(1), Ordering::Relaxed);
 
+        // Cada plataforma tiene su destino principal, que no se puede borrar. Un
+        // perfil guardado antes de que existiera una plataforma la recibe
+        // desactivada, detrás de las demás y antes de los personalizados.
+        for platform in Platform::ALL {
+            if platform == Platform::Custom || self.destinations.iter().any(|d| d.platform == platform) {
+                continue;
+            }
+            let at = self.destinations.iter().rposition(|d| d.platform != Platform::Custom).map_or(0, |ix| ix + 1);
+            self.destinations.insert(at, Destination::new(platform));
+        }
+
         let mut seen_ids = std::collections::HashSet::new();
         for dest in &mut self.destinations {
             if dest.id == 0 || !seen_ids.insert(dest.id) {
@@ -2391,6 +2414,23 @@ mod canvas_tests {
         assert_eq!(config.primary_destination(Platform::YouTube).unwrap().id, main_id);
         // Las plataformas verticales no dependen del interruptor.
         assert!(!Destination::new(Platform::TikTok).needs_vertical());
+    }
+
+    #[test]
+    fn saved_profiles_get_new_platforms_before_custom_destinations() {
+        let mut config = Config::default();
+        config.destinations.retain(|d| d.platform != Platform::Facebook);
+        let custom = Destination::new(Platform::Custom);
+        config.destinations.push(custom.clone());
+        config.normalize();
+        let facebook = config.destinations.iter().position(|d| d.platform == Platform::Facebook).unwrap();
+        assert!(!config.destinations[facebook].enabled);
+        assert_eq!(config.destinations[facebook].server, "rtmps://live-api-s.facebook.com:443/rtmp");
+        assert_eq!(config.destinations[facebook + 1].id, custom.id, "antes de los personalizados");
+        let before = config.destinations.len();
+        config.normalize();
+        assert_eq!(config.destinations.len(), before, "no se duplica");
+        assert_eq!(Config::default().destinations.len(), Platform::ALL.len() - 1, "sin personalizado de serie");
     }
 
     #[test]
