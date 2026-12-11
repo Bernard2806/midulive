@@ -4,6 +4,8 @@
 //! [--resync] resincroniza dos veces durante la emisión de prueba.
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
+//! [--measure-metal] tiempo GPU acumulado en ns y número de previews escalados.
+//! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--browser-adaptive] espacia capturas.
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
@@ -11,6 +13,10 @@ use crate::engine::Engine;
 use std::time::Duration;
 
 pub fn run(args: &[String]) -> i32 {
+    use crate::engine::compositor::{MEASURE_METAL, METAL_NS, SCALED_PREVIEWS};
+    use std::sync::atomic::Ordering::Relaxed;
+    let measure = args.iter().any(|a| a == "--measure-metal");
+    MEASURE_METAL.store(measure, Relaxed);
     let mut config = Config::default();
     let (width, height, fps, kbps) = if args.iter().any(|a| a == "--1080p60") {
         (1920, 1080, 60, 6000)
@@ -132,6 +138,14 @@ pub fn run(args: &[String]) -> i32 {
         (src.x, src.y, src.w, src.h) = (640.0, 360.0, 640.0, 360.0);
         scene.sources.push(src);
     }
+    if let Some(path) = value_of("--image") {
+        let mut src = Source::new("Logo", SourceKind::Image { path }, canvas);
+        src.set_rect((30., 30., 320., 320.));
+        scene.sources.push(src);
+    }
+    if args.iter().any(|a| a == "--cover") {
+        scene.sources.push(Source::new("Cartela", SourceKind::Color { rgb: 0x166534 }, canvas));
+    }
     if args.iter().any(|a| a == "--countdown") {
         // Cuenta atrás de 3 s que arranca ya: permite ver el cambio de texto cada segundo.
         let mut countdown = crate::config::Countdown { duration_secs: 3, ..Default::default() };
@@ -150,6 +164,7 @@ pub fn run(args: &[String]) -> i32 {
         if let Some(fps) = value_of("--browser-fps").and_then(|v| v.parse().ok()) {
             browser.fps = fps;
         }
+        browser.adaptive_fps = args.iter().any(|a| a == "--browser-adaptive");
         scene.sources.push(Source::new("Navegador", SourceKind::Browser(browser), canvas));
     }
     let chat_ms: Option<u64> = value_of("--chat").and_then(|v| v.parse().ok());
@@ -266,6 +281,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     let resync = args.iter().any(|a| a == "--resync");
     let transition = args.iter().any(|a| a == "--transition");
+    let start = std::time::Instant::now();
     for i in 0..secs {
         for _ in 0..10 {
             // Mantiene vivo el preview (en la app lo marca la ventana al pintarse).
@@ -313,6 +329,9 @@ pub fn run(args: &[String]) -> i32 {
                 engine.remove_destination(dest.id);
                 println!("t={}s − {} (en directo)", i + 1, dest.name);
             }
+        }
+        if measure {
+            println!("metal t={:.6} ns={} previews={}", start.elapsed().as_secs_f64(), METAL_NS.load(Relaxed), SCALED_PREVIEWS.load(Relaxed));
         }
         let s = engine.stats();
         let levels = engine.levels();

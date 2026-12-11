@@ -1200,6 +1200,18 @@ impl SourceEditor {
                             .child(Input::new(&fields.size[1]).prefix(div().text_xs().child(tr("Al", "H"))))
                             .child(fps),
                     )
+                    .child(Switch::new("browser-adaptive").small()
+                        .label(tr("Reducir FPS si no hay cambios", "Reduce FPS when idle"))
+                        .checked(browser.adaptive_fps)
+                        .on_change(cx.listener(move |this, on: &bool, _, cx| {
+                            this.main.update(cx, |m, cx| {
+                                if let Some(SourceKind::Browser(b)) = m.source_mut(id).map(|s| &mut s.kind) {
+                                    b.adaptive_fps = *on;
+                                    m.scene_changed(cx);
+                                }
+                            }).ok();
+                            cx.notify();
+                        })))
                     .child(div().text_xs().text_color(muted).child(
                         tr(
                             "Sólo se carga mientras la fuente se ve y sólo se captura si hay preview o emisión. Intro aplica los cambios.",

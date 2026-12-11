@@ -87,7 +87,10 @@ End-to-end test without the UI (composites, encodes, records and streams):
 cargo run -- --selftest --secs 5 rtmp://127.0.0.1:1935/live
 cargo run -- --selftest --list    # detected displays, windows, cameras and microphones
 MIDULIVE_FRAME_TIMINGS=1 cargo run --release -- --selftest --1080p60 --secs 10   # per-frame timings
+cargo run --release -- --selftest --1080p60 --secs 20 --measure-metal --video clip.mp4 --image logo.png
 ```
+
+For repeatable comparisons use the same local files, output settings and preview size. With `--measure-metal`, subtract two `metal` samples after warm-up. Divide the difference in `ns` by the elapsed seconds and by 1,000,000 to get compositor GPU ms/s, summed across canvases. `previews` counts scaled previews attached to program submissions. The regular CPU and memory samples cover the app process (one core = 100%, physical footprint in MiB), excluding separate WebKit processes. Use `--cover --remove-bg` with a video to exercise covered sources or `--browser-adaptive` with a browser source to exercise idle capture.
 
 Selftest options: `--hevc`, `--software`, `--flv`, `--camera`, `--mic`, `--display`, `--window <id>`, `--video <path>`, `--browser <url>`, `--effects`, `--remove-bg`, `--vertical`, `--late-vertical`, `--preview-vertical`, `--transition`, `--snapshot <file.png>`.
 
@@ -104,7 +107,7 @@ cargo test --release ui_frame_costs -- --ignored --nocapture               # CPU
 - Capture, compositing, preview and encoding share the same IOSurface buffers: video never goes through the CPU. The Metal compositor writes NV12, the format the encoder takes.
 - An unchanged scene isn't recomposited; a still web page doesn't count as a change.
 - Expensive work only exists while used: the vertical encoder, person segmentation and each web page. With no preview, stream or recording, screen capture drops to 1 fps and the camera eventually stops.
-- The preview renders at its on-screen size and pauses when the window is hidden. Window panels are cached views, so neither preview frames nor meters rebuild them (`vendor/gpui-pre` carries two GPUI performance patches, see its `MIDULIVE.md`).
+- The preview renders at its on-screen size and pauses when the window is hidden. Eco mode caps preview updates at 30 fps even during recording or streaming. Window panels are cached views, so neither preview frames nor meters rebuild them (`vendor/gpui-pre` carries two GPUI performance patches, see its `MIDULIVE.md`).
 - Text, countdowns and chat messages are rasterized with CoreGraphics, off the compositing thread.
 - Own RTMP/RTMPS client and MP4/FLV muxers, no ffmpeg. Each destination writes straight from the shared packet buffer.
 - Chat clients and dropped destinations sleep until there is something to do.

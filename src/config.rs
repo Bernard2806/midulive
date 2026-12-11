@@ -397,7 +397,7 @@ pub struct VideoSettings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Limita el preview a 30 fps cuando no se emite ni se graba.
+    /// Limita sólo el preview a 30 fps, también en directo.
     pub eco_preview: bool,
 }
 
@@ -882,6 +882,8 @@ pub struct BrowserSource {
     pub height: u32,
     /// Fotogramas por segundo a los que se captura la página.
     pub fps: u32,
+    /// Espacia las instantáneas de páginas estáticas (opcional por la latencia).
+    pub adaptive_fps: bool,
     /// CSS que se inyecta en la página (fondo transparente por defecto).
     pub css: String,
 }
@@ -891,7 +893,7 @@ pub const BROWSER_FPS: [u32; 5] = [10, 15, 24, 30, 60];
 
 impl Default for BrowserSource {
     fn default() -> Self {
-        Self { url: String::new(), width: 1920, height: 1080, fps: 30, css: BROWSER_DEFAULT_CSS.into() }
+        Self { url: String::new(), width: 1920, height: 1080, fps: 30, adaptive_fps: false, css: BROWSER_DEFAULT_CSS.into() }
     }
 }
 

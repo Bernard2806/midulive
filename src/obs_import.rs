@@ -779,6 +779,7 @@ impl Importer<'_> {
                             width: page.0.round().clamp(16.0, 4096.0) as u32,
                             height: page.1.round().clamp(16.0, 4096.0) as u32,
                             fps: fps.clamp(1, 60) as u32,
+                            adaptive_fps: false,
                             css: s["css"].as_str().map(str::to_string).unwrap_or_else(|| crate::config::BROWSER_DEFAULT_CSS.into()),
                         };
                         self.note(format!("«{name}»: página web importada; su audio (alertas con sonido) no se captura"));

@@ -83,9 +83,22 @@ impl Compositor {
         (!layers.is_empty()).then_some(TwitchLayers { layers, preview_only })
     }
 
+    pub fn recycle_alert_layers(&mut self, mut layers: Vec<Layer>) {
+        layers.clear();
+        self.twitch_layers = layers;
+    }
+
+    /// Sólo para un programa que alimenta exclusivamente a Twitch. Las
+    /// pruebas se siguen dibujando en una copia privada para el preview.
+    pub fn append_live_alert(&mut self, layers: &mut Vec<Layer>) {
+        if !self.twitch_preview_only {
+            layers.append(&mut self.twitch_layers);
+        }
+    }
+
     /// Hay una alerta que pintar (o que se está yendo).
-    pub fn shows_twitch_alert(&self) -> bool {
-        self.alert.shown(self.clock).is_some()
+    pub fn needs_alert_variant(&self, twitch_only: bool) -> bool {
+        self.alert.shown(self.clock).is_some_and(|(alert, _)| !twitch_only || alert.test)
     }
 
     pub(super) fn compose_twitch_alerts(&mut self, source: &Source, style: &TwitchAlertStyle) {
@@ -277,13 +290,20 @@ mod tests {
             variant.extend(twitch.layers);
             assert!(comp.render(&variant, Target::Program).is_some());
 
+            let mut exclusive = comp.compose(&scene, |_| None);
+            assert!(!comp.needs_alert_variant(true));
+            comp.append_live_alert(&mut exclusive);
+            assert_eq!(exclusive.len(), 3);
+            assert!(comp.take_twitch_layers().is_none());
+            assert!(comp.render(&exclusive, Target::Program).is_some());
+
             // Al quitarla sale animada y después ya no se pinta.
             comp.set_twitch_alert(None);
-            assert!(comp.shows_twitch_alert());
+            assert!(comp.needs_alert_variant(false));
             comp.set_clock(start + Duration::from_secs(3));
             comp.compose(&scene, |_| None);
             assert!(comp.take_twitch_layers().is_none());
-            assert!(!comp.shows_twitch_alert());
+            assert!(!comp.needs_alert_variant(false));
         });
     }
 
@@ -304,7 +324,10 @@ mod tests {
 
             comp.set_twitch_alert(Some(Arc::new(TwitchAlert { test: true, ..(*alert(2)).clone() })));
             comp.set_clock(start + Duration::from_secs(2));
-            comp.compose(&scene, |_| None);
+            let mut exclusive = comp.compose(&scene, |_| None);
+            assert!(comp.needs_alert_variant(true));
+            comp.append_live_alert(&mut exclusive);
+            assert_eq!(exclusive.len(), 1, "la prueba no entra ni en el programa exclusivo");
             assert!(comp.take_twitch_layers().expect("la prueba sí se ve").preview_only);
         });
     }

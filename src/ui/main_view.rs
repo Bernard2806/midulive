@@ -4119,13 +4119,11 @@ fn fps_status(main: &Entity<MainView>, cx: &App) -> Div {
     let m = main.read(cx);
     let video = m.config.video.clone();
     let live = m.is_live();
-    // Mismo criterio que el bucle de render (`engine::core`): sin emitir ni
-    // grabar, el modo ahorro deja el preview en 30 fps.
-    let eco = video.eco_preview && !live && video.fps > 30;
+    let eco = video.eco_preview && video.fps > 30;
     let tooltip = if eco {
         trf!(
-            "Preview en modo ahorro: 30 fps mientras no emites ni grabas.\nLa emisión y la grabación van a {} fps. Haz clic para cambiarlo.",
-            "Eco preview: 30 fps while you're not streaming or recording.\nThe stream and the recording run at {} fps. Click to change it.",
+            "Preview en modo ahorro: hasta 30 fps.\nLa emisión y la grabación van a {} fps. Haz clic para cambiarlo.",
+            "Eco preview: up to 30 fps.\nThe stream and the recording run at {} fps. Click to change it.",
             video.fps
         )
     } else if live {

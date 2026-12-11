@@ -76,6 +76,17 @@ pub struct BrowserCapture {
     stop: Arc<AtomicBool>,
 }
 
+/// El primer cambio observado restablece la cadencia completa. No se
+/// sobrepasan los fps configurados, incluso si son inferiores a 15.
+fn snapshot_stride(fps: u64, still: Duration) -> u64 {
+    let floor = match still.as_secs() {
+        0 => return 1,
+        1..=2 => 30,
+        _ => 15,
+    };
+    (fps / floor).max(1)
+}
+
 impl BrowserCapture {
     /// `active`: hay alguien consumiendo frames (preview visible o emisión).
     pub fn start(source: &BrowserSource, slot: Arc<FrameSlot>, active: Arc<AtomicBool>) -> Self {
@@ -98,6 +109,7 @@ impl BrowserCapture {
         let spawned = std::thread::Builder::new().name("midulive-browser".into()).spawn(move || {
             let mut next = Instant::now();
             let mut awake = true;
+            let (mut generation, mut changed_at) = (slot.generation(), next);
             let mut requested_at = Instant::now();
             let mut recreated_at: Option<Instant> = None;
             let (mut recreate_wait, mut drawn_then) = (RECREATE_EVERY, 0);
@@ -115,6 +127,7 @@ impl BrowserCapture {
                 let consuming = active.load(Ordering::Relaxed);
                 if consuming != awake {
                     awake = consuming;
+                    changed_at = Instant::now();
                     DispatchQueue::main().exec_async(move || set_page_awake(id, consuming));
                 }
                 let now = Instant::now();
@@ -174,6 +187,16 @@ impl BrowserCapture {
                         (shown - rate_shown) as f64 / secs,
                     );
                     (rate_since, rate_drawn, rate_shown) = (now, total, shown);
+                }
+                if page_source.adaptive_fps {
+                    let current = slot.generation();
+                    if current != generation || health.failures.load(Ordering::Relaxed) != 0 {
+                        (generation, changed_at) = (current, now);
+                    }
+                    let stride = snapshot_stride(fps, now.saturating_duration_since(changed_at));
+                    if stride > 1 && now.saturating_duration_since(requested_at) + interval / 4 < interval * stride as u32 {
+                        continue;
+                    }
                 }
                 // Una instantánea en curso como mucho; sin consumidores, ninguna.
                 if health.busy.swap(true, Ordering::AcqRel) {
@@ -351,4 +374,14 @@ mod tests {
         let js = css_script("body { content: \"</style>\" }\n");
         assert!(js.contains(r#"s.textContent="body { content: \"</style>\" }\n""#), "{js}");
     }
+}
+
+
+#[test]
+fn idle_browser_preserves_low_rates_and_returns_to_full_speed_on_change() {
+    assert_eq!(snapshot_stride(60, Duration::from_secs(4)), 4);
+    assert_eq!(snapshot_stride(60, Duration::from_secs(2)), 2);
+    assert_eq!(snapshot_stride(30, Duration::from_secs(4)), 2);
+    assert_eq!(snapshot_stride(10, Duration::from_secs(4)), 1);
+    assert_eq!(snapshot_stride(60, Duration::ZERO), 1);
 }

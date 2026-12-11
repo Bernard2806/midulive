@@ -3,7 +3,7 @@
 use super::sys::PixelBuffer;
 use crate::config::{BrowserSource, SourceKind};
 use parking_lot::{Condvar, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,9 @@ const MAX_SCHEDULED: usize = 12;
 /// composición cuando nada ha cambiado.
 #[derive(Default)]
 pub struct FrameSlot {
+    /// Sesión abierta para otra escena. No se cierra al bajar la cadencia.
+    pub standby: AtomicBool,
+    last_standby_ns: AtomicU64,
     frame: Mutex<Option<PixelBuffer>>,
     scheduled: Mutex<VecDeque<(Instant, PixelBuffer)>>,
     generation: AtomicU64,
@@ -76,6 +79,20 @@ pub struct FrameSlot {
 }
 
 impl FrameSlot {
+    /// AVCapture sigue caliente para cambiar de escena sin renegociar la
+    /// cámara. En espera basta una imagen reciente, sin retener toda la cola.
+    pub fn camera_due(&self, now: u64) -> bool {
+        if !self.standby.load(Ordering::Relaxed) {
+            return true;
+        }
+        let last = self.last_standby_ns.load(Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < 200_000_000 {
+            return false;
+        }
+        self.last_standby_ns.store(now, Ordering::Relaxed);
+        true
+    }
+
     pub fn publish(&self, frame: PixelBuffer) {
         let previous = self.frame.lock().replace(frame);
         self.generation.fetch_add(1, Ordering::Release);
@@ -146,11 +163,25 @@ impl FrameSlot {
 /// Frame con la máscara de la persona calculada sobre él (quitar el fondo).
 #[derive(Default)]
 pub struct MaskedSlot {
+    /// Cada entrada que aporta píxeles (ambos lienzos y escenas del fundido).
+    consumers: AtomicUsize,
     pair: Mutex<Option<(PixelBuffer, PixelBuffer)>>,
     generation: AtomicU64,
 }
 
 impl MaskedSlot {
+    pub fn acquire(&self) {
+        self.consumers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn release(&self) {
+        self.consumers.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn needed(&self) -> bool {
+        self.consumers.load(Ordering::Relaxed) != 0
+    }
+
     pub fn publish(&self, frame: PixelBuffer, mask: PixelBuffer) {
         *self.pair.lock() = Some((frame, mask));
         self.generation.fetch_add(1, Ordering::Release);
@@ -168,6 +199,17 @@ impl MaskedSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standby_camera_reacts_to_the_first_foreground_frame() {
+        let slot = FrameSlot::default();
+        slot.standby.store(true, Ordering::Relaxed);
+        assert!(slot.camera_due(1));
+        assert!(!slot.camera_due(100_000_001));
+        assert!(slot.camera_due(200_000_001));
+        slot.standby.store(false, Ordering::Relaxed);
+        assert!(slot.camera_due(200_000_002));
+    }
 
     #[test]
     fn displays_are_found_again_by_uuid_after_their_id_changes() {

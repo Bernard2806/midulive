@@ -443,6 +443,7 @@ impl Inner {
             .filter(|s| shown(s, vertical))
             .collect();
         let mut needed: Vec<CaptureKey> = sources.iter().filter_map(|s| CaptureKey::for_source(&s.kind)).collect();
+        let foreground = needed.len();
         if self.stream_started.lock().is_some() || self.record_started.lock().is_some() {
             for key in self.standby.lock().iter() {
                 if !needed.contains(key) {
@@ -466,11 +467,14 @@ impl Inner {
             // composición (al acabar una transición) ni en el de la interfaz.
             platform::process::spawn_detached("midulive-close-capture", move || drop(removed));
         }
-        for key in needed {
-            if captures.contains_key(&key) {
+        for (index, key) in needed.into_iter().enumerate() {
+            let standby = index >= foreground;
+            if let Some(entry) = captures.get(&key) {
+                entry.slot.standby.store(standby, Ordering::Relaxed);
                 continue;
             }
             let slot = Arc::new(FrameSlot::default());
+            slot.standby.store(standby, Ordering::Relaxed);
             let control = matches!(key, CaptureKey::Video(_)).then(|| {
                 let control = Arc::new(VideoControl::default());
                 self.mixer.add_input(&control.audio);
@@ -1568,6 +1572,14 @@ struct RenderInput {
     last_size: Option<(usize, usize)>,
 }
 
+impl Drop for RenderInput {
+    fn drop(&mut self) {
+        if let Some(mask) = &self.slot.mask {
+            mask.release();
+        }
+    }
+}
+
 impl RenderInput {
     fn changed(&mut self) -> bool {
         let generation = self.slot.generation();
@@ -1615,11 +1627,13 @@ impl RenderScene {
             if let Some(key) = CaptureKey::for_source(&source.kind)
                 && let Some(mut slot) = slots.get(&key).cloned()
             {
-                if !source.effects.remove_background {
-                    slot.mask = None;
-                }
                 let outside = source.x >= w || source.y >= h || source.x + source.w <= 0.0 || source.y + source.h <= 0.0;
                 let size_only = background.is_some_and(|bg| i < bg) || (outside && !source.effects.shadow);
+                if size_only || !source.effects.remove_background {
+                    slot.mask = None;
+                } else if let Some(mask) = &slot.mask {
+                    mask.acquire();
+                }
                 frames.insert(i, RenderInput { slot, generation: (0, 0), size_only, last_size: None });
             }
             if let SourceKind::Countdown(c) = &source.kind
@@ -1658,12 +1672,16 @@ fn submit_scene(
     now_ms: u64,
     target: Target,
     preview_size: Option<(u32, u32)>,
+    twitch_only: bool,
 ) -> Option<(super::compositor::PendingRender, Option<Vec<super::compositor::Layer>>)> {
     // Las de un `compose` anterior ya no valen.
     comp.take_twitch_layers();
     let Some((from, t, kind)) = from else {
         let mut layers = scene.layers(comp, now_ms);
         on_top_in_preview(comp, target, &mut layers);
+        if twitch_only {
+            comp.append_live_alert(&mut layers);
+        }
         let pending = comp
             .submit_frame(&layers, target, preview_size)
             .or_else(|| preview_size.and_then(|_| comp.submit_frame(&layers, target, None)))?;
@@ -1707,6 +1725,11 @@ fn requester_for(encoder: &Arc<VideoEncoder>) -> KeyframeRequester {
             encoder.request(need);
         }
     })
+}
+
+/// Reparte 30 actualizaciones en la rejilla del programa, también a 50 Hz.
+fn preview_tick(index: u64, fps: u32) -> bool {
+    fps <= 30 || (index % u64::from(fps)) * 30 % u64::from(fps) < 30
 }
 
 fn lcm(a: u64, b: u64) -> u64 {
@@ -1782,6 +1805,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
     let mut scenes: [Option<RenderScene>; 2] = [None, None];
     let mut outgoing: [Option<RenderScene>; 2] = [None, None];
     let mut was_live = [false; 2];
+    let mut last_twitch = [(false, false); 2];
+    let mut preview_dirty = [false; 2];
     let mut was_preview = [false; 2];
     let mut last_preview_size = [(0, 0); 2];
     let mut last_poke_ns = 0u64;
@@ -1983,12 +2008,25 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                     }
                     (outgoing[i].as_ref().unwrap(), *t, *kind)
                 });
-                let rerender = inputs_changed || refresh || settings_changed || transition_ended || from.is_some()
+                // Una grabación o un destino nuevo puede requerir una copia
+                // limpia aunque la escena y sus píxeles sigan iguales.
+                let routing = encoder.as_ref().map_or((false, false), |(encoders, _)| {
+                    (encoders.iter().any(|e| e.2), !encoders.is_empty() && encoders.iter().all(|e| e.2))
+                });
+                let twitch_only = routing.1 && from.is_none();
+                let routing_changed = std::mem::replace(&mut last_twitch[i], routing) != routing;
+                let rerender = routing_changed || inputs_changed || refresh || settings_changed || transition_ended || from.is_some()
                     || was_live[i] != is_live[i] || (encoder.is_some() && outputs[i].is_none())
                     || comp.waiting_for_images() || comp.has_fresh_images()
                     || comp.animating() || comp.needs_chat_settle() || feeds_changed[i];
                 let preview_changed = wants_preview && (!was_preview[i] || preview_size[i] != last_preview_size[i]);
-                if rerender || preview_changed {
+                // No perder el último cambio si llegó entre dos ticks del
+                // preview y la escena se queda quieta (también en vertical).
+                preview_dirty[i] = wants_preview && (preview_dirty[i] || rerender || preview_changed);
+                let wants_preview = preview_dirty[i] && (preview_changed || !video.eco_preview || preview_tick(frame_index, fps));
+                let variant = wants_preview && comp.needs_alert_variant(twitch_only);
+                let rerender = rerender || variant;
+                if (rerender && encoder.is_some()) || wants_preview {
                     if encoder.is_some() {
                         if rerender {
                             // VT retiene los frames en vuelo. Suelta nuestra referencia antes de
@@ -1996,9 +2034,9 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                             outputs[i] = None;
                             twitch_outputs[i] = None;
                             // Con una alerta de Twitch, el preview sale de la copia que la lleva.
-                            let scaled = (wants_preview && !comp.shows_twitch_alert()).then_some(preview_size[i]);
+                            let scaled = (wants_preview && !variant).then_some(preview_size[i]);
                             let enqueued = time_stage(profile, &mut program, || {
-                                submit_scene(comp, shown, from, wall_ms, Target::Program, scaled)
+                                submit_scene(comp, shown, from, wall_ms, Target::Program, scaled, twitch_only)
                             });
                             submitted[i] = match enqueued {
                                 Some((pending, fallback_layers)) => {
@@ -2019,9 +2057,12 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                         outputs[i] = None;
                         twitch_outputs[i] = None;
                         let target = Target::Preview(preview_size[i].0, preview_size[i].1);
-                        if let Some((pending, _)) = time_stage(profile, &mut preview, || {
-                            submit_scene(comp, shown, from, wall_ms, target, None)
+                        if let Some((pending, layers)) = time_stage(profile, &mut preview, || {
+                            submit_scene(comp, shown, from, wall_ms, target, None, false)
                         }) {
+                            if let Some(layers) = layers {
+                                comp.recycle_layers(layers);
+                            }
                             submitted[i] = Submitted::PreviewOnly(pending);
                         }
                     }
@@ -2043,12 +2084,15 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                     Submitted::Program { pending, fallback_layers, wants_preview } => {
                         let completed = time_stage(profile, &mut program, || comp.complete_render(pending))
                             .or_else(|| {
-                                fallback_layers.and_then(|layers| {
+                                fallback_layers.as_deref().and_then(|layers| {
                                     time_stage(profile, &mut program, || {
-                                        comp.render(&layers, Target::Program).map(|f| (f, None))
+                                        comp.render(layers, Target::Program).map(|f| (f, None))
                                     })
                                 })
                             });
+                        if let Some(layers) = fallback_layers {
+                            comp.recycle_layers(layers);
+                        }
                         if let Some((output, scaled)) = completed {
                             outputs[i] = Some(output);
                             new_preview[i] = scaled;
@@ -2065,13 +2109,13 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                         if let (Some(twitch), Some(out)) = (twitch, &outputs[i])
                             && (wants_preview || (for_twitch && !twitch.preview_only))
                         {
-                            let mut layers = Vec::with_capacity(twitch.layers.len() + 1);
-                            layers.push(comp.full_layer(out.clone(), 1.0));
-                            layers.extend(twitch.layers);
+                            let mut layers = twitch.layers;
+                            layers.insert(0, comp.full_layer(out.clone(), 1.0));
                             let scaled = wants_preview.then_some(preview_size[i]);
                             let variant = time_stage(profile, &mut program, || {
                                 comp.render_frame(&layers, Target::Program, scaled)
                             });
+                            comp.recycle_alert_layers(layers);
                             if let Some((variant, scaled)) = variant {
                                 twitch_outputs[i] = Some((variant, twitch.preview_only));
                                 new_preview[i] = scaled.or(new_preview[i].take());
@@ -2122,6 +2166,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if transition_ended {
             for comp in &comps {
                 comp.finish_transition();
+            }
+        }
+        for (dirty, updated) in preview_dirty.iter_mut().zip(&new_preview) {
+            if updated.is_some() {
+                *dirty = false;
             }
         }
         let preview_removed = [0, 1].map(|i| was_preview[i] && !preview_target[i]);
@@ -2278,6 +2327,46 @@ fn repeated_publications_release_native_sessions() {
         }
     }
     engine.shutdown();
+}
+
+#[cfg(test)]
+#[test]
+fn eco_preview_follows_the_program_grid() {
+    for fps in crate::config::FRAME_RATES {
+        let ticks = (0..u64::from(fps)).filter(|&i| preview_tick(i, fps)).collect::<Vec<_>>();
+        assert_eq!(ticks.len(), fps.min(30) as usize);
+        assert!(ticks.windows(2).all(|pair| pair[1] - pair[0] <= 2));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn masks_sleep_only_when_all_views_are_covered() {
+    let size = (128, 72);
+    let mut scene = Scene::new("Cámara");
+    let mut camera = Source::new("Cámara", SourceKind::Camera { device_id: "1".into() }, size);
+    camera.effects.remove_background = true;
+    camera.set_layout(Canvas::Vertical, camera.layout(Canvas::Main));
+    let mut cover = Source::new("Fondo", SourceKind::Color { rgb: 0 }, size);
+    let mut hidden = cover.layout(Canvas::Main);
+    hidden.visible = false;
+    cover.set_layout(Canvas::Vertical, hidden);
+    scene.sources.extend([camera, cover]);
+    let mask = Arc::<MaskedSlot>::default();
+    let slot = CaptureSlot { raw: Arc::default(), mask: Some(mask.clone()) };
+    let slots = HashMap::from([(CaptureKey::Camera("1".into()), slot)]);
+    let mut scene = Arc::new(scene);
+    let covered = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
+    assert!(!mask.needed());
+    let vertical = RenderScene::resolve(&scene, Canvas::Vertical, size, &slots);
+    assert!(mask.needed());
+    Arc::make_mut(&mut scene).sources.pop();
+    let revealed = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
+    drop(vertical);
+    assert!(mask.needed());
+    drop(revealed);
+    assert!(!mask.needed());
+    drop(covered);
 }
 
 #[cfg(test)]
@@ -2541,8 +2630,11 @@ fn live_keeps_captures_of_other_scenes_open() {
     engine.set_scenes(&cfg.scenes);
     engine.set_scene(&cfg.scenes[0]);
     assert_eq!(open(), [CaptureKey::Window(1), CaptureKey::Window(2)]);
+    let standby = |id| engine.inner.captures.lock()[&CaptureKey::Window(id)].slot.standby.load(Ordering::Relaxed);
+    assert!(!standby(1) && standby(2));
     engine.set_scene(&cfg.scenes[1]);
     assert_eq!(open(), [CaptureKey::Window(1), CaptureKey::Window(2)]);
+    assert!(!standby(2), "la nueva escena se acelera al entrar");
     engine.stop_stream();
     while engine.in_transition() {
         std::thread::sleep(Duration::from_millis(10));

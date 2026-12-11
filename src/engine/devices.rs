@@ -188,6 +188,13 @@ impl SampleHandler for Sink {
             return;
         }
         self.mark_alive();
+        if let Some(seen) = &self.seen && slot.standby.load(Ordering::Relaxed) {
+            let now = super::sys::now_ns();
+            if !slot.camera_due(now) {
+                seen.store(now, Ordering::Relaxed);
+                return;
+            }
+        }
         // Los frames "idle" de ScreenCaptureKit no traen imagen: se ignoran.
         let image = sample.image();
         if debug_capture() {
@@ -487,13 +494,21 @@ fn build_stream(
     ScreenStream::build(content, &target.stream_target(content)?, options, sink)
 }
 
-/// Intervalo entre frames de una captura de vídeo: el del lienzo o, mientras
-/// nadie usa los frames (ventana oculta y sin emisión ni grabación), 1 por
-/// segundo. Así no se capturan 30-60 frames por segundo para nada, y al volver
-/// a usarse hay una imagen reciente desde el primer momento.
-fn frame_interval(fps: u32, active: bool) -> CMTime {
-    let (value, timescale) = if active { (1, fps.max(1) as i32) } else { (1, 1) };
-    CMTime { value, timescale, flags: CMTimeFlags::Valid, epoch: 0 }
+/// Mantiene una imagen reciente de las otras escenas durante el directo.
+fn screen_fps(fps: u32, active: bool, standby: bool) -> u32 {
+    if !active { 1 } else if standby { fps.min(5) } else { fps }
+}
+
+#[test]
+fn screen_cadence_tracks_each_scene_without_exceeding_the_canvas_rate() {
+    assert_eq!(screen_fps(60, true, false), 60);
+    assert_eq!(screen_fps(60, true, true), 5);
+    assert_eq!(screen_fps(60, false, true), 1);
+    assert_eq!(screen_fps(3, true, true), 3);
+}
+
+fn frame_interval(fps: u32) -> CMTime {
+    CMTime { value: 1, timescale: fps.max(1) as i32, flags: CMTimeFlags::Valid, epoch: 0 }
 }
 
 /// Sin ninguna llamada de ScreenCaptureKit (ni siquiera sin imagen) durante
@@ -552,8 +567,13 @@ impl ScreenCapture {
                     }
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     let (target2, slot2, audio2, cancelled3) = (target.clone(), slot.clone(), audio.clone(), cancelled2.clone());
-                    let mut was_active = active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed));
-                    let interval = frame_interval(fps, was_active);
+                    let cadence = || screen_fps(
+                        fps,
+                        active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed)),
+                        slot.as_ref().is_some_and(|s| s.standby.load(Ordering::Relaxed)),
+                    );
+                    let mut current_fps = cadence();
+                    let interval = frame_interval(current_fps);
                     let health = Arc::new(ScreenHealth::default());
                     let health2 = health.clone();
                     static SCREEN_STALL: AtomicBool = AtomicBool::new(false);
@@ -585,8 +605,7 @@ impl ScreenCapture {
                             log::info!("Captura de {target:?} reabierta");
                         }
                         warned = false;
-                        // Sigue a los consumidores (a los fps del lienzo mientras se usan
-                        // los frames y a 1 fps mientras no) y vigila que siga en marcha.
+                        // Sigue la cadencia de cada escena y vigila que siga en marcha.
                         let mut user_stopped = false;
                         // Hay que rehacer el filtro de los avisos: se reabre sin esperar.
                         let mut refilter = false;
@@ -622,7 +641,7 @@ impl ScreenCapture {
                             // quedaría congelada en el directo. Sólo mientras se usan los
                             // frames; parada a propósito por el usuario, no cuenta.
                             let silent_ns = super::sys::now_ns().saturating_sub(health.alive.load(Ordering::Relaxed));
-                            if was_active && !user_stopped && silent_ns > SCREEN_SILENCE.as_nanos() as u64 {
+                            if current_fps > 1 && !user_stopped && silent_ns > SCREEN_SILENCE.as_nanos() as u64 {
                                 if failed_reopens == 0 || failed_reopens.is_power_of_two() {
                                     log::warn!(
                                         "La captura de {target:?} no entrega nada desde hace {:.1} s; se vuelve a abrir",
@@ -668,16 +687,16 @@ impl ScreenCapture {
                                     break;
                                 }
                             }
-                            let Some(active) = &active else { continue };
-                            let now_active = active.load(Ordering::Relaxed);
-                            if now_active == was_active {
+                            if active.is_none() { continue; }
+                            let next_fps = cadence();
+                            if next_fps == current_fps {
                                 continue;
                             }
-                            was_active = now_active;
+                            current_fps = next_fps;
                             // Al acelerar, la cuenta empieza con el intervalo nuevo.
                             health.alive.fetch_max(super::sys::now_ns(), Ordering::Relaxed);
                             if let Some(running) = running2.lock().as_ref() {
-                                running.set_frame_interval(frame_interval(fps, now_active));
+                                running.set_frame_interval(frame_interval(current_fps));
                             }
                         }
                         if cancelled2.load(Ordering::Relaxed) {

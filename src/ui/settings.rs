@@ -1228,8 +1228,8 @@ impl SettingsView {
                 [row(
                     tr("Modo ahorro", "Eco mode"),
                     Some(tr(
-                        "Limita el preview a 30 fps mientras no emites ni grabas.",
-                        "Limits the preview to 30 fps while you're not streaming or recording.",
+                        "Limita el preview a 30 fps sin cambiar la emisión ni la grabación.",
+                        "Limits the preview to 30 fps without affecting streaming or recording.",
                     )),
                     Switch::new("eco").checked(video.eco_preview).on_change(on(main, |m, on: &bool, _, cx| {
                         m.config.video.eco_preview = *on;

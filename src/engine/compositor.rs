@@ -10,6 +10,13 @@
 mod chat_feed;
 mod twitch_alerts;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+// Sólo para --selftest --measure-metal. Tiempo de ejecución de los comandos
+// del compositor (sumado entre lienzos), sin la espera del hilo de CPU.
+pub(crate) static MEASURE_METAL: AtomicBool = AtomicBool::new(false);
+pub(crate) static METAL_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SCALED_PREVIEWS: AtomicU64 = AtomicU64::new(0);
 
 use super::sys::{BufferPool, ColorMatrix, PixelBuffer};
 use crate::config::{
@@ -41,7 +48,7 @@ use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLCommandBufferStatus, MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLRenderPipelineState, MTLResource, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
     MTLSamplerState, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
     MTLViewport,
 };
@@ -563,7 +570,9 @@ pub struct Compositor {
     seen_loaded_seq: u64,
     descriptors: std::collections::VecDeque<(TextureLayout, Retained<MTLTextureDescriptor>)>,
     /// Copias reducidas de las texturas que se reducen mucho (ver `reduce_strong_downscales`).
-    reduced_pool: Vec<Texture>,
+    reduced_pool: Vec<Reduction>,
+    prepared: Vec<PreparedLayer>,
+    spare_layers: Vec<Layer>,
     warned_format: bool,
     /// Tamaño nativo de cada fuente (según el último frame o recurso cargado).
     pub native_sizes: HashMap<u64, (f32, f32)>,
@@ -692,6 +701,8 @@ impl Compositor {
             seen_loaded_seq: 0,
             descriptors: Default::default(),
             reduced_pool: Vec::new(),
+            prepared: Vec::new(),
+            spare_layers: Vec::new(),
             warned_format: false,
             native_sizes: HashMap::new(),
             sizes_changed: false,
@@ -732,6 +743,7 @@ impl Compositor {
         if !program && !preview {
             self.card_pool = None;
             self.feeds.clear();
+            self.reduced_pool.clear();
             self.in_flight_textures.clear();
             if let Some(cache) = &self.tex_cache {
                 cache.flush();
@@ -806,6 +818,11 @@ impl Compositor {
         self.compose_at(scene, crate::config::now_ms(), frame_for)
     }
 
+    pub fn recycle_layers(&mut self, mut layers: Vec<Layer>) {
+        layers.clear(); // Nunca retener los frames de captura.
+        self.spare_layers = layers;
+    }
+
     pub fn compose_at(
         &mut self,
         scene: &Scene,
@@ -814,7 +831,8 @@ impl Compositor {
     ) -> Vec<Layer> {
         self.seen_loaded_seq = self.cache.borrow().loaded_seq;
         self.chat_rect = None;
-        let mut layers = Vec::with_capacity(scene.sources.len());
+        let mut layers = std::mem::take(&mut self.spare_layers);
+        layers.reserve(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 // Puede seguir viéndose en el otro lienzo: aquí ya no hay que prepararla.
@@ -1239,6 +1257,7 @@ impl Compositor {
         let (_first_frame, first_planes) = match self.encode_layers(first, target, &command) {
             Some(v) => v,
             None => {
+                self.reduced_pool.clear();
                 self.in_flight_textures.clear();
                 return None;
             }
@@ -1247,6 +1266,7 @@ impl Compositor {
             Some(layers) => match self.encode_layers(layers, target, &command) {
                 Some(v) => Some(v),
                 None => {
+                    self.reduced_pool.clear();
                     self.in_flight_textures.clear();
                     return None;
                 }
@@ -1289,6 +1309,7 @@ impl Compositor {
     ) -> Option<PendingRender> {
         debug_assert!(preview_size.is_none() || target == Target::Program);
         let Some((buffer, targets)) = self.encode_layers(layers, target, &command) else {
+            self.reduced_pool.clear();
             self.in_flight_textures.clear();
             return None;
         };
@@ -1305,6 +1326,13 @@ impl Compositor {
 
     pub fn complete_render(&mut self, pending: PendingRender) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
         pending.command.waitUntilCompleted();
+        if MEASURE_METAL.load(Relaxed) {
+            let time = pending.command.GPUEndTime() - pending.command.GPUStartTime();
+            METAL_NS.fetch_add((time * 1e9) as u64, Relaxed);
+            if pending.preview.is_some() {
+                SCALED_PREVIEWS.fetch_add(1, Relaxed);
+            }
+        }
         self.in_flight_textures.clear();
         self.frames_since_flush = self.frames_since_flush.wrapping_add(1);
         if self.frames_since_flush.is_multiple_of(60)
@@ -1312,7 +1340,11 @@ impl Compositor {
         {
             cache.flush();
         }
-        (pending.command.status() == MTLCommandBufferStatus::Completed).then_some((pending.buffer, pending.preview))
+        if pending.command.status() != MTLCommandBufferStatus::Completed {
+            self.reduced_pool.clear();
+            return None;
+        }
+        Some((pending.buffer, pending.preview))
     }
 
     fn preview_buffer(&mut self, pw: u32, ph: u32) -> Option<PixelBuffer> {
@@ -1409,7 +1441,8 @@ impl Compositor {
         let (first, rgb) = background.unwrap_or((0, 0));
         let layers = &layers[first..];
         // Texturas de origen (una vez por capa, compartidas por ambos pases).
-        let mut prepared: Vec<PreparedLayer> = Vec::with_capacity(layers.len());
+        let mut prepared = std::mem::take(&mut self.prepared);
+        prepared.reserve(layers.len());
         for layer in layers {
             if layer.x >= cw || layer.y >= ch || layer.x + layer.w <= 0.0 || layer.y + layer.h <= 0.0 {
                 continue;
@@ -1463,11 +1496,11 @@ impl Compositor {
                         (rgb & 0xFF) as f32 / 255.0,
                         1.0,
                     ];
-                    prepared.push((uniforms, None, None, person));
+                    prepared.push((uniforms, None, None, person, None));
                 }
                 LayerContent::Rendered([y, cbcr], format) => {
                     uniforms.set_nv12(format.matrix == ColorMatrix::Bt601, format.video_range, false);
-                    prepared.push((uniforms, Some(y.clone()), Some(cbcr.clone()), None));
+                    prepared.push((uniforms, Some(y.clone()), Some(cbcr.clone()), None, None));
                 }
                 LayerContent::Frame(LayerFrame::Raster(image)) => {
                     let texture = match image.texture.get() {
@@ -1489,7 +1522,7 @@ impl Compositor {
                         }
                     };
                     uniforms.modes[0] = 1;
-                    prepared.push((uniforms, Some(texture), None, person));
+                    prepared.push((uniforms, Some(texture), None, person, Some(std::rc::Rc::downgrade(image))));
                 }
                 LayerContent::Frame(LayerFrame::Live(frame)) => {
                     let format = CVPixelBufferGetPixelFormatType(&frame.0);
@@ -1500,13 +1533,13 @@ impl Compositor {
                         };
                         uniforms.modes[0] = 1;
                         uniforms.modes[1] = 1 | (i32::from(p3) << 1);
-                        prepared.push((uniforms, Some(tex), None, person));
+                        prepared.push((uniforms, Some(tex), None, person, None));
                     } else if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                         || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                     {
                         let Some([y, c]) = self.nv12_textures(frame, MTLTextureUsage::ShaderRead) else { continue };
                         uniforms.set_nv12(is_bt601(frame), format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, p3);
-                        prepared.push((uniforms, Some(y), Some(c), person));
+                        prepared.push((uniforms, Some(y), Some(c), person, None));
                     } else if !self.warned_format {
                         self.warned_format = true;
                         log::warn!("Formato de píxel no soportado en una fuente: {format:#x}");
@@ -1541,7 +1574,7 @@ impl Compositor {
             });
             encoder.setRenderPipelineState(pipeline);
             encoder.set_fragment_sampler(&self.metal.sampler, 0);
-            for (uniforms, tex0, tex1, person) in &prepared {
+            for (uniforms, tex0, tex1, person, _) in &prepared {
                 let mut uniforms = *uniforms;
                 uniforms.modes[2] = plane_mode;
                 uniforms.modes[3] = flags;
@@ -1554,15 +1587,27 @@ impl Compositor {
             }
             encoder.endEncoding();
         }
+        prepared.clear();
+        self.prepared = prepared;
         Some(())
     }
 }
 
 /// Una capa lista para dibujar: sus uniformes y sus texturas (plano principal,
 /// croma y máscara de la persona).
-type PreparedLayer = (Uniforms, Option<Texture>, Option<Texture>, Option<Texture>);
+type PreparedLayer = (Uniforms, Option<Texture>, Option<Texture>, Option<Texture>, Option<std::rc::Weak<Raster>>);
 
-/// Texturas reducidas que se conservan para los frames siguientes.
+/// Sólo se reutiliza el contenido de rásteres inmutables. Una cámara puede
+/// reciclar la misma IOSurface con píxeles distintos en cualquier fotograma.
+struct Reduction {
+    texture: Texture,
+    bytes: usize,
+    used: bool,
+    source: Option<std::rc::Weak<Raster>>,
+    factor: usize,
+}
+
+const REDUCED_POOL_BYTES: usize = 24 * 1024 * 1024;
 const REDUCED_POOL_MAX: usize = 6;
 
 /// Reducción (texels de origen por píxel de destino, en el eje mayor) con la
@@ -1594,19 +1639,31 @@ impl Compositor {
         prepared: &mut [PreparedLayer],
         command: &CommandBuffer,
     ) -> Option<()> {
-        let mut used = vec![false; self.reduced_pool.len()];
-        for (uniforms, tex0, tex1, _) in prepared.iter_mut() {
+        for entry in &mut self.reduced_pool {
+            entry.used = false;
+        }
+        for (uniforms, tex0, tex1, _, raster) in prepared.iter_mut() {
             for slot in [tex0, tex1] {
                 let Some(texture) = slot.as_ref() else { continue };
                 let n = reduction_factor(downscale(uniforms, texture));
                 if n == 1 {
                     continue;
                 }
+                if let Some(source) = raster.as_ref()
+                    && let Some(hit) = self.reduced_pool.iter_mut().find(|r| {
+                        r.factor == n && r.source.as_ref().is_some_and(|s| s.ptr_eq(source))
+                    })
+                {
+                    hit.used = true;
+                    *slot = Some(hit.texture.clone());
+                    continue;
+                }
                 let format = texture.pixelFormat();
                 let Some((_, pipeline)) = self.metal.reduce.iter().find(|(f, _)| *f == format) else { continue };
                 let (w, h) = (texture.width().div_ceil(n), texture.height().div_ceil(n));
-                let free = self.reduced_pool.iter().enumerate().position(|(i, r)| {
-                    !used[i] && r.pixelFormat() == format && (r.width(), r.height()) == (w, h)
+                let free = self.reduced_pool.iter().position(|r| {
+                    !r.used && r.source.as_ref().is_none_or(|s| s.strong_count() == 0)
+                        && r.texture.pixelFormat() == format && (r.texture.width(), r.texture.height()) == (w, h)
                 });
                 let ix = match free {
                     Some(ix) => ix,
@@ -1614,13 +1671,15 @@ impl Compositor {
                         let Some(created) = platform::metal::private_texture(&self.metal.device, format, w, h) else {
                             continue;
                         };
-                        self.reduced_pool.push(created);
-                        used.push(false);
+                        self.reduced_pool.push(Reduction {
+                            bytes: created.allocatedSize(), texture: created, used: false, source: None, factor: n,
+                        });
                         self.reduced_pool.len() - 1
                     }
                 };
-                used[ix] = true;
-                let reduced = self.reduced_pool[ix].clone();
+                let entry = &mut self.reduced_pool[ix];
+                entry.used = true;
+                let reduced = entry.texture.clone();
                 let descriptor = MTLRenderPassDescriptor::new();
                 let attachment = platform::metal::pass_color_attachment(&descriptor);
                 attachment.setTexture(Some(&reduced));
@@ -1633,14 +1692,16 @@ impl Compositor {
                 encoder.set_fragment_texture(Some(texture), 0);
                 encoder.draw_triangles(0, 3);
                 encoder.endEncoding();
+                entry.source = raster.clone();
+                entry.factor = n;
                 *slot = Some(reduced);
             }
         }
-        // Se conservan las usadas ahora y, de las demás, las más recientes.
-        while self.reduced_pool.len() > REDUCED_POOL_MAX {
-            let Some(ix) = used.iter().position(|u| !u) else { break };
-            self.reduced_pool.remove(ix);
-            used.remove(ix);
+        // Las capas aún conservan las texturas que necesita este comando.
+        let mut bytes: usize = self.reduced_pool.iter().map(|r| r.bytes).sum();
+        while self.reduced_pool.len() > REDUCED_POOL_MAX || bytes > REDUCED_POOL_BYTES {
+            let ix = self.reduced_pool.iter().position(|r| !r.used).unwrap_or(0);
+            bytes -= self.reduced_pool.remove(ix).bytes;
         }
         Some(())
     }
@@ -2525,6 +2586,40 @@ mod preview_tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn static_reductions_follow_content_and_scale_and_release_on_idle() {
+        objc2::rc::autoreleasepool(|_| {
+            let mut comp = Compositor::new(MetalResources::prepare().unwrap());
+            comp.set_canvas(64, 64);
+            let pool = BufferPool::new(512, 512, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+            let raster = |value| {
+                let mut buffer = pool.next_mut().unwrap();
+                buffer.lock().unwrap().plane_mut(0).unwrap().data.fill(value);
+                LayerContent::Frame(LayerFrame::Raster(std::rc::Rc::new(Raster {
+                    buffer: buffer.into_shared(), texture: Default::default(),
+                })))
+            };
+            let mut layers = [comp.full_canvas_layer(raster(255), 1.)];
+            let render = |comp: &mut Compositor, layers: &[Layer]| {
+                nv12_pixels(&comp.render(layers, Target::Program).unwrap())
+            };
+            let first = render(&mut comp, &layers);
+            assert_eq!(comp.reduced_pool.len(), 1);
+            assert_eq!(comp.reduced_pool[0].factor, 4);
+            assert!(comp.reduced_pool[0].bytes > 0);
+            assert_eq!(render(&mut comp, &layers), first);
+            assert_eq!(comp.reduced_pool.len(), 1);
+            layers[0].w = 32.;
+            render(&mut comp, &layers);
+            assert!(comp.reduced_pool.iter().any(|r| r.factor == 8));
+            layers[0].w = 64.;
+            layers[0].content = raster(0);
+            assert_ne!(render(&mut comp, &layers), first);
+            comp.release_unused_pools(false, false);
+            assert!(comp.reduced_pool.is_empty());
+        });
     }
 
     /// Líneas de 1 px reducidas 2×, 3×, 4× y 6× (una pantalla 4K en un recuadro

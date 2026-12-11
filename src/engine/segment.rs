@@ -54,7 +54,7 @@ fn run(input: Arc<FrameSlot>, output: Arc<MaskedSlot>, stop: Arc<AtomicBool>, fa
     while !stop.load(Ordering::Relaxed) {
         let Some((frame, next)) = input.wait_newer(generation, Duration::from_millis(200)) else { continue };
         generation = next;
-        if !active.load(Ordering::Relaxed) {
+        if !active.load(Ordering::Relaxed) || !output.needed() {
             continue;
         }
         objc2::rc::autoreleasepool(|_| {
@@ -226,6 +226,37 @@ fn sample_luma(frame: &PixelBuffer, w: usize, h: usize, out: &mut Vec<u8>, colum
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "segmentación real con Vision"]
+    fn vision_pauses_and_resumes_with_mask_demand() {
+        let input = Arc::new(FrameSlot::default());
+        let pool = BufferPool::new(640, 360, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+        let mut frame = pool.next_mut().unwrap();
+        frame.lock().unwrap().plane_mut(0).unwrap().data.fill(255);
+        let frame = frame.into_shared();
+        let worker = Segmenter::start(input.clone(), true, Arc::new(AtomicBool::new(true)));
+        let wait_for_mask = |previous| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            input.publish(frame.clone());
+            while worker.output.generation() == previous {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        worker.output.acquire();
+        wait_for_mask(0);
+        worker.output.release();
+        let paused = worker.output.generation();
+        for _ in 0..10 {
+            input.publish(frame.clone());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(worker.output.generation(), paused);
+        worker.output.acquire();
+        wait_for_mask(paused);
+        worker.output.release();
+    }
 
     /// El micro aparece y desaparece en frames alternos con la imagen quieta.
     #[test]
