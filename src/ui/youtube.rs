@@ -772,6 +772,7 @@ mod tests {
         ];
         let (_, main) = crate::ui::ui_tests::open(cx);
         let youtube = main.read_with(cx, |m, _| m.youtube.clone());
+        main.update(cx, |m, cx| m.add_source("Chat".into(), crate::config::SourceKind::ChatFeed(Default::default()), cx));
         youtube.update(cx, |y, cx| y.on_event_batch(items.iter().filter_map(yt_chat::parse_item), cx));
         main.update(cx, |m, _| {
             let feed = m.engine.chat_messages();

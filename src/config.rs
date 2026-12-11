@@ -1151,7 +1151,7 @@ impl ChatFeed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
     pub platform: Platform,
-    pub content: ChatHighlight,
+    pub content: std::sync::Arc<ChatHighlight>,
 }
 
 /// Mensaje del chat que se está mostrando en el directo. Es estado de la
@@ -1169,7 +1169,7 @@ pub struct ChatHighlight {
     /// Foto del autor (los bytes del archivo).
     pub avatar: Option<std::sync::Arc<[u8]>>,
     /// Emojis con imagen: qué parte de `text` sustituyen (en bytes) y su archivo.
-    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<[u8]>)>,
+    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<Vec<u8>>)>,
 }
 
 /// De qué avisa una alerta de Twitch.
@@ -1248,7 +1248,7 @@ pub struct TwitchAlert {
     pub text: String,
     pub avatar: Option<std::sync::Arc<[u8]>>,
     /// Emojis con imagen: qué parte de `text` sustituyen (en bytes) y su archivo.
-    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<[u8]>)>,
+    pub emotes: Vec<(std::ops::Range<usize>, std::sync::Arc<Vec<u8>>)>,
     /// Prueba desde el editor de la fuente: se ve en el preview, pero no se emite.
     pub test: bool,
 }

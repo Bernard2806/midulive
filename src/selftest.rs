@@ -5,7 +5,7 @@
 //! [--chat MS] añade la fuente «Chat» con un mensaje cada MS milisegundos (0 = sin mensajes).
 //! [--browser URL] [--effects] [--remove-bg] [--vertical] [--transition] [--snapshot RUTA.png]
 //! [--measure-metal] tiempo GPU acumulado en ns y número de previews escalados.
-//! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--browser-adaptive] espacia capturas.
+//! [--image RUTA] añade un logo, [--cover] tapa el vídeo, [--reveal] quita la cartela a mitad, [--browser-adaptive] espacia capturas.
 //! [--show-notifications] captura la pantalla sin ocultar los avisos de macOS.
 
 use crate::config::{Config, Destination, EncoderKind, Platform, Scene, Source, SourceKind};
@@ -143,8 +143,12 @@ pub fn run(args: &[String]) -> i32 {
         src.set_rect((30., 30., 320., 320.));
         scene.sources.push(src);
     }
-    if args.iter().any(|a| a == "--cover") {
-        scene.sources.push(Source::new("Cartela", SourceKind::Color { rgb: 0x166534 }, canvas));
+    let reveal = args.iter().any(|a| a == "--reveal");
+    let mut cover_id = None;
+    if reveal || args.iter().any(|a| a == "--cover") {
+        let cover = Source::new("Cartela", SourceKind::Color { rgb: 0x166534 }, canvas);
+        cover_id = Some(cover.id);
+        scene.sources.push(cover);
     }
     if args.iter().any(|a| a == "--countdown") {
         // Cuenta atrás de 3 s que arranca ya: permite ver el cambio de texto cada segundo.
@@ -225,7 +229,7 @@ pub fn run(args: &[String]) -> i32 {
                 let platform = if key % 2 == 0 { Platform::Twitch } else { Platform::YouTube };
                 let text = format!("Mensaje número {key} {}", "del chat de prueba ".repeat(key as usize % 5));
                 let content = crate::config::ChatHighlight { key, name: "espectador".into(), color: 0xFF8FB1, text, ..Default::default() };
-                messages.push_back(crate::config::ChatMessage { platform, content });
+                messages.push_back(crate::config::ChatMessage { platform, content: content.into() });
                 if messages.len() > 100 {
                     messages.pop_front();
                 }
@@ -301,6 +305,9 @@ pub fn run(args: &[String]) -> i32 {
         if i == secs / 2 {
             let mut scene = config.scenes[0].clone();
             scene.sources[0].kind = SourceKind::Color { rgb: 0x166534 };
+            if reveal {
+                scene.sources.retain(|source| Some(source.id) != cover_id);
+            }
             if transition {
                 // Otra escena: el cambio pasa por la transición (fundido de 300 ms).
                 scene.id = crate::config::new_id();

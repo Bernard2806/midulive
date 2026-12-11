@@ -65,6 +65,13 @@ impl CaptureKey {
 /// Frames con PTS futuro que se retienen como mucho por captura.
 const MAX_SCHEDULED: usize = 12;
 
+/// Identidad de la publicación, incluso si CoreVideo recicla la IOSurface
+/// o se reabre la captura. El sello se lee bajo el mismo cerrojo que la imagen.
+fn next_stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Último frame de una captura. La generación permite saltarse la
 /// composición cuando nada ha cambiado.
 #[derive(Default)]
@@ -72,7 +79,8 @@ pub struct FrameSlot {
     /// Sesión abierta para otra escena. No se cierra al bajar la cadencia.
     pub standby: AtomicBool,
     last_standby_ns: AtomicU64,
-    frame: Mutex<Option<PixelBuffer>>,
+    pub video_users: AtomicUsize,
+    frame: Mutex<Option<(PixelBuffer, u64)>>,
     scheduled: Mutex<VecDeque<(Instant, PixelBuffer)>>,
     generation: AtomicU64,
     fresh: Condvar,
@@ -94,7 +102,7 @@ impl FrameSlot {
     }
 
     pub fn publish(&self, frame: PixelBuffer) {
-        let previous = self.frame.lock().replace(frame);
+        let previous = self.frame.lock().replace((frame, next_stamp()));
         self.generation.fetch_add(1, Ordering::Release);
         self.fresh.notify_all();
         // Soltar un frame devuelve su IOSurface (una llamada al kernel): fuera del cerrojo.
@@ -138,6 +146,10 @@ impl FrameSlot {
     }
 
     pub fn get(&self) -> Option<PixelBuffer> {
+        self.stamped().map(|(frame, _)| frame)
+    }
+
+    pub fn stamped(&self) -> Option<(PixelBuffer, u64)> {
         self.frame.lock().clone()
     }
 
@@ -156,7 +168,7 @@ impl FrameSlot {
         if generation == after {
             return None;
         }
-        frame.clone().map(|f| (f, generation))
+        frame.clone().map(|(f, _)| (f, generation))
     }
 }
 
@@ -165,7 +177,7 @@ impl FrameSlot {
 pub struct MaskedSlot {
     /// Cada entrada que aporta píxeles (ambos lienzos y escenas del fundido).
     consumers: AtomicUsize,
-    pair: Mutex<Option<(PixelBuffer, PixelBuffer)>>,
+    pair: Mutex<Option<(PixelBuffer, PixelBuffer, u64)>>,
     generation: AtomicU64,
 }
 
@@ -183,11 +195,11 @@ impl MaskedSlot {
     }
 
     pub fn publish(&self, frame: PixelBuffer, mask: PixelBuffer) {
-        *self.pair.lock() = Some((frame, mask));
+        *self.pair.lock() = Some((frame, mask, next_stamp()));
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    pub fn get(&self) -> Option<(PixelBuffer, PixelBuffer)> {
+    pub fn get(&self) -> Option<(PixelBuffer, PixelBuffer, u64)> {
         self.pair.lock().clone()
     }
 

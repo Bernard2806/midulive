@@ -202,10 +202,10 @@ impl CaptureSlot {
     }
 
     fn frame(&self) -> Option<SourceFrame> {
-        if let Some((frame, person)) = self.mask.as_ref().and_then(|m| m.get()) {
-            return Some(SourceFrame { frame, person: Some(person) });
+        if let Some((frame, person, stamp)) = self.mask.as_ref().and_then(|m| m.get()) {
+            return Some(SourceFrame { frame, person: Some(person), stamp });
         }
-        self.raw.get().map(|frame| SourceFrame { frame, person: None })
+        self.raw.stamped().map(|(frame, stamp)| SourceFrame { frame, person: None, stamp })
     }
 }
 
@@ -374,6 +374,11 @@ pub struct Engine {
 /// ¿Se ve la fuente en algún lienzo activo?
 fn shown(source: &Source, vertical: bool) -> bool {
     source.visible || (vertical && source.layout(Canvas::Vertical).visible)
+}
+
+fn drawable(source: &Source, canvas: Canvas) -> bool {
+    let layout = source.layout(canvas);
+    layout.visible && source.opacity > 0.001 && layout.w >= 1.0 && layout.h >= 1.0
 }
 
 /// Capturas que conviene tener abiertas en directo aunque no se vean: las que
@@ -613,7 +618,14 @@ impl Engine {
         *self.inner.chat_messages.lock() = Arc::new(messages);
     }
 
-    #[cfg(test)]
+    pub fn wants_chat_feed(&self) -> bool {
+        let vertical = self.inner.vertical.lock().is_some();
+        let wanted = |scene: &Scene| scene.sources.iter().any(|s| {
+            matches!(s.kind, SourceKind::ChatFeed(_)) && (drawable(s, Canvas::Main) || (vertical && drawable(s, Canvas::Vertical)))
+        });
+        wanted(&self.inner.scene.lock()) || self.inner.active_transition.lock().as_ref().is_some_and(|t| wanted(&t.from))
+    }
+
     pub fn chat_messages(&self) -> Arc<Vec<crate::config::ChatMessage>> {
         self.inner.chat_messages.lock().clone()
     }
@@ -1574,6 +1586,9 @@ struct RenderInput {
 
 impl Drop for RenderInput {
     fn drop(&mut self) {
+        if !self.size_only {
+            self.slot.raw.video_users.fetch_sub(1, Ordering::Relaxed);
+        }
         if let Some(mask) = &self.slot.mask {
             mask.release();
         }
@@ -1629,6 +1644,9 @@ impl RenderScene {
             {
                 let outside = source.x >= w || source.y >= h || source.x + source.w <= 0.0 || source.y + source.h <= 0.0;
                 let size_only = background.is_some_and(|bg| i < bg) || (outside && !source.effects.shadow);
+                if !size_only {
+                    slot.raw.video_users.fetch_add(1, Ordering::Relaxed);
+                }
                 if size_only || !source.effects.remove_background {
                     slot.mask = None;
                 } else if let Some(mask) = &slot.mask {
@@ -1934,8 +1952,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
                     | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
                     | SourceKind::TwitchAlerts(_));
-                let visible = ((is_live[0] || preview_target[0]) && source.visible)
-                    || ((is_live[1] || preview_target[1]) && source.layout(Canvas::Vertical).visible);
+                let visible = ((is_live[0] || preview_target[0]) && drawable(source, Canvas::Main))
+                    || ((is_live[1] || preview_target[1]) && drawable(source, Canvas::Vertical));
                 *keep.entry(source.id).or_default() |= rasterized && visible;
             }
             let chat = inner.chat_highlight.lock().clone();
@@ -1945,6 +1963,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 comp.set_twitch_alert(alert.clone());
             }
         }
+        comps[0].poll_images();
+        comps[0].trim_hidden(tick);
         let chat_messages = inner.chat_messages.lock().clone();
         let feeds_changed = comps.each_mut().map(|comp| comp.update_feeds(&chat_messages, any_live));
         let preview_size = *inner.preview_size.lock();
@@ -2017,7 +2037,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 let routing_changed = std::mem::replace(&mut last_twitch[i], routing) != routing;
                 let rerender = routing_changed || inputs_changed || refresh || settings_changed || transition_ended || from.is_some()
                     || was_live[i] != is_live[i] || (encoder.is_some() && outputs[i].is_none())
-                    || comp.waiting_for_images() || comp.has_fresh_images()
+                    || comp.has_fresh_images()
                     || comp.animating() || comp.needs_chat_settle() || feeds_changed[i];
                 let preview_changed = wants_preview && (!was_preview[i] || preview_size[i] != last_preview_size[i]);
                 // No perder el último cambio si llegó entre dos ticks del
@@ -2046,6 +2066,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                             };
                         } else if wants_preview && let Some(out) = shown_output(&twitch_outputs[i], &outputs[i]) {
                             let (w, h) = preview_size[i];
+                            if super::compositor::direct_preview(out, w, h) {
+                                new_preview[i] = Some(out.clone());
+                                continue;
+                            }
                             let layer = comp.full_layer(out.clone(), 1.0);
                             if let Some(pending) = time_stage(profile, &mut preview, || {
                                 comp.submit_frame(&[layer], Target::Preview(w, h), None)
@@ -2392,6 +2416,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: Some(mask.clone()) })]);
     let mut main = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
     let mut vertical = RenderScene::resolve(&scene, Canvas::Vertical, size, &slots);
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 2);
     let frame = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame.clone());
     assert!(main.changed(0) && vertical.changed(0), "hasta la primera máscara ambos usan el original");
@@ -2402,6 +2427,10 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     assert!(main.changed(0) && !vertical.changed(0));
     mask.publish(frame.clone(), frame);
     assert!(!main.changed(0) && vertical.changed(0));
+    drop(main);
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 1);
+    drop(vertical);
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 0);
 }
 
 #[cfg(test)]
@@ -2419,6 +2448,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     let mut scene = Arc::new(scene);
     let mut render = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
     let frame = |w| BufferPool::new(w, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 0);
     raw.publish(frame(16));
     assert!(render.changed(0));
     raw.publish(frame(16));
@@ -2430,6 +2460,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     assert!(render.changed(0));
     raw.publish(frame(24));
     assert!(render.changed(0), "la transparencia vuelve a mostrar la captura");
+    assert_eq!(raw.video_users.load(Ordering::Relaxed), 1);
 }
 
 #[cfg(test)]

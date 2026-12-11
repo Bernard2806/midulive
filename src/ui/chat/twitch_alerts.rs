@@ -28,6 +28,12 @@ pub(super) struct AlertQueue {
     _timer: Option<Task<()>>,
 }
 
+impl AlertQueue {
+    pub(super) fn uses(&self, f: impl Fn(&str, &[Emote]) -> bool) -> bool {
+        self.current.iter().chain(&self.pending).any(|q| f(&q.author, &q.emotes))
+    }
+}
+
 impl Chat {
     /// Encola las alertas que alguna fuente de la escena activa vaya a mostrar.
     pub fn queue_twitch_alerts(&mut self, alerts: Vec<(TwitchAlertEvent, Message)>, cx: &mut Context<Self>) {
@@ -149,12 +155,7 @@ impl Chat {
         let emotes = queued
             .emotes
             .iter()
-            .filter_map(|emote| match self.pictures.get(&emote.url)? {
-                Picture::Ready(_, file) => Some((emote.range.clone(), file.clone())),
-                // Sin bytes: se deja el hueco.
-                Picture::Loading => Some((emote.range.clone(), Arc::default())),
-                Picture::Failed => None,
-            })
+            .filter_map(|emote| Some((emote.range.clone(), self.pictures.get(&emote.url)?.bytes()?)))
             .collect();
         TwitchAlert { avatar: self.avatars.get(&queued.author).cloned(), emotes, ..queued.alert.clone() }
     }

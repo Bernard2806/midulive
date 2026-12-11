@@ -107,8 +107,6 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
     let duration = Duration::from_secs_f64(if known { duration } else { 0.0 });
     // Con duración desconocida no se puede retomar a mitad: siempre con imagen,
     // y la pasada no se corta aunque nadie use los frames.
-    let always = AtomicBool::new(true);
-    let active = if duration.is_zero() { &always } else { active };
     let has_audio = asset.has_audio();
     let mut origin = super::sys::video_ticks(Instant::now(), fps).2;
     let mut failures = 0;
@@ -121,15 +119,22 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
             std::thread::sleep((ahead - VIDEO_LEAD).min(MAX_WAIT));
             continue;
         }
-        let with_video = active.load(Ordering::Relaxed);
+        // Se obtiene el primer frame para el tamaño nativo y se conserva
+        // el último en vídeos sin bucle. Al ocultarse sólo cambia la pista
+        // de imagen: el reloj y el cursor del audio siguen avanzando.
+        let needs_image = || duration.is_zero() || (active.load(Ordering::Relaxed)
+            && (slot.generation() == 0 || slot.video_users.load(Ordering::Relaxed) > 0
+                || (!control.looping.load(Ordering::Relaxed)
+                    && duration.saturating_sub(origin.elapsed()) <= Duration::from_millis(300))));
+        let with_video = needs_image();
         let (start, audio_from) = resume.take().unwrap_or_default();
         let end = if !start.is_zero() && start >= duration {
             PassEnd::Finished { produced: true }
         } else if !with_video && !has_audio {
-            wait_inactive(origin, duration, active, cancelled)
+            wait_inactive(origin, duration, &needs_image, cancelled)
         } else {
             autoreleasepool(|_| match open(&asset, start, with_video) {
-                Some(pass) => run_pass(&pass, origin, audio_from, slot, control, cancelled, active, with_video),
+                Some(pass) => run_pass(&pass, origin, audio_from, slot, control, cancelled, &needs_image, with_video),
                 None => PassEnd::Finished { produced: false },
             })
         };
@@ -138,7 +143,7 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
         }
         match end {
             PassEnd::Switch { at, audio_at } => {
-                let now = if active.load(Ordering::Relaxed) { "se retoma" } else { "deja de decodificarse" };
+                let now = if needs_image() { "se retoma" } else { "deja de decodificarse" };
                 log::info!("Vídeo: la imagen {now} en {:.2} s", at.as_secs_f64());
                 resume = Some((at, audio_at));
                 continue;
@@ -192,10 +197,10 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
 
 /// Sin imagen que decodificar ni audio: sólo corre el reloj hasta el final de
 /// la pasada o hasta que vuelvan a usarse los frames.
-fn wait_inactive(origin: Instant, duration: Duration, active: &AtomicBool, cancelled: &AtomicBool) -> PassEnd {
+fn wait_inactive(origin: Instant, duration: Duration, needs_image: &impl Fn() -> bool, cancelled: &AtomicBool) -> PassEnd {
     while !cancelled.load(Ordering::Relaxed) {
         let elapsed = origin.elapsed();
-        if active.load(Ordering::Relaxed) {
+        if needs_image() {
             return PassEnd::Switch { at: elapsed, audio_at: elapsed };
         }
         if elapsed >= duration {
@@ -243,7 +248,7 @@ fn run_pass(
     slot: &FrameSlot,
     control: &VideoControl,
     cancelled: &AtomicBool,
-    active: &AtomicBool,
+    needs_image: &impl Fn() -> bool,
     with_video: bool,
 ) -> PassEnd {
     let mut next_frame = pass.next_video();
@@ -254,7 +259,7 @@ fn run_pass(
     let mut produced = false;
     let frame_secs = 1.0 / SAMPLE_RATE as f64;
     while !cancelled.load(Ordering::Relaxed) {
-        if active.load(Ordering::Relaxed) != with_video {
+        if needs_image() != with_video {
             let at = origin.elapsed();
             return PassEnd::Switch { at, audio_at: audio_at.max(at) };
         }

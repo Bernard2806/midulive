@@ -464,6 +464,7 @@ impl MainView {
             self.engine.set_scene(self.config.active_scene());
         }
         self.engine.set_preview_canvases(self.shown_canvases());
+        self.refresh_chat_feed(cx);
         self.drag = None;
         self.dirty = true;
         cx.notify();
@@ -629,6 +630,14 @@ impl MainView {
 
     // ----- cambios -----
 
+    // La escena puede cambiar dentro de una actualización del propio chat.
+    fn refresh_chat_feed(&self, cx: &mut Context<Self>) {
+        let chat = self.chat.downgrade();
+        cx.defer(move |cx| {
+            chat.update(cx, |chat, _| chat.update_feeds()).ok();
+        });
+    }
+
     /// Tras modificar la escena activa: actualiza el motor, lo apunta en el
     /// historial de deshacer y marca para guardar.
     pub fn scene_changed(&mut self, cx: &mut Context<Self>) {
@@ -637,6 +646,7 @@ impl MainView {
         self.history.record(&self.config.scenes, self.config.active_scene, true);
         self.engine.set_scenes(&self.config.scenes);
         self.engine.set_scene(self.config.active_scene());
+        self.refresh_chat_feed(cx);
         self.dirty = true;
         cx.notify();
     }

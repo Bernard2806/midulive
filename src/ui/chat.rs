@@ -12,7 +12,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,9 +109,36 @@ impl Message {
 /// Imagen de un emoji.
 enum Picture {
     Loading,
-    /// La del panel y el archivo, para la tarjeta del directo.
-    Ready(Arc<Image>, Arc<[u8]>),
+    /// GPUI conserva los bytes. Sólo las tarjetas en uso necesitan una
+    /// segunda copia, compartida mientras la referencia débil siga viva.
+    Ready(Arc<Image>, std::cell::RefCell<Option<std::sync::Weak<Vec<u8>>>>),
     Failed,
+}
+
+impl Picture {
+    fn bytes(&self) -> Option<Arc<Vec<u8>>> {
+        match self {
+            Self::Loading => Some(Arc::default()),
+            Self::Failed => None,
+            Self::Ready(image, weak) => {
+                let mut weak = weak.borrow_mut();
+                if let Some(bytes) = weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                    return Some(bytes);
+                }
+                let bytes = Arc::new(image.bytes.clone());
+                *weak = Some(Arc::downgrade(&bytes));
+                Some(bytes)
+            }
+        }
+    }
+}
+
+const IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const IMAGE_COUNT: usize = 512;
+
+enum CachedFile {
+    Emote(String),
+    Avatar(String),
 }
 
 pub enum Line {
@@ -142,6 +169,11 @@ pub struct Chat {
     pictures: HashMap<String, Picture>,
     /// Fotos de los autores que han salido en el directo, por `Message::author`.
     avatars: HashMap<String, Arc<[u8]>>,
+    loading_avatars: HashSet<String>,
+    cached: VecDeque<(CachedFile, usize)>,
+    cached_bytes: usize,
+    dirty_emotes: HashSet<String>,
+    refresh_pending: bool,
     /// Avisos del moderador sin descartar, con la clave de su línea.
     alerts: Vec<(u64, Message)>,
     /// Ver `UiSettings::chat_zoom` y `UiSettings::twitch_badges`.
@@ -163,6 +195,11 @@ impl Chat {
             on_stream_copy: None,
             pictures: HashMap::new(),
             avatars: HashMap::new(),
+            loading_avatars: HashSet::new(),
+            cached: VecDeque::new(),
+            cached_bytes: 0,
+            dirty_emotes: HashSet::new(),
+            refresh_pending: false,
             alerts: Vec::new(),
             zoom: ui.chat_zoom,
             twitch_badges: ui.twitch_badges,
@@ -247,20 +284,92 @@ impl Chat {
         cx.notify();
     }
 
-    /// Pasa los últimos mensajes a las fuentes «Chat» (que sólo trabajan si se ven).
-    fn update_feeds(&self) {
+    /// Reutiliza el contenido anterior por clave. Un emoji que llega sólo
+    /// invalida los mensajes que lo contienen. Moderación se aplica al instante.
+    pub(super) fn update_feeds(&mut self) {
+        let previous = self.engine.chat_messages();
+        let dirty = std::mem::take(&mut self.dirty_emotes);
+        if !self.engine.wants_chat_feed() {
+            if !previous.is_empty() {
+                self.engine.set_chat_messages(Vec::new());
+            }
+            return;
+        }
         let mut left = [(Platform::Twitch, FEED_LINES), (Platform::YouTube, FEED_LINES)];
-        let mut messages = Vec::new();
+        let mut messages = Vec::with_capacity(previous.len().min(2 * FEED_LINES) + 1);
         for line in self.lines.iter().rev().filter(|line| !line.deleted) {
             let Line::Message(message) = &line.line else { continue };
-            let Some((_, left)) = left.iter_mut().find(|(p, left)| *p == message.platform && *left > 0) else { continue };
-            if message.super_chat.is_some() || !message.text.trim().is_empty() {
-                *left -= 1;
-                messages.push(ChatMessage { platform: message.platform, content: self.highlight(line.key, message) });
+            let Some((_, quota)) = left.iter_mut().find(|(p, n)| *p == message.platform && *n > 0) else { continue };
+            if message.super_chat.is_none() && message.text.trim().is_empty() {
+                continue;
             }
+            *quota -= 1;
+            let cached = previous.binary_search_by_key(&line.key, |m| m.content.key).ok()
+                .filter(|_| dirty.is_empty() || !message.emotes.iter().any(|e| dirty.contains(&e.url)));
+            messages.push(match cached {
+                Some(index) => previous[index].clone(),
+                None => ChatMessage { platform: message.platform, content: self.highlight(line.key, message).into() },
+            });
+            if left.iter().all(|(_, n)| *n == 0) { break; }
         }
         messages.reverse();
-        self.engine.set_chat_messages(messages);
+        if previous.len() != messages.len() || previous.iter().zip(&messages).any(|(a, b)| !Arc::ptr_eq(&a.content, &b.content)) {
+            self.engine.set_chat_messages(messages);
+        }
+    }
+
+    fn refresh_emotes(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_pending { return; }
+        self.refresh_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+            this.update(cx, |chat, cx| {
+                chat.refresh_pending = false;
+                chat.update_feeds();
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    /// Presupuesto compartido de archivos. Se protegen el mensaje del
+    /// directo y las alertas en curso o en cola hasta que dejen de usarlos.
+    fn cache_file(&mut self, key: CachedFile, bytes: usize, cx: &mut Context<Self>) {
+        self.cached.push_back((key, bytes));
+        self.cached_bytes += bytes;
+        if self.cached.len() <= IMAGE_COUNT && self.cached_bytes <= IMAGE_BYTES { return; }
+        let mut remeasure = false;
+        for _ in 0..self.cached.len() {
+            if self.cached.len() <= IMAGE_COUNT && self.cached_bytes <= IMAGE_BYTES { break; }
+            let Some((key, bytes)) = self.cached.pop_front() else { break };
+            let uses = |author: &str, emotes: &[Emote]| match &key {
+                CachedFile::Avatar(a) => a == author,
+                CachedFile::Emote(url) => emotes.iter().any(|e| e.url == *url),
+            };
+            if self.twitch_alerts.uses(uses)
+                || self.on_stream_copy.as_ref().is_some_and(|m| uses(&m.author, &m.emotes))
+                || self.alerts.iter().any(|(_, m)| uses(&m.author, &m.emotes))
+            {
+                self.cached.push_back((key, bytes));
+                continue;
+            }
+            self.cached_bytes -= bytes;
+            match key {
+                CachedFile::Avatar(author) => { self.avatars.remove(&author); }
+                CachedFile::Emote(url) => {
+                    if let Some(Picture::Ready(image, _)) = self.pictures.remove(&url) {
+                        image.remove_asset(cx);
+                        if self.lines.iter().any(|l| matches!(&l.line, Line::Message(m) if m.emotes.iter().any(|e| e.url == url))) {
+                            self.dirty_emotes.insert(url);
+                            remeasure = true;
+                        }
+                    }
+                }
+            }
+        }
+        if remeasure {
+            self.scroller.update(cx, |s, cx| s.remeasure(cx));
+            self.refresh_emotes(cx);
+        }
     }
 
     /// Marca como eliminados los mensajes que cumplen `matches`.
@@ -318,6 +427,9 @@ impl Chat {
             return;
         };
         let message = message.clone();
+        for emote in &message.emotes {
+            self.load_picture(&emote.url, cx);
+        }
         self.load_avatar(&message, cx);
         self.on_stream = Some(key);
         self.on_stream_copy = Some(message);
@@ -348,12 +460,7 @@ impl Chat {
             emotes: message
                 .emotes
                 .iter()
-                .filter_map(|emote| match self.pictures.get(&emote.url)? {
-                    Picture::Ready(_, file) => Some((emote.range.clone(), file.clone())),
-                    // Sin bytes: se deja el hueco.
-                    Picture::Loading => Some((emote.range.clone(), Arc::default())),
-                    Picture::Failed => None,
-                })
+                .filter_map(|emote| Some((emote.range.clone(), self.pictures.get(&emote.url)?.bytes()?)))
                 .collect(),
         }
     }
@@ -370,7 +477,7 @@ impl Chat {
             this.update(cx, |this, cx| {
                 let picture = file.and_then(|file| {
                     let format = image_format(&file).ok_or_else(|| anyhow::anyhow!("formato desconocido"))?;
-                    Ok(Picture::Ready(Arc::new(Image::from_bytes(format, file.clone())), file.into()))
+                    Ok(Picture::Ready(Arc::new(Image::from_bytes(format, file)), Default::default()))
                 });
                 let picture = picture.unwrap_or_else(|e| {
                     log::warn!("Emoji del chat: {e:#}");
@@ -378,13 +485,15 @@ impl Chat {
                     this.scroller.update(cx, |s, cx| s.remeasure(cx));
                     Picture::Failed
                 });
+                let bytes = match &picture { Picture::Ready(image, _) => image.bytes.len(), _ => 0 };
                 this.pictures.insert(url.clone(), picture);
+                this.cache_file(CachedFile::Emote(url.clone()), bytes, cx);
                 if this.on_stream_copy.as_ref().is_some_and(|m| m.emotes.iter().any(|e| e.url == url)) {
                     this.update_on_stream(cx);
                 }
                 this.refresh_twitch_alert(|_, emotes| emotes.iter().any(|e| e.url == url));
-                this.update_feeds();
-                cx.notify();
+                this.dirty_emotes.insert(url);
+                this.refresh_emotes(cx);
             })
             .ok();
         })
@@ -393,7 +502,7 @@ impl Chat {
 
     /// Descarga la foto del autor del mensaje que se va a mostrar en el directo.
     fn load_avatar(&mut self, message: &Message, cx: &mut Context<Self>) {
-        if self.avatars.contains_key(&message.author) {
+        if self.avatars.contains_key(&message.author) || self.loading_avatars.contains(&message.author) {
             return;
         }
         let twitch = match message.platform {
@@ -404,6 +513,7 @@ impl Chat {
         if url.is_none() && twitch.is_none() {
             return;
         }
+        self.loading_avatars.insert(author.clone());
         cx.spawn(async move |this, cx| {
             let login = author.clone();
             let file = async {
@@ -417,7 +527,10 @@ impl Chat {
             match file.await {
                 Ok(file) => {
                     this.update(cx, |this, cx| {
+                        this.loading_avatars.remove(&author);
+                        let bytes = file.len();
                         this.avatars.insert(author.clone(), file.into());
+                        this.cache_file(CachedFile::Avatar(author.clone()), bytes, cx);
                         if this.on_stream_copy.as_ref().is_some_and(|m| m.author == author) {
                             this.update_on_stream(cx);
                         }
@@ -425,7 +538,10 @@ impl Chat {
                     })
                     .ok();
                 }
-                Err(e) => log::warn!("Avatar del chat: {e:#}"),
+                Err(e) => {
+                    this.update(cx, |this, _| this.loading_avatars.remove(&author)).ok();
+                    log::warn!("Avatar del chat: {e:#}");
+                }
             }
         })
         .detach();
@@ -858,6 +974,94 @@ mod tests {
             emotes: Vec::new(),
             avatar: None,
         }
+    }
+
+    #[gpui_kit::test]
+    fn feed_reuses_messages_and_recovers_after_being_hidden(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        chat.update(cx, |chat, cx| {
+            chat.push_batch((0..1000).map(|_| Line::Message(message(Vec::new(), None))), cx);
+            assert!(chat.engine.chat_messages().is_empty());
+        });
+        main.update(cx, |m, cx| m.add_source("Chat".into(), crate::config::SourceKind::ChatFeed(Default::default()), cx));
+        chat.update(cx, |chat, cx| {
+            let first = chat.engine.chat_messages();
+            assert_eq!(first.len(), FEED_LINES);
+            chat.push(Line::Message(message(Vec::new(), None)), cx);
+            let next = chat.engine.chat_messages();
+            assert!(Arc::ptr_eq(&first[1].content, &next[0].content));
+            chat.engine.set_transition(crate::config::TransitionSettings {
+                kind: crate::config::TransitionKind::Cut, ..Default::default()
+            });
+            let mut scene = crate::config::Scene::new("Sin chat");
+            chat.engine.set_scene(&scene);
+            chat.update_feeds();
+            assert!(chat.engine.chat_messages().is_empty());
+            scene.sources.push(crate::config::Source::new("Chat", crate::config::SourceKind::ChatFeed(Default::default()), (640, 480)));
+            chat.engine.set_scene(&scene);
+            chat.update_feeds();
+            assert_eq!(chat.engine.chat_messages(), next);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn emote_arrival_only_rebuilds_affected_messages(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        main.update(cx, |m, cx| m.add_source("Chat".into(), crate::config::SourceKind::ChatFeed(Default::default()), cx));
+        chat.update(cx, |chat, cx| {
+            let mut with_emote = message(Vec::new(), None);
+            with_emote.emotes.push(Emote { range: 0..4, url: "emoji".into() });
+            chat.pictures.insert("emoji".into(), Picture::Loading);
+            chat.push_batch([
+                Line::Message(message(Vec::new(), None)), Line::Message(with_emote.clone()), Line::Message(with_emote),
+            ], cx);
+            let before = chat.engine.chat_messages();
+            assert!(before[1].content.emotes[0].1.is_empty());
+            let png = include_bytes!("../../resources/platforms/twitch.png");
+            let image = Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()));
+            chat.pictures.insert("emoji".into(), Picture::Ready(image, Default::default()));
+            chat.dirty_emotes.insert("emoji".into());
+            chat.update_feeds();
+            let after = chat.engine.chat_messages();
+            assert!(Arc::ptr_eq(&before[0].content, &after[0].content));
+            let bytes = &after[1].content.emotes[0].1;
+            assert_eq!(bytes.as_slice(), png);
+            assert!(Arc::ptr_eq(bytes, &after[2].content.emotes[0].1));
+            let weak = Arc::downgrade(bytes);
+            drop(after);
+            chat.remove_platform(Platform::YouTube, cx);
+            assert!(weak.upgrade().is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn chat_cache_limits_files_and_bytes_while_protecting_the_highlight(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        chat.update(cx, |chat, cx| {
+            let pinned = message(Vec::new(), None);
+            let author = pinned.author.clone();
+            chat.on_stream_copy = Some(pinned);
+            chat.avatars.insert(author.clone(), Arc::from([1u8]));
+            chat.cache_file(CachedFile::Avatar(author.clone()), 1, cx);
+            for i in 0..10000 {
+                let key = i.to_string();
+                chat.pictures.insert(key.clone(), Picture::Failed);
+                chat.cache_file(CachedFile::Emote(key), 0, cx);
+            }
+            assert_eq!(chat.cached.len(), IMAGE_COUNT);
+            assert_eq!(chat.pictures.len(), IMAGE_COUNT - 1);
+            for i in 0..20 {
+                let name = i.to_string();
+                chat.avatars.insert(name.clone(), Arc::from([1u8]));
+                chat.cache_file(CachedFile::Avatar(name), IMAGE_BYTES / 4, cx);
+            }
+            assert!(chat.avatars.contains_key(&author));
+            assert_eq!(chat.avatars.len(), 4);
+            assert!(chat.cached_bytes <= IMAGE_BYTES);
+        });
     }
 
     #[test]

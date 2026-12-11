@@ -1274,7 +1274,10 @@ mod tests {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
         });
-        let config = config_with_accounts();
+        let mut config = config_with_accounts();
+        config.scenes[0].sources.push(crate::config::Source::new(
+            "Chat", crate::config::SourceKind::ChatFeed(Default::default()), (1920, 1080),
+        ));
         let (handle, shell) = cx
             .update(|cx| {
                 gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {

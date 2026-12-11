@@ -69,7 +69,7 @@ struct Uniforms {
     float4 shape;  // forma en px de destino: ancho, alto, radio de las esquinas, grosor del borde
     float4 quad;   // quad en px de destino: ancho, alto; sombra: desenfoque (px), opacidad
     float4 border; // color del borde (rgb)
-    int4 fx;       // x: recortar a la forma, y: máscara de persona (textura 2), z: capa de sombra; w: hay recorte de UV
+    int4 fx;       // x: forma (1) o fundido vertical (2), y: máscara de persona (textura 2), z: capa de sombra; w: hay recorte de UV
 };
 
 struct VertexOut {
@@ -225,6 +225,10 @@ fragment float4 layer_fragment(VertexOut in [[stage_in]],
         rgb = u.color.rgb * opacity;
         alpha = opacity;
     } else if (u.modes.x == 1) {
+        // El texto del chat se desvanece al cruzar el borde de su caja.
+        if (u.fx.x == 2) {
+            opacity *= smoothstep(0.0, 1.0, (in.local.y - u.shape.x) * u.shape.y);
+        }
         float4 c = sample_bgra(tex0, smp, in.uv, u); // ya premultiplicado
         if ((u.modes.y & 2) != 0 && c.a > 0.0001) {
             c.rgb = p3_to_srgb(c.rgb / c.a) * c.a;
@@ -344,14 +348,14 @@ enum LayerContent {
 
 #[derive(Clone)]
 enum LayerFrame {
-    Live(PixelBuffer),
+    Live(PixelBuffer, Option<u64>),
     Raster(std::rc::Rc<Raster>),
 }
 
 impl LayerFrame {
     fn buffer(&self) -> &PixelBuffer {
         match self {
-            Self::Live(frame) => frame,
+            Self::Live(frame, _) => frame,
             Self::Raster(image) => &image.buffer,
         }
     }
@@ -366,6 +370,7 @@ struct Raster {
 
 /// Frame de una fuente y, si se le quita el fondo, la máscara de la persona.
 pub struct SourceFrame {
+    pub stamp: u64,
     pub frame: PixelBuffer,
     pub person: Option<PixelBuffer>,
 }
@@ -389,6 +394,8 @@ struct LayerFx {
     /// Capa de sombra: desenfoque (px de lienzo) y opacidad. Usa `shape` (o la
     /// silueta de `person`) como forma.
     shadow: Option<(f32, f32)>,
+    /// Coordenadas verticales locales (0..1) del borde transparente y el opaco.
+    fade: Option<(f32, f32)>,
 }
 
 /// Una capa ya resuelta: contenido + rectángulo de destino en coordenadas de lienzo.
@@ -471,6 +478,21 @@ struct CachedImage {
 /// más tiempo ocultos.
 const HIDDEN_IMAGES_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Reserva la caché grande para cambios de escena recientes. En presión
+/// crítica sólo se conservan las imágenes visibles.
+fn trim_images(cache: &mut SharedImages, now: std::time::Instant, pressure: u64) {
+    let (budget, ttl) = match pressure {
+        4.. => (0, 0),
+        2.. => (32 << 20, 15),
+        _ => (HIDDEN_IMAGES_BYTES, 180),
+    };
+    cache.retain(|_, entries| {
+        entries.retain(|e| e.hidden_since.is_none_or(|t| now.saturating_duration_since(t).as_secs() < ttl));
+        !entries.is_empty()
+    });
+    evict_hidden(cache, budget);
+}
+
 /// Suelta las imágenes ocultas más antiguas hasta que las ocultas ocupen como
 /// mucho `budget` bytes.
 fn evict_hidden(cache: &mut HashMap<u64, Vec<CachedImage>>, budget: u64) {
@@ -528,6 +550,8 @@ pub struct MetalResources {
 struct SharedImages {
     entries: HashMap<u64, Vec<CachedImage>>,
     loaded_seq: u64,
+    ready: std::sync::Arc<AtomicBool>,
+    last_trim: Option<std::time::Instant>,
 }
 
 impl std::ops::Deref for SharedImages {
@@ -570,7 +594,7 @@ pub struct Compositor {
     seen_loaded_seq: u64,
     descriptors: std::collections::VecDeque<(TextureLayout, Retained<MTLTextureDescriptor>)>,
     /// Copias reducidas de las texturas que se reducen mucho (ver `reduce_strong_downscales`).
-    reduced_pool: Vec<Reduction>,
+    reduced_pool: std::rc::Rc<std::cell::RefCell<Vec<Reduction>>>,
     prepared: Vec<PreparedLayer>,
     spare_layers: Vec<Layer>,
     warned_format: bool,
@@ -579,10 +603,9 @@ pub struct Compositor {
     sizes_changed: bool,
     /// Mensaje del chat que pintan las fuentes «Chat individual»; sin él no se ven.
     chat: Option<std::sync::Arc<ChatHighlight>>,
-    /// Cuándo empieza a entrar ese mensaje (al acabar de irse el anterior).
+    /// Inicio de la entrada, solapada con el final de la salida anterior.
     chat_since: Option<std::time::Instant>,
-    /// Mensaje que se está yendo, desde cuándo y dónde estaba.
-    chat_leaving: Option<(std::sync::Arc<ChatHighlight>, std::time::Instant, ChatPose)>,
+    chat_leaving: Vec<DepartingChat>,
     /// Instante del fotograma que se compone: con él avanzan las animaciones del
     /// mensaje, a pasos iguales aunque la composición empiece antes o después.
     clock: std::time::Instant,
@@ -700,7 +723,7 @@ impl Compositor {
             cache: ImageCache::default(),
             seen_loaded_seq: 0,
             descriptors: Default::default(),
-            reduced_pool: Vec::new(),
+            reduced_pool: Default::default(),
             prepared: Vec::new(),
             spare_layers: Vec::new(),
             warned_format: false,
@@ -708,7 +731,7 @@ impl Compositor {
             sizes_changed: false,
             chat: None,
             chat_since: None,
-            chat_leaving: None,
+            chat_leaving: Vec::new(),
             clock: std::time::Instant::now(),
             chat_settling: false,
             chat_rect: None,
@@ -743,7 +766,7 @@ impl Compositor {
         if !program && !preview {
             self.card_pool = None;
             self.feeds.clear();
-            self.reduced_pool.clear();
+            self.reduced_pool.borrow_mut().clear();
             self.in_flight_textures.clear();
             if let Some(cache) = &self.tex_cache {
                 cache.flush();
@@ -762,6 +785,20 @@ impl Compositor {
     /// Usa la caché de imágenes de `other` (deben componer en el mismo hilo).
     pub fn share_images(&mut self, other: &Compositor) {
         self.cache = other.cache.clone();
+        if std::ptr::eq(&*self.metal.queue, &*other.metal.queue) {
+            self.reduced_pool = other.reduced_pool.clone();
+        }
+    }
+
+    /// Una vez por segundo para ambos lienzos, aunque no cambie la escena.
+    pub fn trim_hidden(&self, now: std::time::Instant) {
+        let mut cache = self.cache.borrow_mut();
+        if cache.is_empty() || cache.last_trim.is_some_and(|t| now.saturating_duration_since(t).as_secs() < 1) {
+            return;
+        }
+        cache.last_trim = Some(now);
+        let pressure = platform::process::sysctl_u64("kern.memorystatus_vm_pressure_level").unwrap_or(1);
+        trim_images(&mut cache, now, pressure);
     }
 
     /// Ambos lienzos están inactivos. Al despertar se resolverá la escena actual.
@@ -777,12 +814,13 @@ impl Compositor {
         let now = std::time::Instant::now();
         let same_message = matches!((&self.chat, &chat), (Some(old), Some(new)) if old.key == new.key);
         if chat_changed && !same_message {
-            let pose = self.chat_entrance();
-            if let Some(old) = self.chat.take().filter(|_| pose.opacity > 0.0) {
-                self.chat_leaving = Some((old, self.clock, pose));
+            let age = self.chat_since.map_or(CHAT_ENTRANCE, |since| self.clock.saturating_duration_since(since));
+            if let Some(old) = self.chat.take().filter(|_| age > std::time::Duration::ZERO) {
+                self.chat_leaving.push(DepartingChat { chat: old, since: self.clock, age, replaced: chat.is_some() });
             }
-            let free = self.chat_leaving.as_ref().map_or(self.clock, |(_, since, _)| self.clock.max(*since + CHAT_EXIT));
-            self.chat_since = chat.is_some().then_some(free);
+            // Si aún no se veía el pendiente, se sustituye sin reiniciar la espera.
+            let start = self.chat_leaving.last().map_or(self.clock, |old| self.clock.max(old.since + CHAT_RELAY));
+            self.chat_since = chat.is_some().then_some(start);
             self.chat_settling = true;
         }
         self.chat = chat;
@@ -815,6 +853,7 @@ impl Compositor {
     /// Resuelve la escena en una lista de capas (no renderiza aún).
     #[cfg(test)]
     pub fn compose(&mut self, scene: &Scene, frame_for: impl FnMut(usize) -> Option<SourceFrame>) -> Vec<Layer> {
+        self.poll_images();
         self.compose_at(scene, crate::config::now_ms(), frame_for)
     }
 
@@ -865,9 +904,7 @@ impl Compositor {
                     continue;
                 }
                 SourceKind::Image { path } => {
-                    let loaded = self.file_image(source, path);
-                    self.seen_loaded_seq = self.cache.borrow().loaded_seq;
-                    loaded.map(|image| (LayerFrame::Raster(image), None))
+                    self.file_image(source, path).map(|image| (LayerFrame::Raster(image), None))
                 }
                 SourceKind::Text { text, size, rgb } => {
                     self.cached(source, ImageDetail::Static, |this| {
@@ -888,83 +925,14 @@ impl Compositor {
                     .map(|image| (LayerFrame::Raster(image), None))
                 }
                 SourceKind::Chat(style) => {
-                    let Some((chat, pose)) = self.shown_chat() else {
-                        // Ya se ha ido (o no había): sobra su tarjeta.
-                        self.cache.borrow_mut().remove(&source.id);
-                        continue;
-                    };
-                    let wrap = source.w.max(120.0);
-                    let drawing = std::time::Instant::now();
-                    let mut drawn = false;
-                    let image = self.cached(source, ImageDetail::Chat(chat.clone(), wrap), |this| {
-                        drawn = true;
-                        appkit_text(|| this.rasterize_card_pooled(&chat_card(&chat, style, wrap)?))
-                    });
-                    // Lo que tarda en dibujarse no se descuenta de su entrada: no la empieza a saltos.
-                    if drawn && let Some(since) = &mut self.chat_since {
-                        *since += drawing.elapsed();
-                    }
-                    let Some(frame) = image else { continue };
-                    let (iw, ih) = (frame.buffer.width() as f32, frame.buffer.height() as f32);
-                    if iw < 1.0 || ih < 1.0 {
-                        continue;
-                    }
-                    self.note_size(source.id, (iw, ih));
-                    // Si no cabe en su rectángulo, se reduce.
-                    let fit = (source.w / iw).min(source.h / ih).min(1.0);
-                    // Sólo se desplaza: cambiar el tamaño del texto en cada fotograma lo hace temblar.
-                    let opacity = source.opacity * pose.opacity;
-                    // En horizontal va pegado al borde inferior izquierdo del rectángulo (crece
-                    // hacia arriba); en vertical, centrado en él.
-                    let vertical = self.canvas.1 > self.canvas.0;
-                    let place = |w: f32, h: f32| {
-                        if vertical {
-                            (source.x + (source.w - w) / 2.0, source.y + (source.h - h) / 2.0)
-                        } else {
-                            (source.x, source.y + source.h - h)
-                        }
-                    };
-                    let (w, h) = (iw * fit, ih * fit);
-                    let (x, y) = place(w, h);
-                    if self.chat.is_some() {
-                        self.chat_rect = Some((x, y, w, h));
-                    }
-                    let y = y + pose.drop * (h * 0.4).clamp(16.0, 64.0);
-                    // Sombra suave con la forma de la tarjeta, para que se lea sobre lo que tape.
-                    let size = style.size.clamp(8.0, 400.0) * fit;
-                    let radius = (size as f64 * CHAT_RADIUS) as f32;
-                    let blur = (size * 0.6).clamp(6.0, 48.0);
-                    layers.push(Layer {
-                        content: LayerContent::Color(0),
-                        x: x - blur * 1.5,
-                        y: y - blur * 1.5 + blur * 0.45,
-                        w: w + blur * 3.0,
-                        h: h + blur * 3.0,
-                        opacity,
-                        region: FULL_REGION,
-                        fx: LayerFx {
-                            shape: Some(Shape { w, h, radius, border: 0.0, border_rgb: 0 }),
-                            shadow: Some((blur, 0.45)),
-                            ..LayerFx::default()
-                        },
-                    });
-                    layers.push(Layer {
-                        content: LayerContent::Frame(LayerFrame::Raster(frame)),
-                        x,
-                        y,
-                        w,
-                        h,
-                        opacity,
-                        region: FULL_REGION,
-                        fx: LayerFx::default(),
-                    });
+                    self.compose_chat(source, style, &mut layers);
                     continue;
                 }
                 SourceKind::Display { .. }
                 | SourceKind::Window { .. }
                 | SourceKind::Camera { .. }
                 | SourceKind::Video { .. }
-                | SourceKind::Browser(_) => frame_for(index).map(|s| (LayerFrame::Live(s.frame), s.person)),
+                | SourceKind::Browser(_) => frame_for(index).map(|s| (LayerFrame::Live(s.frame, Some(s.stamp)), s.person)),
             };
             let Some((frame, person)) = frame else { continue };
             let (iw, ih) = (frame.buffer().width() as f32, frame.buffer().height() as f32);
@@ -1005,7 +973,7 @@ impl Compositor {
                     h: sh,
                     opacity: source.opacity,
                     region,
-                    fx: LayerFx { person: person.clone(), shape: Some(shape), shadow: Some((blur, 0.5)) },
+                    fx: LayerFx { person: person.clone(), shape: Some(shape), shadow: Some((blur, 0.5)), fade: None },
                 });
             }
             let shaped = effects.mask != Mask::None || border > 0.0;
@@ -1017,7 +985,7 @@ impl Compositor {
                 h,
                 opacity: source.opacity,
                 region,
-                fx: LayerFx { person, shape: shaped.then_some(shape), shadow: None },
+                fx: LayerFx { person, shape: shaped.then_some(shape), shadow: None, fade: None },
             });
         }
         // Con la animación acabada, esto ya es su estado final.
@@ -1039,14 +1007,22 @@ impl Compositor {
             // Sólo el chat y las alertas tienen dos variantes simultáneas (ancho por lienzo).
             // Suelta el mensaje o el segundo de la cuenta atrás anterior antes de rasterizar el nuevo.
             entries.retain(|e| match (&e.detail, &detail) {
-                (ImageDetail::Chat(old, _), ImageDetail::Chat(new, _)) => old == new && e.kind == source.kind,
+                (ImageDetail::Chat(old, _), ImageDetail::Chat(_, _)) => e.kind == source.kind
+                    && (self.chat.as_ref() == Some(old) || self.chat_leaving.iter().any(|exit| exit.chat == *old)),
                 (ImageDetail::TwitchAlert(old, _), ImageDetail::TwitchAlert(new, _)) => {
                     old == new && e.kind == source.kind
                 }
                 _ => false,
             });
-            if entries.len() == 2 {
-                entries.remove(0);
+            // Hasta dos anchos por mensaje, también durante el relevo.
+            let variant = |e: &CachedImage| match (&e.detail, &detail) {
+                (ImageDetail::Chat(old, _), ImageDetail::Chat(new, _)) => old == new,
+                _ => true,
+            };
+            if entries.iter().filter(|e| variant(e)).count() >= 2
+                && let Some(i) = entries.iter().position(variant)
+            {
+                entries.remove(i);
             }
         }
         let raster = make(self).map(|buffer| std::rc::Rc::new(Raster { buffer, texture: Default::default() }));
@@ -1059,58 +1035,66 @@ impl Compositor {
     /// Imagen de archivo. Decodificarla y rasterizarla tarda decenas de ms (una
     /// 4K, unos 70): se hace en otro hilo para que su primera aparición no se
     /// coma frames del directo. Mientras tanto no se dibuja (aparece unos
-    /// frames después) y `waiting_for_images` pide seguir componiendo.
+    /// frames después) y se invalida la escena una vez al recibirla.
     fn file_image(&mut self, source: &Source, path: &str) -> Option<std::rc::Rc<Raster>> {
         static IMAGE_QUEUE: std::sync::LazyLock<DispatchRetained<DispatchQueue>> =
             std::sync::LazyLock::new(|| DispatchQueue::new("dev.midu.midulive.images", None));
         let mut cache = self.cache.borrow_mut();
-        let mut finished = false;
-        let out = 'lookup: {
-            let entries = cache.entry(source.id).or_default();
-            if let Some(entry) = entries.iter_mut().find(|e| e.kind == source.kind && e.detail == ImageDetail::Static) {
-                if let Some(loading) = &entry.loading {
-                    match loading.try_recv() {
-                        Ok(buffer) => {
-                            entry.raster =
-                                buffer.map(|buffer| std::rc::Rc::new(Raster { buffer, texture: Default::default() }));
-                            finished = true;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break 'lookup None,
-                        // No se pudo leer: como un archivo que no existe.
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => finished = true,
-                    }
-                    entry.loading = None;
-                }
-                break 'lookup entry.raster.clone();
-            }
-            // Otra imagen en esta fuente: la anterior ya no sirve.
-            entries.clear();
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let path = path.to_string();
-            IMAGE_QUEUE.exec_async(move || {
-                let buffer = objc2::rc::autoreleasepool(|_| {
-                    let device = MTLCreateSystemDefaultDevice()?;
-                    rasterize_on(&device, load_image(&path)?)
-                });
-                let _ = tx.send(buffer);
-            });
-            entries.push(CachedImage {
-                kind: source.kind.clone(),
-                detail: ImageDetail::Static,
-                raster: None,
-                hidden_since: None,
-                loading: Some(rx),
-            });
-            None
-        };
-        if finished {
-            cache.loaded_seq = cache.loaded_seq.wrapping_add(1);
+        if let Some(entry) = cache.get(&source.id).and_then(|entries| {
+            entries.iter().find(|e| e.kind == source.kind && e.detail == ImageDetail::Static)
+        }) {
+            return entry.raster.clone();
         }
-        out
+        let ready = cache.ready.clone();
+        let entries = cache.entry(source.id).or_default();
+        // Otra imagen en esta fuente: la anterior ya no sirve.
+        entries.clear();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let path = path.to_string();
+        IMAGE_QUEUE.exec_async(move || {
+            let buffer = objc2::rc::autoreleasepool(|_| {
+                let device = MTLCreateSystemDefaultDevice()?;
+                rasterize_on(&device, load_image(&path)?)
+            });
+            if tx.send(buffer).is_ok() {
+                ready.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        entries.push(CachedImage {
+            kind: source.kind.clone(),
+            detail: ImageDetail::Static,
+            raster: None,
+            hidden_since: None,
+            loading: Some(rx),
+        });
+        None
     }
 
-    /// ¿Falta por llegar alguna imagen de archivo? Hasta entonces hay que
-    /// volver a componer aunque no cambie nada más.
+    /// La cola de imágenes sólo despierta la caché. Procesar la respuesta
+    /// aquí también resuelve imágenes con opacidad cero o sin rectángulo.
+    pub fn poll_images(&self) {
+        let mut cache = self.cache.borrow_mut();
+        if !cache.ready.swap(false, std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut changed = false;
+        for entry in cache.values_mut().flatten() {
+            let Some(rx) = &entry.loading else { continue };
+            let buffer = match rx.try_recv() {
+                Ok(buffer) => buffer,
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            };
+            entry.loading = None;
+            entry.raster = buffer.map(|buffer| std::rc::Rc::new(Raster { buffer, texture: Default::default() }));
+            changed |= entry.raster.is_some();
+        }
+        if changed {
+            cache.loaded_seq = cache.loaded_seq.wrapping_add(1);
+        }
+    }
+
+    #[cfg(test)]
     pub fn waiting_for_images(&self) -> bool {
         self.cache.borrow().values().flatten().any(|e| e.loading.is_some())
     }
@@ -1123,22 +1107,99 @@ impl Compositor {
     /// Pone en hora las animaciones del mensaje del chat: `tick` es el instante del fotograma.
     pub fn set_clock(&mut self, tick: std::time::Instant) {
         self.clock = tick;
-    }
-
-    /// Por dónde va la entrada del mensaje del chat.
-    fn chat_entrance(&self) -> ChatPose {
-        self.chat_since.map_or(ChatPose::RESTED, |since| ChatPose::entering(self.clock.saturating_duration_since(since)))
-    }
-
-    /// El mensaje del chat que toca pintar y dónde: el que se está yendo o, en
-    /// cuanto deja el sitio, el actual.
-    fn shown_chat(&self) -> Option<(std::sync::Arc<ChatHighlight>, ChatPose)> {
-        if let Some((chat, since, from)) = &self.chat_leaving
-            && let Some(pose) = from.leaving(self.clock.saturating_duration_since(*since))
-        {
-            return Some((chat.clone(), pose));
+        // También se llama en el lienzo sin preview ni encoder.
+        if self.chat_leaving.first().is_some_and(|old| self.clock >= old.since + CHAT_EXIT) {
+            self.chat_leaving.retain(|old| self.clock < old.since + CHAT_EXIT);
+            self.cache.borrow_mut().retain(|_, entries| {
+                entries.retain(|e| match &e.detail {
+                    ImageDetail::Chat(msg, _) => self.chat.as_ref() == Some(msg) || self.chat_leaving.iter().any(|old| old.chat == *msg),
+                    _ => true,
+                });
+                !entries.is_empty()
+            });
         }
-        self.chat.as_ref().map(|chat| (chat.clone(), self.chat_entrance()))
+    }
+
+    fn compose_chat(&mut self, source: &Source, style: &ChatOverlayStyle, layers: &mut Vec<Layer>) {
+        if self.chat.is_none() && self.chat_leaving.is_empty() {
+            self.cache.borrow_mut().remove(&source.id);
+            return;
+        }
+        // Las salientes quedan detrás. Se prepara la nueva incluso durante
+        // la espera, sin descontar tiempo de la animación al llegar el avatar.
+        for index in 0..=self.chat_leaving.len() {
+            let current = index == self.chat_leaving.len();
+            let (chat, pose) = if let Some(old) = self.chat_leaving.get(index) {
+                (old.chat.clone(), old.pose(self.clock))
+            } else {
+                let Some(chat) = &self.chat else { break };
+                let age = self.chat_since.map_or(CHAT_ENTRANCE, |since| self.clock.saturating_duration_since(since));
+                (chat.clone(), ChatPose::entering(age))
+            };
+            let wrap = source.w.max(120.0);
+            let image = self.cached(source, ImageDetail::Chat(chat.clone(), wrap), |this| {
+                appkit_text(|| this.rasterize_card_pooled(&chat_card(&chat, style, wrap)?))
+            });
+            let Some(frame) = image else { continue };
+            let (iw, ih) = (frame.buffer.width() as f32, frame.buffer.height() as f32);
+            if iw < 1.0 || ih < 1.0 {
+                continue;
+            }
+            if current {
+                self.note_size(source.id, (iw, ih));
+            }
+            // Si no cabe en su rectángulo, se reduce.
+            let fit = (source.w / iw).min(source.h / ih).min(1.0);
+            // Sólo se desplaza: cambiar el tamaño del texto en cada fotograma lo hace temblar.
+            let opacity = source.opacity * pose.opacity;
+            if opacity == 0. && !self.chat_leaving.is_empty() {
+                continue;
+            }
+            // En horizontal va pegado al borde inferior izquierdo del rectángulo (crece
+            // hacia arriba); en vertical, centrado en él.
+            let vertical = self.canvas.1 > self.canvas.0;
+            let place = |w: f32, h: f32| {
+                if vertical {
+                    (source.x + (source.w - w) / 2.0, source.y + (source.h - h) / 2.0)
+                } else {
+                    (source.x, source.y + source.h - h)
+                }
+            };
+            let (w, h) = (iw * fit, ih * fit);
+            let (x, y) = place(w, h);
+            if current {
+                self.chat_rect = Some((x, y, w, h));
+            }
+            let y = y + pose.drop * (h * 0.24).clamp(14.0, 36.0);
+            // Sombra suave con la forma de la tarjeta, para que se lea sobre lo que tape.
+            let size = style.size.clamp(8.0, 400.0) * fit;
+            let radius = (size as f64 * CHAT_RADIUS) as f32;
+            let blur = (size * 0.6).clamp(6.0, 48.0);
+            layers.push(Layer {
+                content: LayerContent::Color(0),
+                x: x - blur * 1.5,
+                y: y - blur * 1.5 + blur * 0.45,
+                w: w + blur * 3.0,
+                h: h + blur * 3.0,
+                opacity,
+                region: FULL_REGION,
+                fx: LayerFx {
+                    shape: Some(Shape { w, h, radius, border: 0.0, border_rgb: 0 }),
+                    shadow: Some((blur, 0.45)),
+                    ..LayerFx::default()
+                },
+            });
+            layers.push(Layer {
+                content: LayerContent::Frame(LayerFrame::Raster(frame)),
+                x,
+                y,
+                w,
+                h,
+                opacity,
+                region: FULL_REGION,
+                fx: LayerFx::default(),
+            });
+        }
     }
 
     /// El mensaje del chat o la alerta de Twitch siguen entrando o saliendo: hay
@@ -1150,7 +1211,7 @@ impl Compositor {
     fn chat_animating(&self) -> bool {
         match &self.chat {
             Some(_) => self.chat_since.is_some_and(|since| self.clock < since + CHAT_ENTRANCE),
-            None => self.chat_leaving.as_ref().is_some_and(|(_, since, _)| self.clock < *since + CHAT_EXIT),
+            None => self.chat_leaving.last().is_some_and(|old| self.clock < old.since + CHAT_EXIT),
         }
     }
 
@@ -1164,7 +1225,7 @@ impl Compositor {
         }
         let mut render = false;
         for feed in self.feeds.values_mut() {
-            render |= feed.update(messages, live, changed);
+            render |= feed.update(messages, live, changed, self.clock);
         }
         render
     }
@@ -1257,7 +1318,7 @@ impl Compositor {
         let (_first_frame, first_planes) = match self.encode_layers(first, target, &command) {
             Some(v) => v,
             None => {
-                self.reduced_pool.clear();
+                self.reduced_pool.borrow_mut().clear();
                 self.in_flight_textures.clear();
                 return None;
             }
@@ -1266,7 +1327,7 @@ impl Compositor {
             Some(layers) => match self.encode_layers(layers, target, &command) {
                 Some(v) => Some(v),
                 None => {
-                    self.reduced_pool.clear();
+                    self.reduced_pool.borrow_mut().clear();
                     self.in_flight_textures.clear();
                     return None;
                 }
@@ -1309,11 +1370,15 @@ impl Compositor {
     ) -> Option<PendingRender> {
         debug_assert!(preview_size.is_none() || target == Target::Program);
         let Some((buffer, targets)) = self.encode_layers(layers, target, &command) else {
-            self.reduced_pool.clear();
+            self.reduced_pool.borrow_mut().clear();
             self.in_flight_textures.clear();
             return None;
         };
         let preview = preview_size.and_then(|(w, h)| {
+            if direct_preview(&buffer, w, h) {
+                self.preview_pool = None;
+                return Some(buffer.clone());
+            }
             let buffer = self.preview_buffer(w, h)?;
             let dest = self.nv12_textures(&buffer, MTLTextureUsage::RenderTarget)?;
             let layer = self.full_canvas_layer(LayerContent::Rendered(targets, target.format()), 1.0);
@@ -1329,7 +1394,7 @@ impl Compositor {
         if MEASURE_METAL.load(Relaxed) {
             let time = pending.command.GPUEndTime() - pending.command.GPUStartTime();
             METAL_NS.fetch_add((time * 1e9) as u64, Relaxed);
-            if pending.preview.is_some() {
+            if pending.preview.as_ref().is_some_and(|p| p != &pending.buffer) {
                 SCALED_PREVIEWS.fetch_add(1, Relaxed);
             }
         }
@@ -1341,7 +1406,7 @@ impl Compositor {
             cache.flush();
         }
         if pending.command.status() != MTLCommandBufferStatus::Completed {
-            self.reduced_pool.clear();
+            self.reduced_pool.borrow_mut().clear();
             return None;
         }
         Some((pending.buffer, pending.preview))
@@ -1357,7 +1422,7 @@ impl Compositor {
 
     /// Capa que cubre todo el lienzo con `frame` (un render anterior).
     pub fn full_layer(&self, frame: PixelBuffer, opacity: f32) -> Layer {
-        self.full_canvas_layer(LayerContent::Frame(LayerFrame::Live(frame)), opacity)
+        self.full_canvas_layer(LayerContent::Frame(LayerFrame::Live(frame, None)), opacity)
     }
 
     fn full_canvas_layer(&self, content: LayerContent, opacity: f32) -> Layer {
@@ -1375,6 +1440,10 @@ impl Compositor {
 
     /// Preview a partir de la salida de programa ya renderizada (una sola capa).
     pub fn render_preview_from_output(&mut self, output: &PixelBuffer, pw: u32, ph: u32) -> Option<PixelBuffer> {
+        if direct_preview(output, pw, ph) {
+            self.preview_pool = None;
+            return Some(output.clone());
+        }
         let layer = self.full_layer(output.clone(), 1.0);
         self.render(&[layer], Target::Preview(pw, ph))
     }
@@ -1473,6 +1542,11 @@ impl Compositor {
                     1.0,
                 ];
             }
+            if let Some((clear, opaque)) = layer.fx.fade && (opaque - clear).abs() > 0.0001 {
+                uniforms.fx[0] = 2;
+                uniforms.shape[0] = clear;
+                uniforms.shape[1] = (opaque - clear).recip();
+            }
             if let Some((blur, alpha)) = layer.fx.shadow {
                 uniforms.fx[2] = 1;
                 uniforms.quad[2] = blur * k;
@@ -1522,9 +1596,9 @@ impl Compositor {
                         }
                     };
                     uniforms.modes[0] = 1;
-                    prepared.push((uniforms, Some(texture), None, person, Some(std::rc::Rc::downgrade(image))));
+                    prepared.push((uniforms, Some(texture), None, person, Some(ReductionKey::Raster(std::rc::Rc::downgrade(image)))));
                 }
-                LayerContent::Frame(LayerFrame::Live(frame)) => {
+                LayerContent::Frame(LayerFrame::Live(frame, stamp)) => {
                     let format = CVPixelBufferGetPixelFormatType(&frame.0);
                     let p3 = frame.is_p3();
                     if format == kCVPixelFormatType_32BGRA {
@@ -1533,13 +1607,13 @@ impl Compositor {
                         };
                         uniforms.modes[0] = 1;
                         uniforms.modes[1] = 1 | (i32::from(p3) << 1);
-                        prepared.push((uniforms, Some(tex), None, person, None));
+                        prepared.push((uniforms, Some(tex), None, person, stamp.map(ReductionKey::Frame)));
                     } else if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                         || format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
                     {
                         let Some([y, c]) = self.nv12_textures(frame, MTLTextureUsage::ShaderRead) else { continue };
                         uniforms.set_nv12(is_bt601(frame), format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, p3);
-                        prepared.push((uniforms, Some(y), Some(c), person, None));
+                        prepared.push((uniforms, Some(y), Some(c), person, stamp.map(ReductionKey::Frame)));
                     } else if !self.warned_format {
                         self.warned_format = true;
                         log::warn!("Formato de píxel no soportado en una fuente: {format:#x}");
@@ -1593,17 +1667,43 @@ impl Compositor {
     }
 }
 
+/// GPUI puede leer directamente el programa BT.709. Por encima del
+/// umbral lineal se mantiene el filtrado Lanczos del compositor.
+pub(super) fn direct_preview(frame: &PixelBuffer, w: u32, h: u32) -> bool {
+    frame.width() * 4 <= w as usize * 5 && frame.height() * 4 <= h as usize * 5
+}
+
 /// Una capa lista para dibujar: sus uniformes y sus texturas (plano principal,
 /// croma y máscara de la persona).
-type PreparedLayer = (Uniforms, Option<Texture>, Option<Texture>, Option<Texture>, Option<std::rc::Weak<Raster>>);
+type PreparedLayer = (Uniforms, Option<Texture>, Option<Texture>, Option<Texture>, Option<ReductionKey>);
 
-/// Sólo se reutiliza el contenido de rásteres inmutables. Una cámara puede
-/// reciclar la misma IOSurface con píxeles distintos en cualquier fotograma.
+#[derive(Clone)]
+enum ReductionKey {
+    Raster(std::rc::Weak<Raster>),
+    Frame(u64),
+}
+
+impl ReductionKey {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Frame(a), Self::Frame(b)) => a == b,
+            (Self::Raster(a), Self::Raster(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+
+    fn reusable(&self) -> bool {
+        matches!(self, Self::Frame(_)) || matches!(self, Self::Raster(r) if r.strong_count() == 0)
+    }
+}
+
+/// Las dos escenas envían sus comandos en orden a la misma cola de Metal.
+/// El formato distingue la luma del croma del mismo sello de publicación.
 struct Reduction {
     texture: Texture,
     bytes: usize,
     used: bool,
-    source: Option<std::rc::Weak<Raster>>,
+    source: Option<ReductionKey>,
     factor: usize,
 }
 
@@ -1639,19 +1739,21 @@ impl Compositor {
         prepared: &mut [PreparedLayer],
         command: &CommandBuffer,
     ) -> Option<()> {
-        for entry in &mut self.reduced_pool {
+        let mut pool = self.reduced_pool.borrow_mut();
+        for entry in pool.iter_mut() {
             entry.used = false;
         }
-        for (uniforms, tex0, tex1, _, raster) in prepared.iter_mut() {
+        for (uniforms, tex0, tex1, _, key) in prepared.iter_mut() {
             for slot in [tex0, tex1] {
                 let Some(texture) = slot.as_ref() else { continue };
                 let n = reduction_factor(downscale(uniforms, texture));
                 if n == 1 {
                     continue;
                 }
-                if let Some(source) = raster.as_ref()
-                    && let Some(hit) = self.reduced_pool.iter_mut().find(|r| {
-                        r.factor == n && r.source.as_ref().is_some_and(|s| s.ptr_eq(source))
+                if let Some(source) = key.as_ref()
+                    && let Some(hit) = pool.iter_mut().find(|r| {
+                        r.factor == n && r.texture.pixelFormat() == texture.pixelFormat()
+                            && r.source.as_ref().is_some_and(|s| s.matches(source))
                     })
                 {
                     hit.used = true;
@@ -1661,8 +1763,8 @@ impl Compositor {
                 let format = texture.pixelFormat();
                 let Some((_, pipeline)) = self.metal.reduce.iter().find(|(f, _)| *f == format) else { continue };
                 let (w, h) = (texture.width().div_ceil(n), texture.height().div_ceil(n));
-                let free = self.reduced_pool.iter().position(|r| {
-                    !r.used && r.source.as_ref().is_none_or(|s| s.strong_count() == 0)
+                let free = pool.iter().position(|r| {
+                    !r.used && r.source.as_ref().is_none_or(ReductionKey::reusable)
                         && r.texture.pixelFormat() == format && (r.texture.width(), r.texture.height()) == (w, h)
                 });
                 let ix = match free {
@@ -1671,13 +1773,13 @@ impl Compositor {
                         let Some(created) = platform::metal::private_texture(&self.metal.device, format, w, h) else {
                             continue;
                         };
-                        self.reduced_pool.push(Reduction {
+                        pool.push(Reduction {
                             bytes: created.allocatedSize(), texture: created, used: false, source: None, factor: n,
                         });
-                        self.reduced_pool.len() - 1
+                        pool.len() - 1
                     }
                 };
-                let entry = &mut self.reduced_pool[ix];
+                let entry = &mut pool[ix];
                 entry.used = true;
                 let reduced = entry.texture.clone();
                 let descriptor = MTLRenderPassDescriptor::new();
@@ -1692,16 +1794,16 @@ impl Compositor {
                 encoder.set_fragment_texture(Some(texture), 0);
                 encoder.draw_triangles(0, 3);
                 encoder.endEncoding();
-                entry.source = raster.clone();
+                entry.source = key.clone();
                 entry.factor = n;
                 *slot = Some(reduced);
             }
         }
         // Las capas aún conservan las texturas que necesita este comando.
-        let mut bytes: usize = self.reduced_pool.iter().map(|r| r.bytes).sum();
-        while self.reduced_pool.len() > REDUCED_POOL_MAX || bytes > REDUCED_POOL_BYTES {
-            let ix = self.reduced_pool.iter().position(|r| !r.used).unwrap_or(0);
-            bytes -= self.reduced_pool.remove(ix).bytes;
+        let mut bytes: usize = pool.iter().map(|r| r.bytes).sum();
+        while pool.len() > REDUCED_POOL_MAX || bytes > REDUCED_POOL_BYTES {
+            let ix = pool.iter().position(|r| !r.used).unwrap_or(0);
+            bytes -= pool.remove(ix).bytes;
         }
         Some(())
     }
@@ -2004,15 +2106,50 @@ fn wrap_lines(text: &str, max: f64, mut measure: impl FnMut(&str) -> f64) -> Vec
     lines
 }
 
+/// Interpolación de quinto grado con velocidad y aceleración nulas en
+/// ambos extremos. La simetría evita sobrepasar el destino por redondeo.
+fn glide(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    let x = t.min(1. - t);
+    let value = x * x * x * (10. + x * (6. * x - 15.));
+    if t < 0.5 { value } else { 1. - value }
+}
+
 /// Lo que tarda en entrar el mensaje del chat.
-const CHAT_ENTRANCE: std::time::Duration = std::time::Duration::from_millis(700);
+const CHAT_ENTRANCE: std::time::Duration = std::time::Duration::from_millis(520);
 /// Lo que tarda en irse.
-const CHAT_EXIT: std::time::Duration = std::time::Duration::from_millis(300);
+const CHAT_EXIT: std::time::Duration = std::time::Duration::from_millis(280);
+const CHAT_RELAY: std::time::Duration = std::time::Duration::from_millis(140);
+
+struct DepartingChat {
+    chat: std::sync::Arc<ChatHighlight>,
+    since: std::time::Instant,
+    age: std::time::Duration,
+    replaced: bool,
+}
+
+impl DepartingChat {
+    fn pose(&self, clock: std::time::Instant) -> ChatPose {
+        let elapsed = clock.saturating_duration_since(self.since);
+        let t = elapsed.as_secs_f32() / CHAT_EXIT.as_secs_f32();
+        // Si se interrumpe la subida, conserva su velocidad y cambia de
+        // dirección gradualmente. No recupera opacidad al empezar a salir.
+        let rising = ChatPose::entering(self.age + elapsed);
+        let from = ChatPose::entering(self.age);
+        // En el relevo ambas tarjetas avanzan hacia arriba, sin cruzarse.
+        let target = if self.replaced { -0.62 } else { 0.72 };
+        let fade = if self.replaced { t * 1.18 } else { t };
+        ChatPose {
+            drop: rising.drop + (target - rising.drop) * glide(t),
+            opacity: from.opacity * (1. - glide(fade)),
+        }
+    }
+}
 
 /// Dónde está el mensaje del chat mientras entra o sale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ChatPose {
-    /// Cuánto le falta por subir: de 1 (abajo del todo) a 0 (en su sitio).
+    /// Desplazamiento vertical relativo. Cero es reposo, negativo sube al dar paso al siguiente.
     drop: f32,
     opacity: f32,
 }
@@ -2020,22 +2157,17 @@ struct ChatPose {
 impl ChatPose {
     const RESTED: Self = Self { drop: 0.0, opacity: 1.0 };
 
-    /// Sube como un muelle sin rebote (arranca y frena poco a poco) y aparece del
-    /// todo en el primer tercio, para que se vea subir.
+    /// La tarjeta se vuelve legible antes de asentarse. La trayectoria
+    /// tiene un frenado largo, sin rebote ni cambios de escala del texto.
     fn entering(elapsed: std::time::Duration) -> Self {
-        const STIFFNESS: f32 = 8.0;
         let t = elapsed.as_secs_f32() / CHAT_ENTRANCE.as_secs_f32();
-        if t >= 1.0 {
+        if t >= 1. {
             return Self::RESTED;
         }
-        let spring = |t: f32| (1.0 + STIFFNESS * t) * (-STIFFNESS * t).exp();
-        Self { drop: (spring(t) - spring(1.0)) / (1.0 - spring(1.0)), opacity: super::core::ease(t * 3.0) }
-    }
-
-    /// Baja y se desvanece desde donde estuviera; `None` cuando ya se ha ido.
-    fn leaving(self, elapsed: std::time::Duration) -> Option<Self> {
-        let t = elapsed.as_secs_f32() / CHAT_EXIT.as_secs_f32();
-        (t < 1.0).then(|| Self { drop: self.drop + (1.0 - self.drop) * t * t, opacity: self.opacity * (1.0 - super::core::ease(t)) })
+        Self {
+            drop: (1. - t).powi(4) * (1. + 4. * t + 10. * t * t),
+            opacity: glide(t * 2.6),
+        }
     }
 }
 
@@ -2067,7 +2199,7 @@ fn chat_text(chat: &ChatHighlight) -> (String, Vec<Option<CFRetained<CGImage>>>)
 /// Ver `chat_text`.
 fn rich_text(
     message: &str,
-    emotes: &[(std::ops::Range<usize>, std::sync::Arc<[u8]>)],
+    emotes: &[(std::ops::Range<usize>, std::sync::Arc<Vec<u8>>)],
 ) -> (String, Vec<Option<CFRetained<CGImage>>>) {
     let (mut text, mut images, mut at) = (String::new(), Vec::new(), 0);
     let plain = |part: &str| part.replace([EMOTE, LEAD], "");
@@ -2316,8 +2448,9 @@ mod chat_tests {
             // Antes de que entre, el anterior se va desde donde estaba.
             let (_, replaced) = chat_layers(&mut comp, &scene);
             assert_eq!((replaced.y, replaced.opacity), (card.y, 1.0));
-            comp.clock += CHAT_EXIT;
-            assert_eq!(chat_layers(&mut comp, &scene).1.opacity, 0.0);
+            comp.set_clock(comp.clock + CHAT_EXIT);
+            let incoming = chat_layers(&mut comp, &scene).1;
+            assert!(incoming.opacity > 0.5 && incoming.opacity < 1.);
             comp.clock = comp.chat_since.unwrap() + CHAT_ENTRANCE;
             let (_, card) = chat_layers(&mut comp, &scene);
             assert!(card.opacity == 1.0 && !comp.animating() && !comp.needs_chat_settle());
@@ -2328,7 +2461,7 @@ mod chat_tests {
             comp.clock += CHAT_EXIT / 2;
             let (_, leaving) = chat_layers(&mut comp, &scene);
             assert!(leaving.opacity > 0.3 && leaving.opacity < 0.8 && leaving.y > card.y, "a medio salir: {}", leaving.opacity);
-            comp.clock += CHAT_EXIT;
+            comp.set_clock(comp.clock + CHAT_EXIT);
             assert!(!comp.animating() && comp.needs_chat_settle(), "falta componer el fotograma sin él");
             assert!(comp.compose(&scene, |_| None).is_empty() && !comp.needs_chat_settle());
             comp.retain_sources(&keep, Some(std::sync::Arc::new(ChatHighlight { text: "Otro".into(), ..Default::default() })));
@@ -2352,6 +2485,60 @@ mod chat_tests {
         let steps: Vec<_> = poses.windows(2).map(|p| p[0].drop - p[1].drop).collect();
         assert!(steps.iter().all(|step| (0.0..0.15).contains(step)), "{steps:?}");
         assert!(steps.windows(2).all(|s| (s[0] - s[1]).abs() < 0.07), "{steps:?}");
+    }
+
+    #[test]
+    fn interrupted_highlight_preserves_position_and_velocity() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let delta = Duration::from_millis(1);
+        for age in [40, 100, 160, 280, 520] {
+            let age = Duration::from_millis(age);
+            let before = ChatPose::entering(age - delta);
+            let start = ChatPose::entering(age);
+            for replaced in [true, false] {
+                let old = DepartingChat { chat: Default::default(), since: now, age, replaced };
+                assert_eq!(old.pose(now), start);
+                let next = old.pose(now + delta);
+                assert!(((start.drop - before.drop) - (next.drop - start.drop)).abs() < 0.0001);
+                let mut opacity = start.opacity;
+                for ms in 1..=280 {
+                    let pose = old.pose(now + Duration::from_millis(ms));
+                    assert!(pose.opacity <= opacity);
+                    opacity = pose.opacity;
+                }
+                assert_eq!(opacity, 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn rapid_highlights_settle_without_a_blank_frame_or_stale_images() {
+        use std::time::Duration;
+        objc2::rc::autoreleasepool(|_| {
+            let mut comp = Compositor::new(MetalResources::prepare().unwrap());
+            let mut scene = Scene::new("Chat");
+            let source = Source::new("Chat", SourceKind::Chat(Default::default()), (1920, 1080));
+            let id = source.id;
+            let keep = HashMap::from([(id, true)]);
+            scene.sources.push(source);
+            let start = comp.clock;
+            for i in 0..120 {
+                comp.set_clock(start + Duration::from_secs_f64(i as f64 / 60.));
+                if matches!(i, 0 | 40 | 45 | 53 | 57) {
+                    let chat = ChatHighlight { key: i, text: format!("Prueba {i}"), ..Default::default() };
+                    comp.retain_sources(&keep, Some(chat.into()));
+                }
+                let layers = comp.compose(&scene, |_| None);
+                if i > 0 {
+                    assert!(layers.iter().any(|l| l.opacity > 0.), "fotograma {i}");
+                }
+                assert!(comp.chat_leaving.len() <= 2);
+            }
+            assert_eq!(comp.chat.as_ref().unwrap().key, 57);
+            assert_eq!(comp.cache.borrow()[&id].len(), 1);
+            assert!(comp.chat_leaving.is_empty() && !comp.animating() && !comp.needs_chat_settle());
+        });
     }
 
     #[test]
@@ -2380,14 +2567,14 @@ mod chat_tests {
     fn chat_card_png() {
         let path = std::env::var("MIDULIVE_CHAT_PNG").expect("MIDULIVE_CHAT_PNG");
         // Con `MIDULIVE_CHAT_IMAGE=/ruta.png`, esa imagen hace de avatar y de emoji.
-        let image: Option<std::sync::Arc<[u8]>> =
+        let image: Option<std::sync::Arc<Vec<u8>>> =
             std::env::var("MIDULIVE_CHAT_IMAGE").ok().map(|path| std::fs::read(path).unwrap().into());
         let text = "¿Alguien ha probado :a: ya el nuevo modo de Midulive para enseñar mensajes del chat en el directo? 🚀 :a::a:";
         let chat = ChatHighlight {
             name: "midudev".into(),
             color: 0x9146FF,
             text: text.into(),
-            avatar: image.clone(),
+            avatar: image.as_ref().map(|i| i.as_slice().into()),
             emotes: image.iter().flat_map(|i| text.match_indices(":a:").map(|(at, _)| (at..at + 3, i.clone()))).collect(),
             ..Default::default()
         };
@@ -2589,6 +2776,71 @@ mod preview_tests {
     }
 
     #[test]
+    fn gpui_displays_program_and_preview_colors_and_single_pixel_lines() {
+        use gpui::{Bounds, ContentMask, DevicePixels, PaintSurface, PlatformHeadlessRenderer, Point, ScaledPixels, size};
+        use gpui_apple::metal_renderer::MetalHeadlessRenderer;
+
+        objc2::rc::autoreleasepool(|_| {
+            let mut comp = Compositor::new(MetalResources::prepare().unwrap());
+            comp.set_canvas(128, 32);
+            let mut scene = Scene::new("Patrón");
+            let colors = [0, 0xffffff, 0xff0000, 0x00ff00, 0x0000ff, 0x166534, 0x808080];
+            for x in 0..128 {
+                let rgb = colors.get(x / 16).copied().unwrap_or(if x % 2 == 0 { 0 } else { 0xffffff });
+                if x < 112 && x % 16 != 0 { continue; }
+                let mut src = Source::new("Banda", SourceKind::Color { rgb }, (128, 32));
+                src.set_rect((x as f32, 0., if x < 112 { 16. } else { 1. }, 32.));
+                scene.sources.push(src);
+            }
+            let layers = comp.compose(&scene, |_| None);
+            let (program, preview) = comp.render_frame(&layers, Target::Program, Some((128, 32))).unwrap();
+            assert_eq!(program, preview.unwrap());
+            let mut renderer = MetalHeadlessRenderer::new().unwrap();
+            for frame in [program, comp.render(&layers, Target::Preview(128, 32)).unwrap()] {
+                let bounds = Bounds { origin: Point::default(), size: size(ScaledPixels(128.), ScaledPixels(32.)) };
+                let mut scene = gpui::Scene::default();
+                scene.insert_primitive(PaintSurface { order: 0, bounds, content_mask: ContentMask { bounds }, image_buffer: frame.0 });
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, size(DevicePixels(128), DevicePixels(32))).unwrap();
+                for x in 0..128 {
+                    if x < 112 && x % 16 != 8 { continue; }
+                    let expected = colors.get(x / 16).copied().unwrap_or(if x % 2 == 0 { 0 } else { 0xffffff });
+                    let pixel = image.get_pixel(x as u32, 16);
+                    for (i, shift) in [16, 8, 0].into_iter().enumerate() {
+                        assert!(pixel[i].abs_diff((expected >> shift) as u8) <= 3, "x={x}: {pixel:?} frente a {expected:06x}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn live_reductions_are_shared_until_the_frame_changes() {
+        objc2::rc::autoreleasepool(|_| {
+            let metal = MetalResources::prepare().unwrap();
+            let (mut main, mut vertical) = (Compositor::new(metal.clone()), Compositor::new(metal));
+            vertical.share_images(&main);
+            let pool = BufferPool::new(512, 512, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+            let frame = |value, stamp| {
+                let mut buffer = pool.next_mut().unwrap();
+                buffer.lock().unwrap().plane_mut(0).unwrap().data.fill(value);
+                LayerContent::Frame(LayerFrame::Live(buffer.into_shared(), Some(stamp)))
+            };
+            let render = |comp: &mut Compositor, content| {
+                comp.set_canvas(64, 64);
+                let layer = comp.full_canvas_layer(content, 1.);
+                nv12_pixels(&comp.render(&[layer], Target::Program).unwrap())
+            };
+            let white = frame(255, 1);
+            let first = render(&mut main, white.clone());
+            assert_eq!(first, render(&mut vertical, white));
+            assert_eq!(main.reduced_pool.borrow().len(), 1);
+            assert!(std::rc::Rc::ptr_eq(&main.reduced_pool, &vertical.reduced_pool));
+            assert!(first != render(&mut main, frame(0, 2)));
+        });
+    }
+
+    #[test]
     fn static_reductions_follow_content_and_scale_and_release_on_idle() {
         objc2::rc::autoreleasepool(|_| {
             let mut comp = Compositor::new(MetalResources::prepare().unwrap());
@@ -2606,19 +2858,19 @@ mod preview_tests {
                 nv12_pixels(&comp.render(layers, Target::Program).unwrap())
             };
             let first = render(&mut comp, &layers);
-            assert_eq!(comp.reduced_pool.len(), 1);
-            assert_eq!(comp.reduced_pool[0].factor, 4);
-            assert!(comp.reduced_pool[0].bytes > 0);
+            assert_eq!(comp.reduced_pool.borrow().len(), 1);
+            assert_eq!(comp.reduced_pool.borrow()[0].factor, 4);
+            assert!(comp.reduced_pool.borrow()[0].bytes > 0);
             assert_eq!(render(&mut comp, &layers), first);
-            assert_eq!(comp.reduced_pool.len(), 1);
+            assert_eq!(comp.reduced_pool.borrow().len(), 1);
             layers[0].w = 32.;
             render(&mut comp, &layers);
-            assert!(comp.reduced_pool.iter().any(|r| r.factor == 8));
+            assert!(comp.reduced_pool.borrow().iter().any(|r| r.factor == 8));
             layers[0].w = 64.;
             layers[0].content = raster(0);
             assert_ne!(render(&mut comp, &layers), first);
             comp.release_unused_pools(false, false);
-            assert!(comp.reduced_pool.is_empty());
+            assert!(comp.reduced_pool.borrow().is_empty());
         });
     }
 
@@ -2650,7 +2902,7 @@ mod preview_tests {
                 let mut source = Source::new("Pantalla", SourceKind::Display { display_id: 1, show_cursor: false, uuid: None }, (w as u32, h as u32));
                 source.set_rect((0.0, 0.0, w as f32, sh as f32 / factor as f32));
                 scene.sources.push(source);
-                let layers = comp.compose(&scene, |_| Some(SourceFrame { frame: lines.clone(), person: None }));
+                let layers = comp.compose(&scene, |_| Some(SourceFrame { frame: lines.clone(), person: None, stamp: 1 }));
                 let out = comp.render(&layers, Target::Program).unwrap();
                 let luma = nv12_pixels(&out);
                 let row = &luma[(sh / factor / 2) * w..][..w];
@@ -2733,6 +2985,7 @@ mod preview_tests {
                 let (program, preview) = comp.render_frame(&layers, Target::Program, Some(size)).unwrap();
                 assert_eq!(nv12_pixels(&program), nv12_pixels(&reference));
                 let preview = preview.expect("preview en el mismo envío a Metal");
+                assert_eq!(preview == program, matches!(size, (192, 108) | (227, 151)));
                 let expected = comp.render_preview_from_output(&reference, size.0, size.1).unwrap();
                 assert_eq!((preview.width(), preview.height()), (expected.width(), expected.height()));
                 assert_eq!(nv12_pixels(&preview), nv12_pixels(&expected), "preview {size:?}");
@@ -2773,7 +3026,7 @@ mod image_cache_tests {
             scene.sources[0].w = 400.0;
             assert_eq!(frame_of(&mut comp, &scene), wide);
             comp.retain_sources(&keep, None);
-            comp.clock += CHAT_EXIT;
+            comp.set_clock(comp.clock + CHAT_EXIT);
             assert!(comp.compose(&scene, |_| None).is_empty());
             assert!(!comp.cache.borrow().contains_key(&id), "al acabar de salir suelta sus tarjetas");
         });
@@ -2840,6 +3093,32 @@ mod image_cache_tests {
     }
 
     #[test]
+    fn memory_pressure_only_expires_hidden_images() {
+        objc2::rc::autoreleasepool(|_| {
+            let mut comp = Compositor::new(MetalResources::prepare().unwrap());
+            let mut scene = Scene::new("Prueba");
+            for name in ["Visible", "Oculta"] {
+                let kind = SourceKind::Text { text: name.into(), size: 24., rgb: 0xffffff };
+                scene.sources.push(Source::new(name, kind, (640, 480)));
+            }
+            let (visible, hidden) = (scene.sources[0].id, scene.sources[1].id);
+            for (pressure, ttl) in [(1, 180), (2, 15), (4, 0)] {
+                frame_of(&mut comp, &scene);
+                comp.retain_sources(&HashMap::from([(visible, true)]), None);
+                let mut cache = comp.cache.borrow_mut();
+                let since = cache[&hidden][0].hidden_since.unwrap();
+                if ttl > 0 {
+                    trim_images(&mut cache, since + std::time::Duration::from_secs(ttl - 1), pressure);
+                    assert!(cache.contains_key(&hidden));
+                }
+                trim_images(&mut cache, since + std::time::Duration::from_secs(ttl), pressure);
+                assert!(!cache.contains_key(&hidden));
+                assert!(cache.contains_key(&visible));
+            }
+        });
+    }
+
+    #[test]
     fn images_of_another_scene_stay_rasterized_within_a_budget() {
         objc2::rc::autoreleasepool(|_| {
             let metal = MetalResources::prepare().expect("Metal");
@@ -2895,8 +3174,18 @@ mod image_cache_tests {
                 layers
             };
             assert!(comp.compose(&scene, |_| None).is_empty(), "no espera a la imagen");
-            assert!(comp.waiting_for_images(), "pide seguir componiendo hasta que llegue");
-            assert_eq!(wait(&mut comp, &scene).len(), 1);
+            assert!(comp.waiting_for_images());
+            scene.sources[0].opacity = 0.;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while comp.waiting_for_images() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                comp.poll_images();
+            }
+            assert!(comp.has_fresh_images());
+            assert!(comp.compose(&scene, |_| None).is_empty());
+            assert!(!comp.has_fresh_images());
+            scene.sources[0].opacity = 1.;
+            assert_eq!(comp.compose(&scene, |_| None).len(), 1);
             assert!(!comp.waiting_for_images());
             // Un archivo que no existe no deja la composición esperando.
             scene.sources[0].kind = SourceKind::Image { path: dir.path().join("no.png").to_string_lossy().into() };

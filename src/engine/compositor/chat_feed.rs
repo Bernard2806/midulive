@@ -15,11 +15,13 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Lo que tardan en entrar los mensajes nuevos.
-const SLIDE: Duration = Duration::from_millis(250);
+/// Al desplazar varias filas damos más tiempo para seguir leyendo el texto.
+fn slide_time(distance: f32) -> Duration {
+    Duration::from_millis(300 + (distance * 0.8).min(260.0).round() as u64)
+}
 
 /// Lo mínimo entre una tanda de mensajes y la siguiente.
-const STEP: Duration = Duration::from_millis(500);
+const STEP: Duration = Duration::from_millis(360);
 /// Lo que se añade si la tanda cambió la columna entera (menos, en proporción):
 /// con un chat muy rápido, da tiempo a leer y no se dibuja lo que nadie ve.
 const READ: Duration = Duration::from_millis(1000);
@@ -36,7 +38,11 @@ pub struct Feed {
     job: Option<Receiver<Column>>,
     column: Option<Column>,
     image: Option<std::rc::Rc<Raster>>,
+    // Si una ráfaga reemplaza toda la columna, la anterior se desvanece
+    // desde su posición real, aunque ya no esté en el historial del chat.
+    outgoing: Option<(std::rc::Rc<Raster>, f32)>,
     since: Instant,
+    elapsed: Duration,
     /// Falta componer la columna ya quieta.
     moving: bool,
 }
@@ -47,6 +53,7 @@ struct Column {
     style: ChatFeed,
     size: (u32, u32),
     buffer: Option<PixelBuffer>,
+    pool: Option<BufferPool>,
     /// Alto de los que se van y de los que entran, con su separación.
     leaving: f32,
     entering: f32,
@@ -61,6 +68,10 @@ struct Column {
 }
 
 impl Column {
+    fn replaces_all(&self, image: &PixelBuffer) -> bool {
+        self.entering > 0.0 && self.entering == image.height() as f32
+    }
+
     /// ¿Se ha borrado alguno de los mensajes que enseña? Los que sólo han quedado
     /// atrás (más antiguos que los de su plataforma) no cuentan.
     fn lost(&self, messages: &[ChatMessage]) -> bool {
@@ -72,6 +83,7 @@ impl Column {
     }
 }
 
+#[derive(Clone)]
 struct Row {
     message: ChatMessage,
     image: Option<Arc<Bitmap>>,
@@ -87,35 +99,47 @@ impl Feed {
             job: None,
             column: None,
             image: None,
+            outgoing: None,
             since: Instant::now(),
+            elapsed: Duration::ZERO,
             moving: false,
         }
     }
 
     /// Recoge la columna que se estuviera preparando y pide otra si hace falta.
     /// Devuelve si hay que volver a componer.
-    pub fn update(&mut self, messages: &Arc<Vec<ChatMessage>>, live: bool, changed: bool) -> bool {
+    pub fn update(&mut self, messages: &Arc<Vec<ChatMessage>>, live: bool, changed: bool, clock: Instant) -> bool {
         self.stale |= changed;
         let mut arrived = false;
         match self.job.as_ref().map(Receiver::try_recv) {
             Some(Ok(mut column)) => {
+                self.outgoing = self.column.as_ref().and_then(|old| {
+                    if column.replaces_all(column.buffer.as_ref()?) && !old.sample && !column.sample && !old.lost(messages) {
+                        Some((self.image.take()?, old.leaving))
+                    } else {
+                        None
+                    }
+                });
                 self.image = column.buffer.take().map(|buffer| std::rc::Rc::new(Raster { buffer, texture: Default::default() }));
                 self.column = Some(column);
                 self.job = None;
-                self.since = Instant::now();
+                self.since = clock;
                 self.moving = true;
                 arrived = true;
             }
             Some(Err(TryRecvError::Disconnected)) => self.job = None,
             Some(Err(TryRecvError::Empty)) | None => {}
         }
+        self.elapsed = clock.saturating_duration_since(self.since);
         let column = self.column.as_ref();
         self.urgent |= self.stale && (changed || arrived) && column.is_some_and(|c| c.lost(messages));
         // Al cambiar el idioma, los de ejemplo se rehacen aunque no llegue nada.
         self.urgent |= self.job.is_none() && column.is_some_and(|c| c.sample && c.english != is_english());
-        let pause = column.map_or(Duration::ZERO, |c| STEP + READ.mul_f32((c.entering / c.size.1.max(1) as f32).min(1.0)));
-        let due = self.urgent || (self.stale && self.since.elapsed() >= pause);
-        if due && self.job.is_none() && !self.moving && self.size.0 > 0 && self.size.1 > 0 {
+        let pause = column.filter(|c| c.entering > 0.).map_or(Duration::ZERO, |c| {
+            STEP + READ.mul_f32((c.entering / c.size.1.max(1) as f32).min(1.0))
+        });
+        let due = self.urgent || (self.stale && self.elapsed >= pause);
+        if due && self.job.is_none() && (!self.moving || self.urgent) && self.size.0 > 0 && self.size.1 > 0 {
             (self.stale, self.urgent) = (false, false);
             self.prepare(messages.clone(), live);
         }
@@ -130,22 +154,16 @@ impl Feed {
             && column.size.0 == size.0
         {
             shown = Some((column.keys.clone(), column.sample));
-            rows = std::mem::take(&mut column.rows);
+            // Comparte los bitmaps. Conserva las claves para poder detectar
+            // borrados de moderación mientras se prepara la nueva columna.
+            rows = column.rows.clone();
         }
+        let pool = self.column.as_mut().and_then(|column| column.pool.take());
         let (tx, rx) = sync_channel(1);
         self.job = Some(rx);
         DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(DispatchQoS::Utility)).exec_async(move || {
-            let _ = tx.send(objc2::rc::autoreleasepool(|_| build(style, size, &messages, live, shown, rows)));
+            let _ = tx.send(objc2::rc::autoreleasepool(|_| build(style, size, &messages, live, shown, rows, pool)));
         });
-    }
-
-    /// Cuánto han entrado los mensajes nuevos: de 0 a 1, frenando al final.
-    fn entrance(&self) -> f32 {
-        if self.column.as_ref().is_none_or(|c| c.entering <= 0.0) {
-            return 1.0;
-        }
-        let t = (self.since.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
-        1.0 - (1.0 - t).powi(3)
     }
 
     /// Añade sus capas. En directo (`live`) nunca pinta los mensajes de ejemplo.
@@ -176,38 +194,78 @@ impl Feed {
             self.style = style.clone();
             self.urgent = true;
         }
-        let entered = self.entrance();
-        self.moving &= entered < 1.0;
-        let (Some(column), Some(image)) = (&self.column, &self.image) else { return };
-        if live && column.sample {
+        let (Some(column), Some(image)) = (&self.column, &self.image) else {
+            self.moving = false;
+            return;
+        };
+        if (live && column.sample) || w <= 0.0 || h <= 0.0 {
+            self.moving = false;
+            self.outgoing = None;
             return;
         }
-        let (iw, ih) = (image.buffer.width() as f32, image.buffer.height() as f32);
         let bottom = y + h;
-        let top = bottom - ih + column.entering * (1.0 - entered);
-        let stay = ih - column.entering;
-        // Cada tramo de la imagen con su opacidad.
-        let parts = if entered < 1.0 {
-            [(0.0, column.leaving, 1.0 - entered), (column.leaving, stay, 1.0), (stay, ih, entered)]
+        let ih = image.buffer.height() as f32;
+        let replace = column.replaces_all(&image.buffer);
+        let distance = if replace { (style.size * 0.75).min(32.) } else { column.entering };
+        let duration = if self.outgoing.is_some() { slide_time(ih * 0.45) } else { slide_time(distance) };
+        let t = if distance > 0. {
+            (self.elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.)
         } else {
-            [(column.leaving, ih, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+            1.
         };
-        for (from, to, opacity) in parts {
-            // Nada sale de su caja.
+        self.moving = t < 1.;
+        // Una sola traslación subpíxel para todas las filas. El recorte
+        // también desplaza las UV para no estirar el texto al entrar.
+        let mut part = |raster: &std::rc::Rc<Raster>, top: f32, from: f32, to: f32, opacity: f32, edge: Option<(f32, f32)>| {
+            let (iw, ih) = (raster.buffer.width() as f32, raster.buffer.height() as f32);
+            let above = (y - top - from).max(0.);
+            let below = (top + to - bottom).max(0.);
             let (from, to) = (from.max(y - top), to.min(bottom - top));
-            if to <= from {
-                continue;
+            if to <= from || opacity <= 0.0 {
+                return;
             }
+            // Sólo mientras se está recortando texto en movimiento. El
+            // fundido desaparece junto con el recorte, sin apagar la base.
+            let feather = |clipped: f32| (clipped * 1.5).min(style.size * 1.15) / (to - from);
+            let fade = if let Some((clear, opaque)) = edge {
+                let local = |v: f32| (v - top - from) / (to - from);
+                Some((local(clear), local(opaque)))
+            } else if self.moving && below > 0. {
+                Some((1., 1. - feather(below)))
+            } else if self.moving && above > 0. && opacity < 1. {
+                Some((0., feather(above)))
+            } else {
+                None
+            };
             layers.push(Layer {
-                content: LayerContent::Frame(LayerFrame::Raster(image.clone())),
+                content: LayerContent::Frame(LayerFrame::Raster(raster.clone())),
                 x,
                 y: top + from,
-                w: iw,
+                w: iw.min(w),
                 h: to - from,
                 opacity: source.opacity * opacity,
-                region: [0.0, from / ih, 1.0, to / ih],
-                fx: LayerFx::default(),
+                region: [0.0, from / ih, w.min(iw) / iw, to / ih],
+                fx: LayerFx { fade, ..Default::default() },
             });
+        };
+        if !self.moving {
+            self.outgoing = None;
+            part(image, bottom - ih, column.leaving, ih, 1., None);
+        } else if let Some((old, from)) = &self.outgoing {
+            // Una ráfaga sustituye toda la columna. Un borde suave avanza
+            // de abajo arriba sin superponer letras ni apagar todo el chat.
+            let height = old.buffer.height() as f32;
+            let span = (height - from).max(ih).min(h);
+            let feather = (style.size * 3.).min(span * 0.4);
+            let edge = bottom + feather - (span + 2. * feather) * super::super::core::ease(t);
+            part(old, bottom - height - distance * glide(t), *from, height, 1., Some((edge, edge - feather)));
+            part(image, bottom - ih, 0., ih, 1., Some((edge, edge + feather)));
+        } else {
+            let top = bottom - ih + distance * (1. - glide(t));
+            let stay = ih - column.entering;
+            part(image, top, 0., column.leaving, 1. - glide(t / 0.70), None);
+            part(image, top, column.leaving, stay, 1., None);
+            part(image, top, stay, ih, glide(t / 0.87), None);
         }
     }
 }
@@ -221,6 +279,7 @@ fn build(
     live: bool,
     shown: Option<(Vec<u64>, bool)>,
     mut cache: Vec<Row>,
+    mut pool: Option<BufferPool>,
 ) -> Column {
     let wanted = |message: &&ChatMessage| style.platforms.includes(message.platform);
     let sample = !live && !messages.iter().any(|m| wanted(&m));
@@ -265,28 +324,36 @@ fn build(
                 entering += if newest.is_some_and(|newest| key > newest) { h + gap } else { 0 };
                 keys.push(key);
                 column.push((image, h));
-            } else if was_shown && entering > 0 {
+            } else if was_shown && entering > 0 && entering < height {
                 leaving += h + gap;
                 column.push((image, h));
             }
         }
         rows.push(row);
-        if full && entering == 0 {
+        if full && (entering == 0 || entering == height) {
             break;
         }
     }
-    let buffer = stack(&column, width, height + leaving, gap);
-    Column { style, size, buffer, leaving: leaving as f32, entering: entering as f32, keys, sample, english, rows }
+    let buffer = stack(&column, width, height + leaving, gap, &mut pool);
+    Column { style, size, buffer, pool, leaving: leaving as f32, entering: entering as f32, keys, sample, english, rows }
 }
 
 /// Una imagen con las de `rows`, la primera abajo del todo.
-fn stack(rows: &[(Arc<Bitmap>, usize)], width: usize, height: usize, gap: usize) -> Option<PixelBuffer> {
-    let pool = BufferPool::new(width as u32, height as u32, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709)?;
-    let mut buffer = pool.next_mut()?;
+fn stack(
+    rows: &[(Arc<Bitmap>, usize)], width: usize, height: usize, gap: usize, pool: &mut Option<BufferPool>,
+) -> Option<PixelBuffer> {
+    if rows.is_empty() {
+        *pool = None;
+        return None;
+    }
+    if pool.as_ref().is_none_or(|p| (p.width, p.height) != (width as u32, height as u32)) {
+        *pool = BufferPool::new(width as u32, height as u32, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709);
+    }
+    let mut buffer = pool.as_ref()?.next_mut()?;
     {
         let mut lock = buffer.lock()?;
         let plane = lock.plane_mut(0)?;
-        plane.data.fill(0);
+        // Las filas se sobrescriben enteras. Sólo hay que limpiar márgenes y separaciones.
         let mut bottom = height;
         for (image, h) in rows {
             let top = bottom.checked_sub(*h)?;
@@ -294,9 +361,12 @@ fn stack(rows: &[(Arc<Bitmap>, usize)], width: usize, height: usize, gap: usize)
             for y in 0..*h {
                 let row = &image.row(y)?[..len];
                 let start = (top + y) * plane.stride;
-                plane.data.get_mut(start..start + row.len())?.copy_from_slice(row);
+                let dest = plane.data.get_mut(start..start + width * 4)?;
+                dest[..len].copy_from_slice(row);
+                dest[len..].fill(0);
             }
             bottom = top.saturating_sub(gap);
+            plane.data.get_mut(bottom * plane.stride..top * plane.stride)?.fill(0);
         }
     }
     Some(buffer.into_shared())
@@ -407,7 +477,7 @@ fn sample_messages() -> Vec<ChatMessage> {
     .zip(1..)
     .map(|((platform, name, color, text), key)| ChatMessage {
         platform,
-        content: ChatHighlight { key, name: name.into(), color, text: text.into(), ..Default::default() },
+        content: ChatHighlight { key, name: name.into(), color, text: text.into(), ..Default::default() }.into(),
     })
     .collect()
 }
@@ -419,7 +489,7 @@ mod tests {
 
     fn message(key: u64, platform: Platform, text: &str) -> ChatMessage {
         let content = ChatHighlight { key, name: "ana".into(), color: 0xFF8FB1, text: text.into(), ..Default::default() };
-        ChatMessage { platform, content }
+        ChatMessage { platform, content: content.into() }
     }
 
     fn twitch(keys: std::ops::Range<u64>) -> Vec<ChatMessage> {
@@ -428,8 +498,8 @@ mod tests {
 
     /// Una columna a partir de la anterior, en el mismo hilo.
     fn next(previous: Option<Column>, style: &ChatFeed, messages: &[ChatMessage], live: bool) -> Column {
-        let (shown, rows) = previous.map_or((None, Vec::new()), |c| (Some((c.keys, c.sample)), c.rows));
-        objc2::rc::autoreleasepool(|_| build(style.clone(), (400, 300), messages, live, shown, rows))
+        let (shown, rows, pool) = previous.map_or((None, Vec::new(), None), |c| (Some((c.keys, c.sample)), c.rows, c.pool));
+        objc2::rc::autoreleasepool(|_| build(style.clone(), (400, 300), messages, live, shown, rows, pool))
     }
 
     #[test]
@@ -468,6 +538,30 @@ mod tests {
     }
 
     #[test]
+    fn recycled_columns_clear_gaps_and_margins() {
+        let style = ChatFeed::default();
+        let pixels = |column: &Column| {
+            let frame = column.buffer.as_ref().unwrap();
+            let lock = frame.lock_read().unwrap();
+            let plane = lock.plane(0).unwrap();
+            let mut bytes = Vec::new();
+            for y in 0..plane.height {
+                bytes.extend_from_slice(plane.row(y, frame.width() * 4));
+            }
+            bytes
+        };
+        let narrow = twitch(1..5);
+        let reference = pixels(&next(None, &style, &narrow, true));
+        let wide = (1..5).map(|key| message(key, Platform::Twitch, "Mucho más ancho")).collect::<Vec<_>>();
+        let mut column = next(None, &style, &wide, true);
+        for _ in 0..4 {
+            column = next(Some(column), &style, &narrow, true);
+            assert!(pixels(&column) == reference);
+            column = next(Some(column), &style, &wide, true);
+        }
+    }
+
+    #[test]
     fn deleted_messages_leave_at_once() {
         let style = ChatFeed::default();
         let messages = twitch(10..40);
@@ -503,7 +597,7 @@ mod tests {
     /// Espera a que llegue la columna que se prepara en segundo plano.
     fn settle(feed: &mut Feed, messages: &Arc<Vec<ChatMessage>>, live: bool) {
         let start = Instant::now();
-        while !feed.update(messages, live, false) {
+        while !feed.update(messages, live, false, Instant::now()) {
             assert!(start.elapsed() < Duration::from_secs(20), "no llega la columna");
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -519,10 +613,12 @@ mod tests {
         feed.draw(&source, &style, true, &mut layers);
         settle(&mut feed, &messages, true);
         feed.draw(&source, &style, true, &mut layers);
-        assert!(!feed.update(&messages, true, false) && feed.job.is_none(), "en reposo no prepara ni compone nada");
+        assert!(!feed.update(&messages, true, false, Instant::now()) && feed.job.is_none(), "en reposo no prepara ni compone nada");
         // Un mensaje nuevo se anima y vuelve al reposo.
-        feed.update(&more, true, true);
+        feed.update(&more, true, true, Instant::now());
         settle(&mut feed, &more, true);
+        let start = feed.since;
+        feed.update(&more, true, false, start + Duration::from_millis(160));
         layers.clear();
         feed.draw(&source, &style, true, &mut layers);
         assert!(layers.len() == 2 && feed.moving, "los que se quedan y el que entra");
@@ -530,9 +626,68 @@ mod tests {
         for layer in &layers {
             assert!(layer.x >= x && layer.y >= y && layer.x + layer.w <= x + w && layer.y + layer.h <= y + h + 0.01);
         }
-        feed.since -= SLIDE;
+        feed.update(&more, true, false, start + Duration::from_secs(1));
         feed.draw(&source, &style, true, &mut layers);
-        assert!(!feed.update(&more, true, false));
+        assert!(!feed.update(&more, true, false, Instant::now()));
+    }
+
+    #[test]
+    fn motion_obeys_video_time_and_releases_the_previous_column() {
+        let style = ChatFeed::default();
+        let mut source = Source::new("Chat", SourceKind::ChatFeed(style.clone()), (1280, 720));
+        source.set_rect((0., 0., 400., 300.));
+        let mut feed = Feed::new(&style);
+        let mut layers = Vec::new();
+        let mut messages = Arc::new(twitch(1..20));
+        feed.draw(&source, &style, true, &mut layers);
+        settle(&mut feed, &messages, true);
+        feed.draw(&source, &style, true, &mut layers);
+        let before = layers.last().unwrap().y + layers.last().unwrap().h;
+        messages = Arc::new(twitch(1..21));
+        feed.update(&messages, true, true, Instant::now());
+        settle(&mut feed, &messages, true);
+        let start = feed.since;
+        let mut last = before;
+        for ms in [0, 0, 40, 90, 150, 150, 220, 300] {
+            let tick = start + Duration::from_millis(ms);
+            let frame = |feed: &mut Feed| {
+                feed.update(&messages, true, false, tick);
+                let mut layers = Vec::new();
+                feed.draw(&source, &style, true, &mut layers);
+                assert!(layers.iter().all(|l| l.y >= 0. && l.y + l.h <= 300.01));
+                if ms == 150 {
+                    assert!(layers.last().unwrap().fx.fade.is_some());
+                }
+                // Coordenada de la base de las filas que se quedan.
+                let staying = layers.iter().max_by(|a, b| a.h.total_cmp(&b.h)).unwrap();
+                assert_eq!(staying.opacity, 1.);
+                staying.y + staying.h
+            };
+            let y = frame(&mut feed);
+            assert_eq!(y, frame(&mut feed), "mismo tick, misma posición");
+            assert!(y <= last + 0.001, "a los {ms} ms: {last} → {y}");
+            last = y;
+        }
+        feed.update(&messages, true, false, start + Duration::from_secs(1));
+        feed.draw(&source, &style, true, &mut layers);
+        let old = std::rc::Rc::downgrade(feed.image.as_ref().unwrap());
+        layers.clear();
+        // La ráfaga ya ha expulsado del historial toda la columna anterior.
+        messages = Arc::new(twitch(100..160));
+        feed.update(&messages, true, true, start + Duration::from_secs(1));
+        settle(&mut feed, &messages, true);
+        let start = feed.since;
+        feed.update(&messages, true, false, start + Duration::from_millis(200));
+        feed.draw(&source, &style, true, &mut layers);
+        assert_eq!(layers.len(), 2);
+        let edge = |layer: &Layer| layer.y + layer.h * layer.fx.fade.unwrap().0;
+        assert!((edge(&layers[0]) - edge(&layers[1])).abs() < 0.001);
+        layers.clear();
+        feed.update(&messages, true, false, start + Duration::from_secs(1));
+        feed.draw(&source, &style, true, &mut layers);
+        assert!(old.upgrade().is_none());
+        assert_eq!(layers.len(), 1);
+        assert!(!feed.moving && layers[0].fx.fade.is_none());
     }
 
     /// `MIDULIVE_CHAT_PNG=/carpeta cargo test -- --ignored chat_feed_png`: guarda cada estilo para verlo
@@ -543,7 +698,7 @@ mod tests {
         let dir = std::env::var("MIDULIVE_CHAT_PNG").expect("MIDULIVE_CHAT_PNG");
         for (name, preset) in ChatFeed::PRESETS {
             let style = ChatFeed::default().with_preset(preset);
-            let column = objc2::rc::autoreleasepool(|_| build(style.clone(), (538, 648), &[], false, None, Vec::new()));
+            let column = objc2::rc::autoreleasepool(|_| build(style.clone(), (538, 648), &[], false, None, Vec::new(), None));
             platform::ci::write_png(column.buffer.as_ref().unwrap(), &format!("{dir}/{name}.png")).unwrap();
         }
         let style = ChatFeed::default();
