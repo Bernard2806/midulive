@@ -4,12 +4,15 @@ Requires macOS 14 or later and stable Rust.
 
 ```sh
 cargo run --release          # run
+cargo fast                   # incremental development build, then run ./target/debug/midulive
 cargo test                   # tests, including UI tests in a headless window (run them in debug)
 ./scripts/bundle.sh          # build dist/Midulive.app, sign it and install it in /Applications
 ./scripts/make-icon.py       # regenerate the pixel-art icon (resources/AppIcon.icns)
 ./scripts/licenses.sh        # regenerate THIRD_PARTY_LICENSES.md after changing dependencies
 ./scripts/release.sh 0.2.0   # publish a release (see below)
 ```
+
+`cargo fast` disables local ThinLTO only for the Midulive binary. It keeps the dev optimization level and leaves dependencies and release builds unchanged. Use the same command between edits to reuse the incremental cache.
 
 `bundle.sh` signs with the **Developer ID Application** certificate in your keychain, or else the first code-signing identity (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
 

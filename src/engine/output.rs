@@ -193,8 +193,12 @@ impl OutputWorkers {
 
     /// Se llama después de detener todas las salidas, sin cerrojos de la sesión.
     pub fn wait(&self) {
+        self.wait_network(NETWORK_CLOSE_WAIT);
+    }
+
+    fn wait_network(&self, timeout: Duration) {
         let workers: Vec<_> = self.0.lock().drain(..).collect();
-        let deadline = Instant::now() + NETWORK_CLOSE_WAIT;
+        let deadline = Instant::now() + timeout;
         for (worker, must_finish) in workers {
             if !must_finish {
                 while !worker.is_finished() && Instant::now() < deadline {
@@ -808,10 +812,10 @@ mod tests {
         // Acepta la conexión pero nunca responde al handshake (10 s de plazo).
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let _server = std::thread::spawn(move || {
-            let held: Vec<_> = listener.incoming().take(1).collect();
-            std::thread::sleep(Duration::from_secs(15));
-            drop(held);
+        let (ready, connected) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            ready.send(socket).unwrap();
         });
         let mut dest = Destination::new(Platform::Custom);
         dest.server = format!("rtmp://127.0.0.1:{port}/live");
@@ -821,11 +825,14 @@ mod tests {
             workers.clone(), &[dest], BroadcastOptions { hevc: false, auto_reconnect: false, max_reconnect_attempts: Some(0), video_tracks: 1 },
             Headers::default(), Arc::new(|_, _| {}),
         );
-        std::thread::sleep(Duration::from_millis(200));
+        let socket = connected.recv_timeout(Duration::from_secs(3)).unwrap();
+        server.join().unwrap();
         broadcaster.stop();
         let started = Instant::now();
-        workers.wait();
-        assert!(started.elapsed() < NETWORK_CLOSE_WAIT + Duration::from_secs(1), "{:?}", started.elapsed());
+        let timeout = Duration::from_millis(60);
+        workers.wait_network(timeout);
+        assert!(started.elapsed() >= timeout && started.elapsed() < timeout + Duration::from_secs(1));
+        drop(socket);
     }
 
     #[test]

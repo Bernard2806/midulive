@@ -775,6 +775,9 @@ pub(super) mod tests {
                 let (track, header, key, _) = parse_video(&msg.payload);
                 if key && !header && Some(msg.timestamp) > keys[0] {
                     gops[track as usize].push(msg.timestamp);
+                    if gops.iter().all(|track| track.len() >= 2) {
+                        break;
+                    }
                 }
             }
         }

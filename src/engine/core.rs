@@ -2294,7 +2294,11 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
         }
         let stats = engine.stats();
         assert!(stats.encoders.iter().any(|e| e.detail.as_deref() == Some("Grabación") && e.kind == expected_kind));
-        std::thread::sleep(Duration::from_millis(200));
+        let until = Instant::now() + Duration::from_secs(5);
+        while engine.stats().frames_encoded < 2 {
+            assert!(Instant::now() < until, "la grabación no produjo dos fotogramas a tiempo");
+            std::thread::sleep(Duration::from_millis(3));
+        }
         engine.stop_record();
         engine.wait_for_outputs();
         assert!(engine.inner.session.lock().is_none(), "al parar la grabación se suelta la sesión");
