@@ -78,11 +78,29 @@ macro_rules! trf {
 /// Primer idioma preferido del sistema entre español e inglés. Si no hay
 /// ninguno de los dos, inglés.
 fn system_prefers_english() -> bool {
-    objc2::rc::autoreleasepool(|_| {
-        let languages = objc2_foundation::NSLocale::preferredLanguages();
-        let codes: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
+    #[cfg(target_os = "macos")]
+    {
+        objc2::rc::autoreleasepool(|_| {
+            let languages = objc2_foundation::NSLocale::preferredLanguages();
+            let codes: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
+            prefers_english(codes.iter().map(String::as_str))
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut codes = Vec::new();
+        for key in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(key) {
+                for part in val.split(':') {
+                    let clean = part.split('.').next().unwrap_or_default().trim();
+                    if !clean.is_empty() && clean != "C" && clean != "POSIX" {
+                        codes.push(clean.to_string());
+                    }
+                }
+            }
+        }
         prefers_english(codes.iter().map(String::as_str))
-    })
+    }
 }
 
 fn prefers_english<'a>(codes: impl IntoIterator<Item = &'a str>) -> bool {

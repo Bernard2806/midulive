@@ -377,6 +377,7 @@ pub fn run(args: &[String]) -> i32 {
     engine.stop_record();
     engine.wait_for_outputs();
     let s = engine.stats();
+    engine.shutdown();
     if let Some(err) = s.record_error {
         eprintln!("FALLO grabación: {err}");
         return 1;
@@ -391,7 +392,7 @@ fn save_png(frame: Option<crate::engine::sys::PixelBuffer>, path: &str) {
         eprintln!("sin frame para {path}");
         return;
     };
-    objc2::rc::autoreleasepool(|_| {
+    crate::engine::sys::autoreleasepool(|| {
         match platform::ci::write_png(&frame, path) {
             Ok(()) => println!("PNG {path}"),
             Err(e) => eprintln!("no se pudo guardar {path}: {e}"),

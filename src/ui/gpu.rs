@@ -39,7 +39,7 @@ pub fn status_item(main: &Entity<MainView>, cx: &App) -> Stateful<Div> {
     let found = findings(s, m.config.output.encoder);
     let level = gpu::level(&found);
     let text = match (&s.gpu.renderer, s.gpu.utilization) {
-        (Renderer::Failed, _) => tr("GPU: sin Metal", "GPU: no Metal").to_string(),
+        (Renderer::Failed, _) => tr("GPU: sin aceleración", "GPU: unavailable").to_string(),
         (_, Some(u)) => trf!("GPU {u:.0} %", "GPU {u:.0}%"),
         (_, None) => "GPU".to_string(),
     };
@@ -150,8 +150,9 @@ fn stages(s: &Stats, configured: EncoderKind, cx: &App) -> Div {
     };
     let (composition, composition_level) = match &s.gpu.renderer {
         Renderer::Metal { name, .. } => (format!("Metal · {name}"), Level::Ok),
+        Renderer::Vulkan { name } => (format!("Vulkan · {name}"), Level::Ok),
         Renderer::Pending => (tr("Sin componer todavía", "Not compositing yet").into(), Level::Ok),
-        Renderer::Failed => (tr("Sin GPU: no se pudo crear el dispositivo Metal", "No GPU: could not create the Metal device").into(), Level::Bad),
+        Renderer::Failed => (tr("Sin GPU: no se pudo inicializar el compositor", "No GPU: could not initialize compositor").into(), Level::Bad),
     };
     let encoder_rows: Vec<Div> = if s.encoders.is_empty() {
         let level = if configured == EncoderKind::H264Software { Level::Warn } else { Level::Ok };

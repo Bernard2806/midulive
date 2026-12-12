@@ -267,10 +267,21 @@ impl EncoderKind {
         [EncoderKind::H264Hardware, EncoderKind::H264Software, EncoderKind::HevcHardware];
 
     pub fn label(self) -> &'static str {
-        match self {
-            EncoderKind::H264Hardware => "Apple VT H.264 (hardware)",
-            EncoderKind::H264Software => "Apple VT H.264 (software)",
-            EncoderKind::HevcHardware => "Apple VT HEVC (hardware, Enhanced RTMP)",
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                EncoderKind::H264Hardware => "Apple VT H.264 (hardware)",
+                EncoderKind::H264Software => "Apple VT H.264 (software)",
+                EncoderKind::HevcHardware => "Apple VT HEVC (hardware, Enhanced RTMP)",
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match self {
+                EncoderKind::H264Hardware => "H.264 (hardware: NVENC / VAAPI)",
+                EncoderKind::H264Software => "H.264 (software: x264)",
+                EncoderKind::HevcHardware => "HEVC (hardware, Enhanced RTMP)",
+            }
         }
     }
 

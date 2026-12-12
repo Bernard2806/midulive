@@ -330,7 +330,7 @@ impl MainView {
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
+                crate::engine::sys::autoreleasepool(|| {
                     // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
                     engine.check_audio_devices();
                     *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
@@ -2176,6 +2176,8 @@ struct PreviewView {
     main: Entity<MainView>,
     engine: Engine,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(not(target_os = "macos"))]
+    image_cache: Rc<std::cell::RefCell<[Option<(crate::engine::sys::PixelBuffer, std::sync::Arc<RenderImage>)>; 2]>>,
     #[cfg(test)]
     renders: usize,
     _subs: [Subscription; 2],
@@ -2253,6 +2255,66 @@ fn paint_canvas_label(
     let _ = line.paint(point(x, top), line_height, TextAlign::Left, None, window, cx);
 }
 
+#[cfg(not(target_os = "macos"))]
+fn paint_linux_frame(
+    canvas: Canvas,
+    rect: Bounds<Pixels>,
+    frame: &crate::engine::sys::PixelBuffer,
+    cache: &std::cell::RefCell<[Option<(crate::engine::sys::PixelBuffer, std::sync::Arc<RenderImage>)>; 2]>,
+    window: &mut Window,
+) {
+    let idx = usize::from(canvas == Canvas::Vertical);
+    let image = {
+        let mut slots = cache.borrow_mut();
+        if let Some((prev_buf, prev_img)) = &slots[idx]
+            && prev_buf == frame
+        {
+            Some(prev_img.clone())
+        } else {
+            let built = pixel_buffer_to_render_image(frame);
+            if let Some((_old_buf, old_img)) = slots[idx].take() {
+                let _ = window.drop_image(old_img);
+            }
+            if let Some(img) = &built {
+                slots[idx] = Some((frame.clone(), img.clone()));
+            }
+            built
+        }
+    };
+    if let Some(img) = image {
+        let _ = window.paint_image(rect, rect, Corners::default(), img, 0, false);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pixel_buffer_to_render_image(frame: &crate::engine::sys::PixelBuffer) -> Option<std::sync::Arc<RenderImage>> {
+    use crate::engine::sys::PIXEL_FORMAT_BGRA;
+    let w = frame.width();
+    let h = frame.height();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let bgra = if frame.pixel_format() == PIXEL_FORMAT_BGRA {
+        let lock = frame.lock_read()?;
+        let plane = lock.plane(0)?;
+        let row_bytes = w * 4;
+        let mut out = vec![0u8; row_bytes * h];
+        for y in 0..h {
+            let src = plane.row(y, row_bytes);
+            out[y * row_bytes..y * row_bytes + src.len()].copy_from_slice(src);
+        }
+        out
+    } else {
+        let mut rgba = ::platform::ci::to_rgba(frame)?;
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        rgba
+    };
+    let buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(w as u32, h as u32, bgra)?;
+    Some(std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
+}
+
 /// Rectángulo del vídeo dentro del contenedor (ajuste "contain").
 fn video_rect(container: Bounds<Pixels>, canvas: (u32, u32)) -> Bounds<Pixels> {
     let (cw, ch): (f32, f32) = (container.size.width.into(), container.size.height.into());
@@ -2303,6 +2365,8 @@ impl PreviewView {
             main,
             engine,
             bounds: Rc::new(Cell::new(None)),
+            #[cfg(not(target_os = "macos"))]
+            image_cache: Rc::new(std::cell::RefCell::new([None, None])),
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -2500,6 +2564,8 @@ impl Render for PreviewView {
                     .size_full()
                     .child({
                         let canvases = canvases.clone();
+                        #[cfg(not(target_os = "macos"))]
+                        let image_cache = self.image_cache.clone();
                         canvas(
                             move |bounds, window, _| {
                                 bounds_cell.set(Some(bounds));
@@ -2515,7 +2581,10 @@ impl Render for PreviewView {
                             move |_, rects, window, cx| {
                                 for (canvas, rect) in &rects {
                                     if let Some((_, frame)) = frames.iter().find(|(c, _)| c == canvas) {
+                                        #[cfg(target_os = "macos")]
                                         window.paint_surface(*rect, frame.0.clone());
+                                        #[cfg(not(target_os = "macos"))]
+                                        paint_linux_frame(*canvas, *rect, frame, &image_cache, window);
                                     }
                                 }
                                 if rects.len() > 1 {
