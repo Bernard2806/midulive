@@ -7,16 +7,16 @@ cd "$ROOT"
 VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
 ARCH="$(uname -m)"
 DIST_DIR="$ROOT/dist"
-APPDIR="$DIST_DIR/Midulive.AppDir"
+APPDIR="$DIST_DIR/CachyCast.AppDir"
 TOOLS_DIR="$DIST_DIR/.tools"
-OUT_APPIMAGE="$DIST_DIR/Midulive-${VERSION}-${ARCH}.AppImage"
+OUT_APPIMAGE="$DIST_DIR/CachyCast-${VERSION}-${ARCH}.AppImage"
 
-echo "==> Building Midulive v${VERSION} (${ARCH}) in release mode..."
+echo "==> Building CachyCast v${VERSION} (${ARCH}) in release mode..."
 # Bounded jobs + no fat LTO keeps peak RAM low (~1.5-2 GiB) on 16 GiB machines
 # while keeping full opt-level=3 + stripped release binary performance.
 CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-false}" \
 CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-8}" \
-cargo build --release --jobs "${CARGO_BUILD_JOBS:-2}" --bin midulive
+cargo build --release --jobs "${CARGO_BUILD_JOBS:-2}" --bin cachycast
 
 echo "==> Assembling AppDir at $APPDIR..."
 rm -rf "$APPDIR"
@@ -24,42 +24,43 @@ mkdir -p \
     "$APPDIR/usr/bin" \
     "$APPDIR/usr/share/applications" \
     "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
-    "$APPDIR/usr/share/doc/midulive"
+    "$APPDIR/usr/share/doc/cachycast"
 
-install -m 0755 "$ROOT/target/release/midulive" "$APPDIR/usr/bin/midulive"
+install -m 0755 "$ROOT/target/release/cachycast" "$APPDIR/usr/bin/cachycast"
 
-# Icons
+# Original CachyCast icons
 ICON_SRC="$ROOT/docs/icon.png"
 if [[ ! -f "$ICON_SRC" ]]; then
     ICON_SRC="$ROOT/web/img/icon.png"
 fi
-install -m 0644 "$ICON_SRC" "$APPDIR/midulive.png"
+install -m 0644 "$ICON_SRC" "$APPDIR/cachycast.png"
 install -m 0644 "$ICON_SRC" "$APPDIR/.DirIcon"
-install -m 0644 "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/256x256/apps/midulive.png"
+install -m 0644 "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/256x256/apps/cachycast.png"
 
-# Licenses & legal notices
-install -m 0644 "$ROOT/LICENSE" "$APPDIR/usr/share/doc/midulive/LICENSE"
-install -m 0644 "$ROOT/NOTICE.md" "$APPDIR/usr/share/doc/midulive/NOTICE.md"
-install -m 0644 "$ROOT/THIRD_PARTY_LICENSES.md" "$APPDIR/usr/share/doc/midulive/THIRD_PARTY_LICENSES.md"
+# Licenses & legal notices (GPL-3.0 + Section 7 attribution)
+install -m 0644 "$ROOT/LICENSE" "$APPDIR/usr/share/doc/cachycast/LICENSE"
+install -m 0644 "$ROOT/NOTICE.md" "$APPDIR/usr/share/doc/cachycast/NOTICE.md"
+install -m 0644 "$ROOT/TRADEMARKS.md" "$APPDIR/usr/share/doc/cachycast/TRADEMARKS.md"
+install -m 0644 "$ROOT/THIRD_PARTY_LICENSES.md" "$APPDIR/usr/share/doc/cachycast/THIRD_PARTY_LICENSES.md"
 
-# Desktop entry
-cat > "$APPDIR/midulive.desktop" <<'EOF'
+# Desktop entry (distinct ID io.github.bernard2806.cachycast)
+cat > "$APPDIR/io.github.bernard2806.cachycast.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Midulive
+Name=CachyCast
 GenericName=Live Streaming & Recording Studio
-Comment=Go live everywhere at once. Native Rust streaming and recording studio.
-Exec=midulive %U
-Icon=midulive
+Comment=Native Rust live streaming and recording studio for Linux (CachyOS / Arch). Based on Midulive by midudev.
+Exec=cachycast %U
+Icon=cachycast
 Terminal=false
 Categories=AudioVideo;Video;Recorder;
 StartupNotify=true
-StartupWMClass=midulive
+StartupWMClass=cachycast
 EOF
-cp "$APPDIR/midulive.desktop" "$APPDIR/usr/share/applications/midulive.desktop"
+cp "$APPDIR/io.github.bernard2806.cachycast.desktop" "$APPDIR/usr/share/applications/io.github.bernard2806.cachycast.desktop"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "$APPDIR/midulive.desktop"
+    desktop-file-validate "$APPDIR/io.github.bernard2806.cachycast.desktop"
 fi
 
 # AppRun optimized for CachyOS / Arch Linux & rolling distros:
@@ -88,7 +89,7 @@ if [[ -z "${GST_PLUGIN_SYSTEM_PATH_1_0:-}" ]]; then
     fi
 fi
 
-exec "$HERE/usr/bin/midulive" "$@"
+exec "$HERE/usr/bin/cachycast" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"
 

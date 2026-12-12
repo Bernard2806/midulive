@@ -31,8 +31,8 @@ static PENDING: OnceLock<Receiver<String>> = OnceLock::new();
 
 impl log::Log for Logger {
     fn enabled(&self, meta: &log::Metadata) -> bool {
-        // Lo informativo, sólo de la app y de su capa sobre macOS (`platform`).
-        meta.level() <= log::Level::Warn || ["midulive", "platform"].iter().any(|t| meta.target().starts_with(t))
+        // Lo informativo, sólo de la app y de su capa de sistema (`platform`).
+        meta.level() <= log::Level::Warn || ["cachycast", "midulive", "platform"].iter().any(|t| meta.target().starts_with(t))
     }
 
     fn log(&self, record: &log::Record) {
@@ -67,7 +67,7 @@ fn log_dir() -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Some(dirs::data_local_dir()?.join("midulive/logs"))
+        Some(dirs::data_local_dir()?.join("cachycast/logs"))
     }
 }
 
@@ -78,9 +78,9 @@ pub fn path() -> Option<&'static Path> {
 
 fn open(dir: &Path) -> std::io::Result<(PathBuf, File)> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join("midulive.log");
+    let path = dir.join("cachycast.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
-        let _ = std::fs::rename(&path, dir.join("midulive.old.log"));
+        let _ = std::fs::rename(&path, dir.join("cachycast.old.log"));
     }
     let file = OpenOptions::new().create(true).append(true).open(&path)?;
     Ok((path, file))

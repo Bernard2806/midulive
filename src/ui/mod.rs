@@ -307,13 +307,13 @@ fn bind_keys(cx: &mut App) {
 /// Menús de la app, en el idioma actual (se rehacen al cambiarlo).
 pub fn set_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("Midulive").items([
-            MenuItem::action(tr("Acerca de Midulive", "About Midulive"), ShowAbout),
+        Menu::new("CachyCast").items([
+            MenuItem::action(tr("Acerca de CachyCast", "About CachyCast"), ShowAbout),
             MenuItem::action(tr("Buscar actualizaciones…", "Check for Updates…"), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::action(tr("Ajustes…", "Settings…"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::action(tr("Salir de Midulive", "Quit Midulive"), Quit),
+            MenuItem::action(tr("Salir de CachyCast", "Quit CachyCast"), Quit),
         ]),
         Menu::new(tr("Edición", "Edit")).items([
             MenuItem::action(tr("Deshacer", "Undo"), Undo),

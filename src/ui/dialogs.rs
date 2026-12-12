@@ -143,8 +143,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                 devices::request_screen_permission();
                 window.push_notification(
                     Notification::warning(tr(
-                        "Activa Midulive en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema, y vuelve a abrir la app.",
-                        "Turn on Midulive in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app.",
+                        "Activa CachyCast en Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema, y vuelve a abrir la app.",
+                        "Turn on CachyCast in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app.",
                     ))
                     .title(tr("Falta el permiso de grabación de pantalla", "Screen recording permission missing"))
                     .autohide(false),

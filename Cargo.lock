@@ -863,6 +863,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd17eb909a8c6a894926bfcc3400a4bb0e732f5a57d37b1f14e8b29e329bace8"
 
 [[package]]
+name = "cachycast"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "arrayvec",
+ "ashpd",
+ "async-channel",
+ "bytemuck",
+ "bytes",
+ "chrono",
+ "cosmic-text",
+ "cpal",
+ "crossbeam-channel",
+ "dirs 7.0.0",
+ "dispatch2",
+ "getrandom 0.3.4",
+ "gpui-kit",
+ "gpui-pre",
+ "gpui-pre-apple",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-audio",
+ "gstreamer-video",
+ "image",
+ "log",
+ "midulive-platform",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image 0.3.2",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "parking_lot 0.13.0",
+ "pollster 0.4.0",
+ "resvg 0.46.0",
+ "rustix 1.1.6",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tiny-skia",
+ "v4l",
+ "webpki-roots",
+ "wgpu",
+ "x11rb",
+]
+
+[[package]]
 name = "calloop"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4361,58 +4413,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "midulive"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "arrayvec",
- "ashpd",
- "async-channel",
- "bytemuck",
- "bytes",
- "chrono",
- "cosmic-text",
- "cpal",
- "crossbeam-channel",
- "dirs 7.0.0",
- "dispatch2",
- "getrandom 0.3.4",
- "gpui-kit",
- "gpui-pre",
- "gpui-pre-apple",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-audio",
- "gstreamer-video",
- "image",
- "log",
- "midulive-platform",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-image 0.3.2",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-metal 0.3.2",
- "parking_lot 0.13.0",
- "pollster 0.4.0",
- "resvg 0.46.0",
- "rustix 1.1.6",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "tiny-skia",
- "v4l",
- "webpki-roots",
- "wgpu",
- "x11rb",
 ]
 
 [[package]]

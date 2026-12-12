@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Midulive</string>
+	<string>CachyCast</string>
 	<key>CFBundleDisplayName</key>
-	<string>Midulive</string>
+	<string>CachyCast</string>
 	<key>CFBundleIdentifier</key>
-	<string>dev.midu.midulive</string>
+	<string>io.github.bernard2806.cachycast</string>
 	<key>CFBundleExecutable</key>
 	<string>midulive</string>
 	<key>CFBundleIconFile</key>

@@ -167,8 +167,8 @@ pub fn diagnose(
             )
             .into(),
             fix: tr(
-                "Reinicia Midulive y, si sigue igual, el Mac. En una máquina virtual, activa la aceleración gráfica (Metal).",
-                "Restart Midulive and, if it persists, the Mac. In a virtual machine, turn on graphics acceleration (Metal).",
+                "Reinicia CachyCast y comprueba los drivers Vulkan/GPU. En una máquina virtual, activa la aceleración gráfica.",
+                "Restart CachyCast and check your Vulkan/GPU drivers. In a virtual machine, turn on graphics acceleration.",
             )
             .into(),
             action: None,

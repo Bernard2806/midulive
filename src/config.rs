@@ -1837,7 +1837,14 @@ impl Config {
             return PathBuf::from(dir).join("config.json");
         }
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("Midulive").join("config.json")
+        #[cfg(target_os = "macos")]
+        {
+            base.join("CachyCast").join("config.json")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            base.join("cachycast").join("config.json")
+        }
     }
 
     pub fn load() -> Self {

@@ -17,11 +17,11 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Repositorio de GitHub del que salen las versiones.
-pub const REPO: &str = "midudev/midulive";
-const BUNDLE_ID: &str = "dev.midu.midulive";
+pub const REPO: &str = "Bernard2806/cachycast";
+const BUNDLE_ID: &str = "io.github.bernard2806.cachycast";
 /// Equipo del certificado «Developer ID Application» que firma las versiones.
 const TEAM_ID: &str = "P4DNBM9D8V";
-const APP_NAME: &str = "Midulive.app";
+const APP_NAME: &str = "CachyCast.app";
 /// La app comprimida ocupa unos 10 MB: el límite sólo evita llenar la memoria.
 const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
 
@@ -143,7 +143,10 @@ fn newer_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
     if release.draft || release.prerelease || version <= *current {
         return Ok(None);
     }
-    let zip_name = format!("Midulive-{version}-macos-arm64.zip");
+    #[cfg(target_os = "macos")]
+    let zip_name = format!("CachyCast-{version}-macos-arm64.zip");
+    #[cfg(not(target_os = "macos"))]
+    let zip_name = format!("CachyCast-{version}-x86_64.AppImage");
     let asset = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     let missing = || anyhow!(trf!("La versión {version} no trae {zip_name}", "Version {version} has no {zip_name}"));
     Ok(Some(Release {
@@ -494,11 +497,16 @@ mod tests {
 
     #[test]
     fn picks_newer_releases_with_their_zip() {
-        let zip = ["Midulive-0.4.0-macos-arm64.zip", "Midulive-0.4.0-macos-arm64.zip.sha256"];
+        #[cfg(target_os = "macos")]
+        let asset_name = "CachyCast-0.4.0-macos-arm64.zip";
+        #[cfg(not(target_os = "macos"))]
+        let asset_name = "CachyCast-0.4.0-x86_64.AppImage";
+        let sha_name = format!("{asset_name}.sha256");
+        let zip = [asset_name, sha_name.as_str()];
         let release = newer_release(github("v0.4.0", &zip), &v("0.3.0")).unwrap().unwrap();
         assert_eq!(release.version, v("0.4.0"));
-        assert_eq!(release.zip_url, "https://example.com/Midulive-0.4.0-macos-arm64.zip");
-        assert_eq!(release.sha256_url, "https://example.com/Midulive-0.4.0-macos-arm64.zip.sha256");
+        assert_eq!(release.zip_url, format!("https://example.com/{asset_name}"));
+        assert_eq!(release.sha256_url, format!("https://example.com/{asset_name}.sha256"));
         assert_eq!(release.notes, "## New\n\n- something");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.4.0")).unwrap().is_none(), "la misma");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.5.0")).unwrap().is_none(), "una anterior");
@@ -510,11 +518,17 @@ mod tests {
 
     #[test]
     fn parses_the_github_answer() {
-        let json = r#"{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/midulive/releases/tag/v0.3.0",
+        #[cfg(target_os = "macos")]
+        let asset_name = "CachyCast-0.3.0-macos-arm64.zip";
+        #[cfg(not(target_os = "macos"))]
+        let asset_name = "CachyCast-0.3.0-x86_64.AppImage";
+        let json = format!(
+            r#"{{"tag_name":"v0.3.0","html_url":"https://github.com/Bernard2806/cachycast/releases/tag/v0.3.0",
             "draft":false,"prerelease":false,"body":null,"assets":[
-            {"name":"Midulive-0.3.0-macos-arm64.zip","browser_download_url":"https://x/z"},
-            {"name":"Midulive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://x/s"}]}"#;
-        let release: GitHubRelease = serde_json::from_str(json).unwrap();
+            {{"name":"{asset_name}","browser_download_url":"https://x/z"}},
+            {{"name":"{asset_name}.sha256","browser_download_url":"https://x/s"}}]}}"#
+        );
+        let release: GitHubRelease = serde_json::from_str(&json).unwrap();
         assert_eq!(newer_release(release, &v("0.2.0")).unwrap().unwrap().notes, "");
     }
 

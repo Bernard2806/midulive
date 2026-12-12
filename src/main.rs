@@ -27,14 +27,14 @@ fn main() {
     logging::init();
     #[cfg(target_os = "macos")]
     log::info!(
-        "Midulive {} · macOS {} · {}",
+        "CachyCast {} · macOS {} · {}",
         env!("CARGO_PKG_VERSION"),
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
     );
     #[cfg(not(target_os = "macos"))]
     log::info!(
-        "Midulive {} · {} · {}",
+        "CachyCast {} · {} · {}",
         env!("CARGO_PKG_VERSION"),
         platform::process::sysctl_string("kern.osproductversion").unwrap_or_else(|| "Linux".into()),
         platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
