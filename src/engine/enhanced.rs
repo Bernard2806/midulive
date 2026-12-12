@@ -90,9 +90,12 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
 }
 
 fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
-    let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| "Apple Silicon".into());
+    let cpu = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| {
+        if cfg!(target_os = "macos") { "Apple Silicon".into() } else { "Linux CPU".into() }
+    });
     let total = sysctl_u64("hw.memsize").unwrap_or(0);
     let free = sysctl_u64("vm.page_free_count").unwrap_or(0).saturating_mul(sysctl_u64("hw.pagesize").unwrap_or(16384));
+    #[cfg(target_os = "macos")]
     let (os_version_string, release) = objc2::rc::autoreleasepool(|_| {
         let info = objc2_foundation::NSProcessInfo::processInfo();
         let version = info.operatingSystemVersion();
@@ -104,6 +107,11 @@ fn post_body(key: &str, canvases: &[CanvasInfo]) -> serde_json::Value {
         };
         (info.operatingSystemVersionString().to_string(), release)
     });
+    #[cfg(not(target_os = "macos"))]
+    let (os_version_string, release) = (
+        sysctl_string("kern.osproductversion").unwrap_or_else(|| "Linux".into()),
+        "linux",
+    );
     json!({
         "service": "IVS",
         "schema_version": "2025-01-25",

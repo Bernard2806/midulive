@@ -241,9 +241,8 @@ mod tests {
 
     #[test]
     fn presentation_uses_the_frame_due_at_the_shared_tick() {
-        use crate::engine::sys::{BufferPool, ColorMatrix};
-        use objc2_core_video::kCVPixelFormatType_32BGRA;
-        let pool = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap();
+        use crate::engine::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_BGRA};
+        let pool = BufferPool::new(16, 16, PIXEL_FORMAT_BGRA, ColorMatrix::Bt709).unwrap();
         let slot = FrameSlot::default();
         let start = Instant::now() + Duration::from_secs(1);
         let frames = std::array::from_fn::<_, 3, _>(|_| pool.next().unwrap());

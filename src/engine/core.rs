@@ -1775,12 +1775,17 @@ struct LiveActivity {
 
 impl LiveActivity {
     fn start(keep_display: bool) -> Self {
-        use objc2_foundation::{NSActivityOptions, ns_string};
-        let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
-        if keep_display {
-            options |= NSActivityOptions::IdleDisplaySleepDisabled;
-        }
-        let activity = platform::process::Activity::begin(options, ns_string!("Grabación o transmisión en curso"));
+        #[cfg(target_os = "macos")]
+        let activity = {
+            use objc2_foundation::{NSActivityOptions, ns_string};
+            let mut options = NSActivityOptions::UserInitiated | NSActivityOptions::LatencyCritical;
+            if keep_display {
+                options |= NSActivityOptions::IdleDisplaySleepDisabled;
+            }
+            platform::process::Activity::begin(options, ns_string!("Grabación o transmisión en curso"))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let activity = platform::process::Activity::begin(keep_display, "Grabación o transmisión en curso");
         Self { _activity: activity, keeps_display: keep_display }
     }
 }
@@ -1796,7 +1801,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         if !inner.running.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(metal) = objc2::rc::autoreleasepool(|_| MetalResources::prepare()) {
+        if let Some(metal) = super::sys::autoreleasepool(MetalResources::prepare) {
             break metal;
         }
         *inner.renderer.lock() = Renderer::Failed;
@@ -1852,7 +1857,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             || live_activity.as_ref().is_some_and(|a: &LiveActivity| a.keeps_display != keep_display)
         {
             // La nueva antes de soltar la anterior: el sistema no ve un hueco.
-            let next = objc2::rc::autoreleasepool(|_| any_live.then(|| LiveActivity::start(keep_display)));
+            let next = super::sys::autoreleasepool(|| any_live.then(|| LiveActivity::start(keep_display)));
             live_activity = next;
         }
         let now_ns = super::sys::now_ns();
@@ -1976,7 +1981,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
 
         // Sin este pool, los objetos autoliberados de CoreImage (y con ellos los
         // frames que referencian) se acumularían para siempre en este hilo.
-        objc2::rc::autoreleasepool(|_| {
+        super::sys::autoreleasepool(|| {
             let wall_ms = crate::config::now_ms();
             enum Submitted {
                 None,
@@ -2400,8 +2405,7 @@ fn masks_sleep_only_when_all_views_are_covered() {
 #[cfg(test)]
 #[test]
 fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
-    use super::sys::{BufferPool, ColorMatrix};
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use super::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_BGRA};
 
     let size = (1280, 720);
     let mut scene = Scene::new("Captura compartida");
@@ -2421,7 +2425,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     let mut main = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
     let mut vertical = RenderScene::resolve(&scene, Canvas::Vertical, size, &slots);
     assert_eq!(raw.video_users.load(Ordering::Relaxed), 2);
-    let frame = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
+    let frame = BufferPool::new(16, 16, PIXEL_FORMAT_BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame.clone());
     assert!(main.changed(0) && vertical.changed(0), "hasta la primera máscara ambos usan el original");
     assert!(!main.changed(0) && !vertical.changed(0));
@@ -2440,8 +2444,7 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
 #[cfg(test)]
 #[test]
 fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
-    use super::sys::{BufferPool, ColorMatrix};
-    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use super::sys::{BufferPool, ColorMatrix, PIXEL_FORMAT_BGRA};
 
     let size = (128, 72);
     let mut scene = Scene::new("Cartela sobre vídeo");
@@ -2451,7 +2454,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: None })]);
     let mut scene = Arc::new(scene);
     let mut render = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
-    let frame = |w| BufferPool::new(w, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
+    let frame = |w| BufferPool::new(w, 16, PIXEL_FORMAT_BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     assert_eq!(raw.video_users.load(Ordering::Relaxed), 0);
     raw.publish(frame(16));
     assert!(render.changed(0));

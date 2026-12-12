@@ -4,10 +4,11 @@
 
 use crate::config::EncoderKind;
 use crate::i18n::tr;
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
 use std::time::{Duration, Instant};
 
-/// Estado del compositor Metal.
+/// Estado del compositor GPU (Metal en macOS, Vulkan/wgpu en Linux).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Renderer {
     /// Todavía no se ha compuesto nada.
@@ -15,7 +16,9 @@ pub enum Renderer {
     Pending,
     /// Compone en la GPU con este dispositivo.
     Metal { name: String, registry_id: u64 },
-    /// No se pudo crear el dispositivo Metal o compilar los shaders.
+    /// Compone en la GPU con Vulkan (`wgpu`) en Linux.
+    Vulkan { name: String },
+    /// No se pudo crear el dispositivo GPU o compilar los shaders.
     Failed,
 }
 
@@ -74,6 +77,7 @@ impl GpuSampler {
                 (Some(avg), Some(u)) => Some(avg + (u - avg) * 0.35),
                 (_, u) => u,
             };
+            #[cfg(target_os = "macos")]
             objc2::rc::autoreleasepool(|_| {
                 let info = NSProcessInfo::processInfo();
                 self.thermal = match info.thermalState() {
@@ -84,6 +88,16 @@ impl GpuSampler {
                 };
                 self.low_power_mode = info.isLowPowerModeEnabled();
             });
+            #[cfg(target_os = "linux")]
+            {
+                self.thermal = match platform::iokit::max_thermal_celsius() {
+                    Some(t) if t >= 95.0 => Thermal::Critical,
+                    Some(t) if t >= 85.0 => Thermal::Serious,
+                    Some(t) if t >= 75.0 => Thermal::Fair,
+                    _ => Thermal::Nominal,
+                };
+                self.low_power_mode = platform::iokit::low_power_mode();
+            }
         }
         GpuStats {
             renderer: renderer.clone(),
