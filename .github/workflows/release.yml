@@ -1,0 +1,124 @@
+name: Release Linux AppImage
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-appimage:
+    name: Build & Publish CachyCast AppImage (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            build-essential \
+            curl \
+            file \
+            desktop-file-utils \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libxcb-xkb-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build AppImage
+        env:
+          CARGO_BUILD_JOBS: "4"
+          CARGO_PROFILE_RELEASE_LTO: "thin"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+          MIDULIVE_TWITCH_CLIENT_ID: ${{ secrets.MIDULIVE_TWITCH_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_ID: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_ID }}
+          MIDULIVE_YOUTUBE_CLIENT_SECRET: ${{ secrets.MIDULIVE_YOUTUBE_CLIENT_SECRET }}
+        run: |
+          chmod +x scripts/package-appimage.sh
+          ./scripts/package-appimage.sh
+
+      - name: Verify generated AppImage artifacts
+        run: |
+          ls -lh dist/CachyCast-*.AppImage dist/CachyCast-*.AppImage.sha256
+          (cd dist && sha256sum -c CachyCast-*.AppImage.sha256)
+
+      - name: Prepare Release Notes
+        run: |
+          VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          sed 's/^          //' > dist/RELEASE_NOTES.md <<EOF
+          ## CachyCast ${TAG} (Linux x86_64 AppImage)
+
+          > **Atribución / Attribution:** Based on [Midulive](https://github.com/midudev/midulive) by **midudev**.
+          > Fork independiente y no oficial bajo licencia **GNU GPL v3** con los términos adicionales de [NOTICE.md](https://github.com/${{ github.repository }}/blob/main/NOTICE.md).
+
+          ### Compatibilidad con distribuciones Linux / Linux Distribution Compatibility
+          - **Compatibilidad trabajada y probada únicamente en CachyOS (distribución basada en Arch Linux).**
+          - Currently developed and verified **only on CachyOS (Arch Linux–based)**. Other Arch/Linux distros with Vulkan, PipeWire and GStreamer may work, but have not been tested.
+
+          ### Entorno y Hardware donde fue probado / Tested PC Specifications
+          | Componente / Component | Especificación / Spec |
+          | --- | --- |
+          | **Distribución / OS** | CachyOS (base Arch Linux) |
+          | **Kernel** | \`7.3.8-1-cachyos\` (\`x86_64\`) |
+          | **CPU** | Intel Core i3-10105F @ 3.70 GHz |
+          | **GPU** | NVIDIA GeForce RTX 2060 (Vulkan + NVENC) |
+          | **RAM** | 16 GB (15 GiB) |
+          | **Escritorio / Desktop** | KDE Plasma (Wayland + XDG Desktop Portal) |
+          | **Stack Multimedia** | PipeWire \`1.6.12\`, GStreamer \`1.28.9\` |
+
+          ### Instalación rápida en CachyOS / Quick Start on CachyOS
+          \`\`\`sh
+          # Dependencias del sistema (drivers gráficos, PipeWire y GStreamer del host)
+          sudo pacman -S --needed \\
+            pipewire pipewire-alsa pipewire-pulse gst-plugin-pipewire \\
+            gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav \\
+            vulkan-icd-loader fuse3 xdg-desktop-portal
+
+          chmod +x CachyCast-${VERSION}-x86_64.AppImage
+          ./CachyCast-${VERSION}-x86_64.AppImage
+          \`\`\`
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: CachyCast ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
+          files: |
+            dist/CachyCast-*.AppImage
+            dist/CachyCast-*.AppImage.sha256
